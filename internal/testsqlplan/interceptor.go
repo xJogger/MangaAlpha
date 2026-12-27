@@ -519,30 +519,17 @@ func (c *planConn) ExecContext(ctx context.Context, query string, args []driver.
 	}
 
 	// Multi-statement ExecContext batch: identify explainable sub-statements.
-	type subPlan struct {
-		sql        string
-		afterDDL   bool
-		planRows   []PlanRow
-		explainErr error
-	}
-	var subs []subPlan
-	seenDDL := false
-	for _, st := range stmts {
-		toks := tokenizeSQL(st)
-		if len(toks) == 0 {
-			continue
-		}
-		switch toks[0].upper {
-		case "CREATE", "ALTER", "DROP", "ATTACH":
-			seenDDL = true
-			continue
-		}
-		if ShouldExplainSQL(st) {
-			subs = append(subs, subPlan{sql: st, afterDDL: seenDDL})
-		}
-	}
+	subs, seenDDL := classifyMultiStmtSubPlans(stmts)
 	if len(subs) == 0 {
 		return c.execInner(ctx, query, args)
+	}
+
+	// When a multi-statement batch mixes DDL and DML, execute statement-by-statement
+	// on the same connection so each explainable DML is analyzed at the exact schema
+	// state where SQLite executes it (catching pre-index unindexed writes and avoiding
+	// false errors when temp tables are dropped later in the same batch).
+	if seenDDL && (len(args) == 0 || len(subs) == 1) {
+		return c.execMultiStmtSequential(ctx, stmts, args, len(subs) == 1, trackers)
 	}
 
 	// Pre-explain sub-statements that do not depend on DDL earlier in this same Exec batch.
@@ -573,6 +560,73 @@ func (c *planConn) ExecContext(ctx context.Context, query string, args []driver.
 		}
 	}
 	return res, nil
+}
+
+type multiStmtSubPlan struct {
+	sql        string
+	afterDDL   bool
+	planRows   []PlanRow
+	explainErr error
+}
+
+func classifyMultiStmtSubPlans(stmts []string) ([]multiStmtSubPlan, bool) {
+	var subs []multiStmtSubPlan
+	seenDDL := false
+	for _, st := range stmts {
+		toks := tokenizeSQL(st)
+		if len(toks) == 0 {
+			continue
+		}
+		switch toks[0].upper {
+		case "CREATE", "ALTER", "DROP", "ATTACH":
+			seenDDL = true
+			continue
+		}
+		if ShouldExplainSQL(st) {
+			subs = append(subs, multiStmtSubPlan{sql: st, afterDDL: seenDDL})
+		}
+	}
+	return subs, seenDDL
+}
+
+func (c *planConn) execMultiStmtSequential(
+	ctx context.Context,
+	stmts []string,
+	args []driver.NamedValue,
+	bindArgsToExplainable bool,
+	trackers []*Tracker,
+) (driver.Result, error) {
+	site := captureCallSite()
+	var lastRes driver.Result
+	for _, st := range stmts {
+		trimmed := strings.TrimSpace(st)
+		if trimmed == "" {
+			continue
+		}
+		explainable := ShouldExplainSQL(trimmed)
+		var stArgs []driver.NamedValue
+		if explainable && bindArgsToExplainable {
+			stArgs = args
+		}
+		var (
+			planRows   []PlanRow
+			explainErr error
+		)
+		if explainable {
+			planRows, explainErr = c.explainOnSameConn(ctx, trimmed, stArgs)
+		}
+		res, err := c.execInner(ctx, trimmed, stArgs)
+		if err != nil {
+			return res, err
+		}
+		lastRes = res
+		if explainable {
+			for _, tr := range trackers {
+				tr.record(trimmed, "ExecContext", c.dsn, site, planRows, explainErr)
+			}
+		}
+	}
+	return lastRes, nil
 }
 
 // explainOnSameConn runs EXPLAIN QUERY PLAN directly on the same driver.Conn

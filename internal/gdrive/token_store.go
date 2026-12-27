@@ -105,7 +105,7 @@ func (ts *TokenStore) ForceRefresh(ctx context.Context, accountID, failedAccessT
 		ts.mu.RLock()
 		current := cloneToken(ts.tokens[accountID])
 		ts.mu.RUnlock()
-		if failedAccessToken != "" && current != nil && current.AccessToken != "" &&
+		if current != nil && current.AccessToken != "" &&
 			current.AccessToken != failedAccessToken && isTokenUsable(current, time.Now()) {
 			return current, nil
 		}
@@ -123,7 +123,7 @@ func (ts *TokenStore) ForceRefresh(ctx context.Context, accountID, failedAccessT
 		if err != nil {
 			return nil, err
 		}
-		if failedAccessToken != "" && tok.AccessToken != "" &&
+		if tok.AccessToken != "" &&
 			tok.AccessToken != failedAccessToken && isTokenUsable(tok, time.Now()) {
 			ts.setCached(accountID, tok)
 			return cloneToken(tok), nil

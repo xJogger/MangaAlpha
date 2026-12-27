@@ -630,14 +630,43 @@ func (tm *trackerManager) UpdateConfig(ctx context.Context, upd TrackerConfigUpd
 	return tm.Status(ctx, 30)
 }
 
+// mergeSavedUserProfile persists Bangumi user profile fields under userRefreshLock
+// after reloading the latest stored config so concurrent OAuth token rotations are never overwritten.
+func (tm *trackerManager) mergeSavedUserProfile(ctx context.Context, verifiedToken string, user TrackerUser, expiresAt string) (trackerConfig, string) {
+	userID := database.UserIDFromContext(ctx)
+	userLock := tm.userRefreshLock(userID)
+	userLock.Lock()
+	defer userLock.Unlock()
+
+	latest := tm.loadConfig(ctx)
+	if latest.Token != "" {
+		latest.Username = user.Username
+		latest.Nickname = user.Nickname
+		latest.UserID = strconv.FormatInt(user.ID, 10)
+		if expiresAt != "" && latest.Token == verifiedToken {
+			latest.ExpiresAt = expiresAt
+		}
+		_ = tm.saveUserConfig(ctx, latest)
+	}
+	userKey := latest.userPathSegment()
+	if userKey == "" {
+		fallback := trackerConfig{
+			Username: user.Username,
+			Nickname: user.Nickname,
+			UserID:   strconv.FormatInt(user.ID, 10),
+		}
+		userKey = fallback.userPathSegment()
+	}
+	return latest, userKey
+}
+
 func (tm *trackerManager) TestToken(ctx context.Context, candidateToken *string) TrackerTestResult {
 	testingSaved := candidateToken == nil || strings.TrimSpace(*candidateToken) == ""
 	tok := ""
-	var savedCfg trackerConfig
 	if !testingSaved {
 		tok = strings.TrimSpace(*candidateToken)
 	} else {
-		savedCfg = tm.loadConfig(ctx)
+		savedCfg := tm.loadConfig(ctx)
 		if savedCfg.AuthMode == TrackerAuthModeOAuth && savedCfg.RefreshToken != "" {
 			savedCfg, _ = tm.ensureFreshOAuthToken(ctx, savedCfg)
 		}
@@ -657,13 +686,7 @@ func (tm *trackerManager) TestToken(ctx context.Context, candidateToken *string)
 		expiresAt = ts.UTC().Format(time.RFC3339)
 	}
 	if testingSaved {
-		savedCfg.Username = user.Username
-		savedCfg.Nickname = user.Nickname
-		savedCfg.UserID = strconv.FormatInt(user.ID, 10)
-		if expiresAt != "" {
-			savedCfg.ExpiresAt = expiresAt
-		}
-		_ = tm.saveUserConfig(ctx, savedCfg)
+		_, _ = tm.mergeSavedUserProfile(ctx, tok, user, expiresAt)
 	}
 	return TrackerTestResult{
 		OK:        true,
@@ -830,11 +853,7 @@ func (tm *trackerManager) SyncSeries(ctx context.Context, seriesID string, manua
 		if uErr != nil {
 			return tm.saveFailure(ctx, snap, desiredVol, desiredEp, existingRec, nowStr, uErr)
 		}
-		cfg.Username = user.Username
-		cfg.Nickname = user.Nickname
-		cfg.UserID = strconv.FormatInt(user.ID, 10)
-		_ = tm.saveUserConfig(ctx, cfg)
-		userKey = cfg.userPathSegment()
+		cfg, userKey = tm.mergeSavedUserProfile(ctx, cfg.Token, user, "")
 	}
 
 	if err := tm.limiter.Wait(ctx); err != nil {

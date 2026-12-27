@@ -827,3 +827,38 @@ INSERT INTO book_metadata(book_id,bgm_subject_id,ext_cover_url,cover_source) VAL
 		}
 	}
 }
+
+func TestGetBookCoverNSFWMatchDoesNotBumpShelfCatalogRevision(t *testing.T) {
+	store, _, book := thumbnailTestStore(t)
+	ctx := t.Context()
+	s, err := New(store, filepath.Join(t.TempDir(), "series"), slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := store.DB().ExecContext(ctx, `INSERT INTO series_metadata(series_id,bgm_subject_id,updated_at) VALUES(?,40,'')`, book.SeriesID); err != nil {
+		t.Fatal(err)
+	}
+	s.SetTankobonMatcher(func(_ context.Context, _ database.Series, _ database.SeriesMetadata, _ []VolumeMatchBook, _ bool) ([]VolumeMatchResult, error) {
+		return []VolumeMatchResult{{BookID: book.ID, SubjectID: 99, ParentSubjectID: 40, NSFW: true, NSFWKnown: true}}, nil
+	})
+	raw := testPNG(t, 30, 40)
+	s.SetBangumiCoverFetcher(func(context.Context, string, int64) ([]byte, error) {
+		return raw, nil
+	})
+	var revBefore int64
+	if err := store.DB().QueryRowContext(ctx, `SELECT catalog FROM shelf_revision WHERE id=1`).Scan(&revBefore); err != nil {
+		t.Fatal(err)
+	}
+	scope := database.UserScope{UserID: "reader", AllowedLibraryIDs: []string{book.LibraryID}, AllowNSFW: true, ShowNSFW: true}
+	if data, ok, err := s.GetBookCover(database.WithUserScope(ctx, scope), book.ID); err != nil || !ok || len(data.Bytes) == 0 {
+		t.Fatalf("GetBookCover NSFW match = (ok=%v len=%d err=%v)", ok, len(data.Bytes), err)
+	}
+	var revAfter int64
+	if err := store.DB().QueryRowContext(ctx, `SELECT catalog FROM shelf_revision WHERE id=1`).Scan(&revAfter); err != nil {
+		t.Fatal(err)
+	}
+	if revAfter != revBefore {
+		t.Fatalf("read-only GetBookCover bumped shelf_revision.catalog: %d -> %d", revBefore, revAfter)
+	}
+}

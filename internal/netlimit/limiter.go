@@ -15,8 +15,11 @@ import (
 
 const (
 	defaultRatePerSecond = 8.0
+	minRatePerSecond     = 0.05
+	maxRatePerSecond     = 1000.0
 	maxAutoBurst         = 1_000_000
 	tokenEpsilon         = 1e-9
+	maxRefillWait        = time.Hour
 )
 
 type priorityKey struct{}
@@ -162,19 +165,32 @@ type DualChannelLimiter struct {
 	timerGen    uint64
 }
 
+func clampRatePerSecond(rps float64) float64 {
+	if math.IsNaN(rps) || math.IsInf(rps, 0) || rps <= 0 {
+		return defaultRatePerSecond
+	}
+	if rps < minRatePerSecond {
+		return minRatePerSecond
+	}
+	if rps > maxRatePerSecond {
+		return maxRatePerSecond
+	}
+	return rps
+}
+
 // NewDualChannelLimiter creates a DualChannelLimiter at rps requests/second.
 // When burst <= 0, burst defaults to max(2, ceil(rps)).
-// When burst >= 1, the explicit burst size is preserved verbatim (e.g. burst=1 for 115).
+// When burst >= 1, the explicit burst size is preserved verbatim (clamped at maxAutoBurst).
 func NewDualChannelLimiter(rps float64, burst int) *DualChannelLimiter {
-	if math.IsNaN(rps) || math.IsInf(rps, 0) || rps <= 0 {
-		rps = defaultRatePerSecond
-	}
+	rps = clampRatePerSecond(rps)
 	if burst <= 0 {
 		if rps >= float64(maxAutoBurst) {
 			burst = maxAutoBurst
 		} else {
 			burst = max(2, int(math.Ceil(rps)))
 		}
+	} else if burst > maxAutoBurst {
+		burst = maxAutoBurst
 	}
 	return &DualChannelLimiter{
 		rps:    rps,
@@ -385,7 +401,13 @@ func (l *DualChannelLimiter) dispatchLocked(now time.Time) {
 	if need < 0 {
 		need = 0
 	}
-	waitDur := time.Duration(math.Ceil((need / l.rps) * float64(time.Second)))
+	waitSec := need / l.rps
+	var waitDur time.Duration
+	if math.IsNaN(waitSec) || math.IsInf(waitSec, 0) || waitSec*float64(time.Second) >= float64(maxRefillWait) {
+		waitDur = maxRefillWait
+	} else {
+		waitDur = time.Duration(math.Ceil(waitSec * float64(time.Second)))
+	}
 	if waitDur < time.Microsecond {
 		waitDur = time.Microsecond
 	}

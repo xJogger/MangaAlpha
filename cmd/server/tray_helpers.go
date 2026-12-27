@@ -16,6 +16,7 @@ type rollingLogWriter struct {
 	maxBytes int64
 	file     *os.File
 	size     int64
+	closed   bool
 }
 
 func newRollingLogWriter(path string, maxBytes int64) (*rollingLogWriter, error) {
@@ -36,29 +37,71 @@ func newRollingLogWriter(path string, maxBytes int64) (*rollingLogWriter, error)
 func (w *rollingLogWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.file == nil {
+	if w.closed {
 		return len(p), nil
 	}
-	if w.maxBytes > 0 && w.size+int64(len(p)) > w.maxBytes {
-		_ = w.file.Close()
-		_ = os.Remove(w.path + ".1")
-		_ = os.Rename(w.path, w.path+".1")
-		f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if w.file == nil {
+		f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
-			w.file = nil
 			return 0, err
 		}
 		w.file = f
-		w.size = 0
+		if info, sErr := f.Stat(); sErr == nil {
+			w.size = info.Size()
+		}
+	}
+	if w.maxBytes > 0 && w.size+int64(len(p)) > w.maxBytes {
+		if err := w.rotateLocked(); err != nil {
+			return 0, err
+		}
 	}
 	n, err := w.file.Write(p)
 	w.size += int64(n)
 	return n, err
 }
 
+func (w *rollingLogWriter) rotateLocked() error {
+	if w.file != nil {
+		_ = w.file.Close()
+		w.file = nil
+	}
+	backupPath := w.path + ".1"
+	backupPrev := w.path + ".1.prev"
+	_ = os.Remove(backupPrev)
+	movedPrev := os.Rename(backupPath, backupPrev) == nil
+
+	if err := os.Rename(w.path, backupPath); err != nil {
+		// Active log is locked (e.g. held open by a Windows log viewer): restore .1
+		// and resume appending to current log without truncating either file.
+		if movedPrev {
+			_ = os.Rename(backupPrev, backupPath)
+		}
+		f, openErr := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if openErr != nil {
+			return openErr
+		}
+		w.file = f
+		if info, sErr := f.Stat(); sErr == nil {
+			w.size = info.Size()
+		}
+		return nil
+	}
+	if movedPrev {
+		_ = os.Remove(backupPrev)
+	}
+	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	w.file = f
+	w.size = 0
+	return nil
+}
+
 func (w *rollingLogWriter) Close() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.closed = true
 	if w.file != nil {
 		_ = w.file.Close()
 		w.file = nil

@@ -723,3 +723,75 @@ INSERT INTO gallery(gid,token,title,title_jpn,category,expunged,removed,replaced
 		t.Fatalf("ingest micro-scrape ambiguous state invalid: %+v", ingestMeta)
 	}
 }
+
+func TestOnlineEnrichHonorsLibraryChainAndWritesBindingsAndCovers(t *testing.T) {
+	ctx := t.Context()
+	var seenQueries []string
+	client := &http.Client{Transport: managerTransport(func(r *http.Request) (*http.Response, error) {
+		seenQueries = append(seenQueries, r.URL.Path+"?"+r.URL.RawQuery)
+		return managerResponse(r, http.StatusOK, strings.NewReader(`{
+			"entryId": "online-77",
+			"title": "Blue River",
+			"coverUrl": "https://cdn.example.test/covers/77.jpg"
+		}`)), nil
+	})}
+	store, m, _ := newTestManager(t, ManagerOptions{HTTPClient: client})
+	seedMetadataLibrary(t, store, "lib_allowed", true)
+	seedMetadataLibrary(t, store, "lib_isolated", true)
+	seedMetadataSeries(t, store, "s_allowed", "lib_allowed", "Blue River")
+	seedMetadataSeries(t, store, "s_isolated", "lib_isolated", "Isolated Work")
+
+	onlineSrc := addManagerSource(t, m, database.MetadataSource{
+		Name:          "Online Allowed",
+		Kind:          KindOfflineSQLite,
+		OnlineEnabled: true,
+		OnlineAPIURL:  "https://source.example.test/allowed",
+	})
+	if _, err := m.SetLibrarySources(ctx, "lib_allowed", []string{onlineSrc.ID}); err != nil {
+		t.Fatal(err)
+	}
+	// lib_isolated explicitly binds only Bangumi, so onlineSrc MUST NOT be queried for it.
+	if _, err := m.SetLibrarySources(ctx, "lib_isolated", []string{TargetSourceBangumi}); err != nil {
+		t.Fatal(err)
+	}
+
+	if ok, err := m.HasReadySourcesForLibrary(ctx, "lib_isolated", true); err != nil || ok {
+		t.Fatalf("lib_isolated HasReadySourcesForLibrary(allowOnline=true) = (%v, %v), want (false, nil)", ok, err)
+	}
+	if ok, err := m.HasReadySourcesForLibrary(ctx, "lib_allowed", true); err != nil || !ok {
+		t.Fatalf("lib_allowed HasReadySourcesForLibrary(allowOnline=true) = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	run, err := m.StartMultiScrape(ctx, "", bangumi.ScrapeModeForce, true, []string{"lib_allowed", "lib_isolated"})
+	if err != nil {
+		t.Fatalf("StartMultiScrape: %v", err)
+	}
+	waitForManager(t, func() bool {
+		got, err := m.ScrapeRunByID(ctx, run.ID)
+		return err == nil && got.CompletedAt != ""
+	})
+	if len(seenQueries) != 1 || !strings.Contains(seenQueries[0], "Blue+River") {
+		t.Fatalf("online queries violated library chain isolation: %v", seenQueries)
+	}
+
+	// Verify series_source_bindings and series_cover_candidates were persisted for s_allowed.
+	bindings, err := store.ListSeriesSourceBindings(ctx, "s_allowed")
+	if err != nil {
+		t.Fatalf("ListSeriesSourceBindings: %v", err)
+	}
+	if len(bindings) != 1 || bindings[0].SourceID != onlineSrc.ID || bindings[0].EntryID != "online-77" {
+		t.Fatalf("online match did not persist series_source_bindings: %+v", bindings)
+	}
+	covers, err := store.ListSeriesCoverCandidates(ctx, "s_allowed")
+	if err != nil {
+		t.Fatalf("ListSeriesCoverCandidates: %v", err)
+	}
+	if len(covers) != 1 || covers[0].SourceID != onlineSrc.ID || covers[0].CoverRef != "https://cdn.example.test/covers/77.jpg" {
+		t.Fatalf("online match did not persist series_cover_candidates: %+v", covers)
+	}
+	// Verify s_isolated stayed untouched.
+	isoMeta := readMetadata(t, store, "s_isolated")
+	if isoMeta.ExtEntryID != "" {
+		t.Fatalf("s_isolated was polluted by out-of-chain online source: %+v", isoMeta)
+	}
+}

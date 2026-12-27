@@ -3,10 +3,13 @@ package gdrive
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1374,5 +1377,190 @@ func TestManager_OpenRawRangeByFileID_Rejects200OOMAndTruncated206(t *testing.T)
 	got, err := mgr.OpenRawRangeByFileID(ctx, acct.ID, "file-1", "", 90, 105, true)
 	if err != nil || string(got) != "0123456789" {
 		t.Fatalf("clean tail 206 = (%q, %v), want (%q, nil)", string(got), err, "0123456789")
+	}
+
+	// 6. MaxInt64 range overflow guard must reject before computing expected+1.
+	if _, err := mgr.OpenRawRangeByFileID(ctx, acct.ID, "file-1", "", 0, math.MaxInt64-1, true); err == nil {
+		t.Fatal("expected invalid range error for MaxInt64-1")
+	}
+}
+
+func TestManager_ListFoldersEscapesBackslashAndShortcutTargetResourceKey(t *testing.T) {
+	ctx := t.Context()
+	store, err := database.Open(filepath.Join(t.TempDir(), "gd-folders.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	var capturedQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedQuery = r.URL.Query().Get("q")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"files": [
+				{
+					"id": "sc-1",
+					"name": "SharedManga",
+					"mimeType": "application/vnd.google-apps.shortcut",
+					"resourceKey": "shortcut-own-rk",
+					"shortcutDetails": {
+						"targetId": "target-folder-99",
+						"targetMimeType": "application/vnd.google-apps.folder",
+						"targetResourceKey": "target-rk-xyz"
+					}
+				}
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	mgr := NewManager(store, WithEndpointsForTest(srv.URL+"/drive/v3", srv.URL+"/auth", srv.URL+"/token", "", true))
+	defer mgr.Close()
+
+	acct, err := store.UpsertGDriveAccount(ctx, database.GDriveAccountSecret{
+		GDriveAccount: database.GDriveAccount{
+			Name: "Folders", AuthMode: database.GDriveAuthModeOAuth, ClientID: "cid", RatePerSecond: 100, UseProxy: false,
+		},
+		ClientSecret: "sec",
+		TokenJSON:    `{"access_token":"tok-ok","token_type":"Bearer","refresh_token":"ref","expiry":"2030-01-01T00:00:00Z"}`,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, items, err := mgr.ListFolders(ctx, acct.ID, `abc\'def`)
+	if err != nil {
+		t.Fatalf("ListFolders: %v", err)
+	}
+	if !strings.Contains(capturedQuery, `'abc\\\'def' in parents`) {
+		t.Fatalf("query did not escape backslash before quote: %q", capturedQuery)
+	}
+	if len(items) != 1 || items[0].ID != "target-folder-99" || items[0].ResourceKey != "target-rk-xyz" {
+		t.Fatalf("unexpected shortcut folder item: %+v", items)
+	}
+}
+
+func TestManager_TestConnectionRetriesOn401AndForceRefreshReusesWhenFailedEmpty(t *testing.T) {
+	ctx := t.Context()
+	store, err := database.Open(filepath.Join(t.TempDir(), "gd-401.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	var refreshCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth2/v4/token":
+			refreshCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"fresh-tok","token_type":"Bearer","expires_in":3600}`))
+		case "/drive/v3/about":
+			if r.Header.Get("Authorization") != "Bearer fresh-tok" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"user":{"emailAddress":"reader@example.com"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	mgr := NewManager(store, WithEndpointsForTest(srv.URL+"/drive/v3", srv.URL+"/oauth2/auth", srv.URL+"/oauth2/v4/token", "", true))
+	defer mgr.Close()
+
+	acct, err := store.UpsertGDriveAccount(ctx, database.GDriveAccountSecret{
+		GDriveAccount: database.GDriveAccount{
+			Name: "Retry401", AuthMode: database.GDriveAuthModeOAuth, ClientID: "cid", RatePerSecond: 100, UseProxy: false,
+		},
+		ClientSecret: "sec",
+		TokenJSON:    `{"access_token":"revoked-tok","token_type":"Bearer","refresh_token":"ref-1","expiry":"2030-01-01T00:00:00Z"}`,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	acctSecret, err := store.GDriveAccountSecret(ctx, acct.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	email, err := mgr.TestConnection(ctx, acctSecret)
+	if err != nil {
+		t.Fatalf("TestConnection after 401 retry failed: %v", err)
+	}
+	if email != "reader@example.com" {
+		t.Fatalf("email = %q, want reader@example.com", email)
+	}
+	if got := refreshCalls.Load(); got != 1 {
+		t.Fatalf("refreshCalls = %d, want 1", got)
+	}
+
+	// Second caller calling ForceRefresh with failedAccessToken == "" must reuse the already-refreshed fresh-tok.
+	tok, err := mgr.tokens.ForceRefresh(ctx, acct.ID, "")
+	if err != nil {
+		t.Fatalf("ForceRefresh with empty failedAccessToken: %v", err)
+	}
+	if tok.AccessToken != "fresh-tok" {
+		t.Fatalf("reused token = %q, want fresh-tok", tok.AccessToken)
+	}
+	if got := refreshCalls.Load(); got != 1 {
+		t.Fatalf("refreshCalls after empty-failed ForceRefresh = %d, want 1", got)
+	}
+}
+
+func TestManager_InvalidateAccountCancelsInflightFsAndTokenRefreshDoesNotChurnSig(t *testing.T) {
+	ctx := t.Context()
+	store, err := database.Open(filepath.Join(t.TempDir(), "gd-inv.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	mgr := NewManager(store)
+	defer mgr.Close()
+
+	// Verify InvalidateAccount cancels and removes matching fsInflight entries.
+	flightCtx, flightCancel := context.WithCancel(context.Background())
+	flight := &fsInitFlight{done: make(chan struct{}), cancel: flightCancel}
+	mgr.fsMu.Lock()
+	mgr.fsInflight["acct-1|||sig"] = flight
+	mgr.fsMu.Unlock()
+
+	mgr.InvalidateAccount("acct-1")
+	if flightCtx.Err() == nil {
+		t.Fatal("InvalidateAccount did not cancel matching fsInflight")
+	}
+	mgr.fsMu.Lock()
+	_, stillPresent := mgr.fsInflight["acct-1|||sig"]
+	mgr.fsMu.Unlock()
+	if stillPresent {
+		t.Fatal("InvalidateAccount did not remove matching fsInflight entry")
+	}
+
+	// Verify cached lazyDriveFs entry stays valid across account.UpdatedAt changes from token refresh.
+	cachedCancelCalled := false
+	acct := database.GDriveAccountSecret{
+		GDriveAccount: database.GDriveAccount{
+			ID: "acct-2", ClientID: "cid", TeamDriveID: "td-1", UseProxy: false, UpdatedAt: "2026-01-01T00:00:00Z",
+		},
+		ClientSecret: "sec-1",
+	}
+	secretHash := sha256.Sum256([]byte("sec-1"))
+	sig := strings.Join([]string{"acct-2", "cid", hex.EncodeToString(secretHash[:]), "td-1", "false", ""}, "|")
+	cached := &lazyDriveFs{sig: sig, cancel: func() { cachedCancelCalled = true }}
+	mgr.fsMu.Lock()
+	mgr.fsCache["acct-2||"] = cached
+	mgr.fsMu.Unlock()
+
+	acct.UpdatedAt = "2026-12-27T12:34:56Z"
+	got, err := mgr.lazyDriveFs(ctx, acct, "", "")
+	if err != nil {
+		t.Fatalf("lazyDriveFs with bumped UpdatedAt: %v", err)
+	}
+	if got != cached || cachedCancelCalled {
+		t.Fatalf("lazyDriveFs churned cached Fs on UpdatedAt change (same=%v canceled=%v)", got == cached, cachedCancelCalled)
 	}
 }

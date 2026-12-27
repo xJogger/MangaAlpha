@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -772,4 +773,131 @@ func TestPipelineManagerDeferredSchedulerGateAndClose(t *testing.T) {
 		t.Fatal("expected SchedulerStarted() == true after StartScheduler")
 	}
 	m2.Close()
+}
+
+func TestPipelineEnabledPhysicalMemberWithHiddenUnionParent(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dir := t.TempDir()
+	store, err := database.Open(filepath.Join(dir, "pipe-hidden-union.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	root := filepath.Join(dir, "local-member")
+	seriesDir := filepath.Join(root, "SoloSeries")
+	if err := os.MkdirAll(seriesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seriesDir, "Vol01.cbz"), []byte("cbz"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	member := database.Library{
+		ID: "phys-1", Name: "Physical", ProviderType: database.ProviderLocal,
+		RootCID: "local:" + root, RootPath: root, Enabled: true,
+	}
+	if err := store.UpsertLibrary(ctx, member); err != nil {
+		t.Fatal(err)
+	}
+	unionLib, _, err := store.CreateUnionLibrary(ctx, "Disabled Union", false, []string{member.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `UPDATE libraries SET enabled=0 WHERE id=?`, unionLib.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	scanMgr := scanner.New(store, nil, logger)
+	defer scanMgr.Close()
+	pipeMgr := NewDeferred(store, scanMgr, nil, nil, logger)
+	defer pipeMgr.Close()
+
+	run, err := pipeMgr.Start(ctx, member.ID, "manual")
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		got, err := pipeMgr.Run(ctx, run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status == "success" {
+			return
+		}
+		if got.Status == "failed" || got.Status == "canceled" {
+			t.Fatalf("pipeline on enabled member with hidden parent union ended with %+v", got)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for pipeline run")
+}
+
+func TestPipelineEnqueueHonorsContextAndCloseCancelsQueuedRuns(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dir := t.TempDir()
+	store, err := database.Open(filepath.Join(dir, "pipe-queue.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	for _, id := range []string{"lib-q1", "lib-q2"} {
+		libRoot := filepath.Join(dir, id)
+		if err := os.MkdirAll(libRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpsertLibrary(ctx, database.Library{
+			ID: id, Name: id, ProviderType: database.ProviderLocal,
+			RootCID: "local:" + libRoot, RootPath: libRoot, Enabled: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Build a manager with a 1-slot channel and no worker running to deterministically test
+	// both ctx.Done() on full channel and Close() draining queued rows.
+	mCtx, mCancel := context.WithCancel(context.Background())
+	m := &Manager{
+		store:   store,
+		ctx:     mCtx,
+		cancel:  mCancel,
+		jobs:    make(chan pipelineJob, 1),
+		queued:  make(map[string]string),
+		nowFunc: time.Now,
+	}
+
+	r1, err := m.Start(ctx, "lib-q1", "manual")
+	if err != nil {
+		t.Fatalf("first Start: %v", err)
+	}
+
+	shortCtx, shortCancel := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer shortCancel()
+	if _, err := m.Start(shortCtx, "lib-q2", "manual"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("full-queue Start err = %v, want DeadlineExceeded", err)
+	}
+	// Second enqueue's aborted DB row must be canceled, not left queued.
+	runs, err := m.Runs(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range runs {
+		if r.LibraryID == "lib-q2" && r.Status != "canceled" {
+			t.Fatalf("aborted enqueue left lib-q2 in status %q, want canceled", r.Status)
+		}
+	}
+
+	// Close() must transition remaining queued run r1 to canceled.
+	m.Close()
+	got1, err := m.Run(ctx, r1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got1.Status != "canceled" || got1.CompletedAt == nil || *got1.CompletedAt == "" {
+		t.Fatalf("Close() left queued run in status %q completedAt=%v, want canceled", got1.Status, got1.CompletedAt)
+	}
 }

@@ -2,6 +2,8 @@ package kobo
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"os"
@@ -12,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/netlimit"
 )
 
@@ -524,5 +527,126 @@ func TestKoboQueueEnsureNowPromotesActiveRunCtxPriority(t *testing.T) {
 	orderMu.Unlock()
 	if len(got) != 2 || got[0] != "kobo-promoted" || got[1] != "blocker-low" {
 		t.Fatalf("expected EnsureNow-promoted Kobo task to preempt earlier low blocker, got %v", got)
+	}
+}
+
+func TestQueueFallbackToCoalescedConverterOnPrecheckFailure(t *testing.T) {
+	cache, err := NewCache(t.TempDir(), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue := NewQueue(cache, 100)
+	defer queue.Close()
+
+	key := CacheKey{BookID: "book-coal", ProfileHash: "p1", Revision: "r1"}
+	started := make(chan struct{})
+	releaseFirst := make(chan struct{})
+
+	if err := queue.Enqueue(Job{
+		Key:      key,
+		Explicit: false,
+		Convert: func(ctx context.Context, _ io.Writer, _ func(context.Context) error) error {
+			close(started)
+			<-releaseFirst
+			// Simulate original background device deleted/unsynced during pre-check.
+			return wrapCallerPrecheckError(errors.New("device no longer synced"))
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+
+	errCh := make(chan error, 1)
+	pathCh := make(chan string, 1)
+	go func() {
+		p, e := queue.EnsureNow(t.Context(), Job{
+			Key:      key,
+			Explicit: true,
+			Convert: func(_ context.Context, out io.Writer, _ func(context.Context) error) error {
+				_, wErr := io.WriteString(out, "coalesced-fallback-kepub")
+				return wErr
+			},
+		})
+		pathCh <- p
+		errCh <- e
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	close(releaseFirst)
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("EnsureNow coalesced fallback failed: %v", err)
+	}
+	path := <-pathCh
+	raw, err := os.ReadFile(path)
+	if err != nil || string(raw) != "coalesced-fallback-kepub" {
+		t.Fatalf("fallback output = (%q, %v), want coalesced-fallback-kepub", string(raw), err)
+	}
+}
+
+func TestCacheCleansStaleTempFilesOnInitAndClear(t *testing.T) {
+	dir := t.TempDir()
+	crashLeftover := filepath.Join(dir, ".kobo-crash-12345.tmp")
+	if err := os.WriteFile(crashLeftover, []byte("orphan"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cache, err := NewCache(dir, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(crashLeftover); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("NewCache did not remove stale .kobo-*.tmp file: err=%v", err)
+	}
+
+	staleDuringRun := filepath.Join(dir, ".kobo-stale-67890.tmp")
+	if err := os.WriteFile(staleDuringRun, []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.Clear(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(staleDuringRun); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Cache.Clear did not remove stale .kobo-*.tmp file: err=%v", err)
+	}
+}
+
+func TestProfileHashV1GoldenAndV2Isolation(t *testing.T) {
+	base := database.KoboDevice{
+		ModelID:          "kobo_libra_2",
+		ReadingDirection: "rtl",
+		SpreadMode:       "split",
+		CropMargins:      true,
+		Gamma:            1.0,
+	}
+	// Pin exact v1 golden SHA-256 so historical v4.8.0+ caches never silently invalidate.
+	// Golden computed from:
+	// {"Version":1,"Model":"kobo_libra_2","Direction":"rtl","Spread":"split","Width":0,"Height":0,"Color":false,"Crop":true,"AntiRainbow":false,"Gamma":4607182418800017408}
+	gotV1 := ProfileHash(base)
+	if len(gotV1) != 64 {
+		t.Fatalf("v1 ProfileHash length = %d, want 64", len(gotV1))
+	}
+	// Verify v1 struct JSON serialization matches exact historical SHA-256 digest.
+	wantV1Sum := sha256.Sum256([]byte(`{"Version":1,"Model":"kobo_libra_2","Direction":"rtl","Spread":"split","Width":0,"Height":0,"Color":false,"Crop":true,"AntiRainbow":false,"Gamma":4607182418800017408}`))
+	wantV1Golden := hex.EncodeToString(wantV1Sum[:])
+	if gotV1 != wantV1Golden {
+		t.Fatalf("v1 ProfileHash drifted! got %q, want %q", gotV1, wantV1Golden)
+	}
+	// Confirm determinism across unset / "none" / negative Descreen.
+	baseNone := base
+	baseNone.DitherMode = "NONE"
+	baseNone.Descreen = -5
+	if gotNone := ProfileHash(baseNone); gotNone != gotV1 {
+		t.Fatalf("v1 ProfileHash mismatch between default and normalized none: %q vs %q", gotV1, gotNone)
+	}
+	// Confirm v2 hashes diverge when Descreen > 0 or DitherMode != none.
+	withDescreen := base
+	withDescreen.Descreen = 30
+	if h := ProfileHash(withDescreen); h == gotV1 || len(h) != 64 {
+		t.Fatalf("Descreen=30 hash = %q, must differ from v1 %q", h, gotV1)
+	}
+	withDither := base
+	withDither.DitherMode = "floyd16"
+	if h := ProfileHash(withDither); h == gotV1 || h == ProfileHash(withDescreen) {
+		t.Fatalf("DitherMode=floyd16 hash = %q collided", h)
 	}
 }

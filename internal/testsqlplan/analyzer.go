@@ -235,6 +235,7 @@ func Analyze(query string, rows []PlanRow, cfg Config) []RuleViolation {
 	}
 
 	checkChildren := func(children []*PlanNode, inCorrelated bool, scope string) {
+		totalJoinSteps := countJoinSteps(children)
 		// Track direct-child join loop order: only SCAN (non-constant, non-subquery)
 		// and SEARCH siblings participate in the nested-loop join sequence.
 		joinIdx := 0
@@ -279,16 +280,14 @@ func Analyze(query string, rows []PlanRow, cfg Config) []RuleViolation {
 				}
 			}
 			if isScan && scan.emptyVirtualTableIndex {
-				if tbl, ok := resolveFTSTable(scan, scope); ok {
-					if info.hasAnyWhere || inCorrelated || joinIdx > 1 {
-						addViolation(
-							"FTS_UNINDEXED",
-							tbl,
-							scan.displayAlias(),
-							child.Detail,
-							fmt.Sprintf("FTS5 virtual table %q scanned with empty VIRTUAL TABLE INDEX constraint (UNINDEXED column filter)", tbl),
-						)
-					}
+				if tbl, ok := resolveFTSTable(scan, scope); ok && shouldFlagFTSUnindexed(info.hasAnyWhere, inCorrelated, totalJoinSteps) {
+					addViolation(
+						"FTS_UNINDEXED",
+						tbl,
+						scan.displayAlias(),
+						child.Detail,
+						fmt.Sprintf("FTS5 virtual table %q scanned with empty VIRTUAL TABLE INDEX constraint (UNINDEXED column filter)", tbl),
+					)
 				}
 			}
 		}
@@ -313,6 +312,20 @@ func Analyze(query string, rows []PlanRow, cfg Config) []RuleViolation {
 
 	walk(roots, false, "")
 	return violations
+}
+
+func countJoinSteps(children []*PlanNode) int {
+	total := 0
+	for _, child := range children {
+		if _, _, isJoinStep := parsePlanStep(child.Detail); isJoinStep {
+			total++
+		}
+	}
+	return total
+}
+
+func shouldFlagFTSUnindexed(hasAnyWhere, inCorrelated bool, totalJoinSteps int) bool {
+	return hasAnyWhere || inCorrelated || totalJoinSteps > 1
 }
 
 func collectMaterializedCTEs(roots []*PlanNode, cteNames map[string]struct{}) map[string]struct{} {

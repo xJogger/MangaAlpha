@@ -1,8 +1,10 @@
 package ingest
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -204,5 +206,231 @@ func TestCoordinatorWatchActiveWriteRespectsMaxWaitCap(t *testing.T) {
 	logEntry := waitIngestTerminal(t, coord, receipt.IngestID)
 	if logEntry.Status != StatusFailed {
 		t.Fatalf("status = %q, want %q after MaxActiveWriteWait cap", logEntry.Status, StatusFailed)
+	}
+}
+
+func TestCoordinatorWatchDefersFirstSeenFreshlyModifiedFile(t *testing.T) {
+	t.Parallel()
+	store := openIngestTestStore(t)
+	ctx := t.Context()
+
+	root := t.TempDir()
+	seriesDir := filepath.Join(root, "FreshCopy")
+	if err := os.MkdirAll(seriesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seriesDir, "Vol01.cbz"), []byte("partial"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	lib := database.Library{
+		ID: "lib-fresh", Name: "Fresh Local", ProviderType: database.ProviderLocal,
+		RootCID: "local:" + root, RootPath: root, Enabled: true,
+	}
+	if err := store.UpsertLibrary(ctx, lib); err != nil {
+		t.Fatal(err)
+	}
+
+	coord := NewWithOptions(store, nil, nil, nil, nil, Options{
+		DelayUnit:          time.Millisecond,
+		MinAggregateWindow: 5 * time.Millisecond,
+		MaxAggregateWindow: 15 * time.Millisecond,
+		RetryDelays:        []time.Duration{10 * time.Millisecond},
+		ActiveWriteDelay:   40 * time.Millisecond,
+		MaxActiveWriteWait: 5 * time.Second,
+	})
+	defer coord.Close()
+
+	var listCalls atomic.Int32
+	stableMod := time.Now().UTC().Add(-5 * time.Second)
+	coord.localListDirFn = func(rootPath, relDir string) ([]localfs.Entry, error) {
+		call := listCalls.Add(1)
+		// Call 1 sees a non-empty file modified right now (still being copied);
+		// Call 2 sees the file grew; Call 3+ sees the file stabilized.
+		switch call {
+		case 1:
+			return []localfs.Entry{{RelPath: "FreshCopy/Vol01.cbz", Name: "Vol01.cbz", Size: 1024, ModifiedAt: time.Now().UTC()}}, nil
+		case 2:
+			return []localfs.Entry{{RelPath: "FreshCopy/Vol01.cbz", Name: "Vol01.cbz", Size: 4096, ModifiedAt: stableMod}}, nil
+		default:
+			return []localfs.Entry{{RelPath: "FreshCopy/Vol01.cbz", Name: "Vol01.cbz", Size: 4096, ModifiedAt: stableMod}}, nil
+		}
+	}
+
+	zero := 0
+	receipt, err := coord.Notify(ctx, NotifyRequest{
+		Source:    "watch-agent",
+		LibraryID: lib.ID,
+		Paths:     []string{"FreshCopy"},
+		DelaySec:  &zero,
+	})
+	if err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+	logEntry := waitIngestTerminal(t, coord, receipt.IngestID)
+	if logEntry.Status != StatusSuccess || logEntry.BooksAdded != 1 {
+		t.Fatalf("logEntry = %+v", logEntry)
+	}
+	if got := listCalls.Load(); got < 3 {
+		t.Fatalf("expected >= 3 list calls (defer freshly modified first observation + growth), got %d", got)
+	}
+}
+
+func TestCoordinatorDeleteChildFileWithMissingParentClearsOrphan(t *testing.T) {
+	t.Parallel()
+	store := openIngestTestStore(t)
+	ctx := t.Context()
+
+	root := t.TempDir()
+	keepDir := filepath.Join(root, "KeepSeries")
+	goneDir := filepath.Join(root, "GoneSeries")
+	if err := os.MkdirAll(keepDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(goneDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(keepDir, "Keep01.cbz"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(goneDir, "Vol01.cbz"), []byte("gone"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	lib := database.Library{
+		ID: "lib-del-child", Name: "Del Local", ProviderType: database.ProviderLocal,
+		RootCID: "local:" + root, RootPath: root, Enabled: true,
+	}
+	if err := store.UpsertLibrary(ctx, lib); err != nil {
+		t.Fatal(err)
+	}
+
+	coord := NewWithOptions(store, nil, nil, nil, nil, Options{
+		DelayUnit:          time.Millisecond,
+		MinAggregateWindow: 5 * time.Millisecond,
+		MaxAggregateWindow: 15 * time.Millisecond,
+	})
+	defer coord.Close()
+
+	zero := 0
+	initReceipt, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: lib.ID,
+		Paths:     []string{"KeepSeries", "GoneSeries"},
+		DelaySec:  &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := waitIngestTerminal(t, coord, initReceipt.IngestID); res.Status != StatusSuccess || res.BooksAdded != 2 {
+		t.Fatalf("initial ingest = %+v", res)
+	}
+
+	// Remove both parent dir and child file, then notify ONLY the child comic file path.
+	if err := os.RemoveAll(goneDir); err != nil {
+		t.Fatal(err)
+	}
+	delReceipt, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID: lib.ID,
+		Paths:     []string{"GoneSeries/Vol01.cbz"},
+		Action:    ActionDelete,
+		DelaySec:  &zero,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	delLog := waitIngestTerminal(t, coord, delReceipt.IngestID)
+	if delLog.Status != StatusSuccess || delLog.BooksRemoved != 1 {
+		t.Fatalf("delete child+parent ingest = %+v, want BooksRemoved=1", delLog)
+	}
+	var remaining int
+	if err := store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM books WHERE library_id=?`, lib.ID).Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
+	if remaining != 1 {
+		t.Fatalf("remaining books = %d, want 1 (orphan must be cleared)", remaining)
+	}
+}
+
+type captureOfflineScraper struct {
+	mu  sync.Mutex
+	ids []string
+}
+
+func (s *captureOfflineScraper) ScrapeSeriesIDsOffline(_ context.Context, seriesIDs []string) {
+	s.mu.Lock()
+	s.ids = append(s.ids, seriesIDs...)
+	s.mu.Unlock()
+}
+
+func (s *captureOfflineScraper) snapshot() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.ids...)
+}
+
+func TestCoordinatorHiddenUnionParentPreservesMemberScrape(t *testing.T) {
+	t.Parallel()
+	store := openIngestTestStore(t)
+	ctx := t.Context()
+
+	root := t.TempDir()
+	seriesDir := filepath.Join(root, "MemberManga")
+	if err := os.MkdirAll(seriesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seriesDir, "Vol01.cbz"), []byte("cbz"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	memberLib := database.Library{
+		ID: "lib-phys-member", Name: "Member Local", ProviderType: database.ProviderLocal,
+		RootCID: "local:" + root, RootPath: root, Enabled: true,
+	}
+	if err := store.UpsertLibrary(ctx, memberLib); err != nil {
+		t.Fatal(err)
+	}
+	unionLib, _, err := store.CreateUnionLibrary(ctx, "Hidden Union", false, []string{memberLib.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `UPDATE libraries SET enabled=0 WHERE id=?`, unionLib.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	coord := NewWithOptions(store, nil, nil, nil, nil, Options{
+		DelayUnit:          time.Millisecond,
+		MinAggregateWindow: 5 * time.Millisecond,
+		MaxAggregateWindow: 15 * time.Millisecond,
+	})
+	defer coord.Close()
+	scraper := &captureOfflineScraper{}
+	coord.SetScraper(scraper)
+
+	zero := 0
+	triggerScrape := true
+	receipt, err := coord.Notify(ctx, NotifyRequest{
+		LibraryID:     memberLib.ID,
+		Paths:         []string{"MemberManga"},
+		DelaySec:      &zero,
+		TriggerScrape: &triggerScrape,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	logEntry := waitIngestTerminal(t, coord, receipt.IngestID)
+	if logEntry.Status != StatusSuccess || !logEntry.ScrapeTriggered {
+		t.Fatalf("ingest with hidden parent union = %+v, want success + scrapeTriggered=true", logEntry)
+	}
+	scraped := scraper.snapshot()
+	if len(scraped) == 0 {
+		t.Fatal("expected enabled physical member library to trigger offline scrape when parent union is disabled")
+	}
+	// Verify hidden union library was NOT refreshed with the new book.
+	var unionBooks int
+	if err := store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM books WHERE library_id=?`, unionLib.ID).Scan(&unionBooks); err != nil {
+		t.Fatal(err)
+	}
+	if unionBooks != 0 {
+		t.Fatalf("hidden union library should not be refreshed on member ingest, got %d books", unionBooks)
 	}
 }

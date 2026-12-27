@@ -756,8 +756,12 @@ func (m *BatchManager) selectMissingUnbound(ctx context.Context, libraryID strin
 		}
 		isUnion = lib.IsUnion()
 	}
+	hasThumbExpr := `c.series_id IS NOT NULL`
+	if isUnion {
+		hasThumbExpr = `(c.series_id IS NOT NULL OR EXISTS (SELECT 1 FROM union_series_sources uss JOIN series_thumbnails mct ON mct.series_id=uss.source_series_id WHERE uss.union_series_id=s.id))`
+	}
 	query := `
-SELECT s.id,s.name,c.series_id IS NOT NULL
+SELECT s.id,s.name,` + hasThumbExpr + `
 FROM series s LEFT JOIN series_metadata sm ON sm.series_id=s.id
 LEFT JOIN series_thumbnails c ON c.series_id=s.id
 WHERE s.library_id=? AND NOT (` + batchBoundCover + `)
@@ -833,7 +837,8 @@ func (m *BatchManager) selectMissingUnboundFiltered(ctx context.Context, library
 	}
 
 	query := `
-SELECT s.id,s.name,c.series_id IS NOT NULL,
+SELECT s.id,s.name,
+ (c.series_id IS NOT NULL OR EXISTS (SELECT 1 FROM union_series_sources uss JOIN series_thumbnails mct ON mct.series_id=uss.source_series_id WHERE uss.union_series_id=s.id)),
  ` + unionFirstBookWinningProviderSQL + `
 FROM series s LEFT JOIN series_metadata sm ON sm.series_id=s.id
 LEFT JOIN series_thumbnails c ON c.series_id=s.id

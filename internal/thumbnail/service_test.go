@@ -1081,3 +1081,165 @@ func TestWaitInflightAndCloseDrainMaybeGenerate(t *testing.T) {
 		t.Fatalf("WaitInflight after Close = %v, want nil", err)
 	}
 }
+
+func TestServiceClearAndOrphanCleanupIncludeBookThumbnailsAndBgmCoverPath(t *testing.T) {
+	store, first, second := thumbnailTestStore(t)
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	service, err := NewWithDataDir(store, filepath.Join(dataDir, "cache", "thumbnails"), dataDir, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	page := testPNG(t, 120, 160)
+	if err := service.GenerateBookThumbnail(ctx, first, page); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Generate(ctx, first, page); err != nil {
+		t.Fatal(err)
+	}
+	// Plant an aged orphan in book-thumbnails/ and confirm cleanupOrphans removes it while preserving live thumbnail.
+	orphanPath := filepath.Join(service.bookThumbnailDir, "aged-orphan.jpg")
+	if err := os.WriteFile(orphanPath, []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-10 * time.Minute)
+	if err := os.Chtimes(orphanPath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.cleanupOrphans(ctx); err != nil {
+		t.Fatalf("cleanupOrphans: %v", err)
+	}
+	if _, err := os.Stat(orphanPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("aged book thumbnail orphan was not deleted: err=%v", err)
+	}
+	if _, ok, err := service.GetCachedBookThumbnail(ctx, first); err != nil || !ok {
+		t.Fatalf("live book thumbnail unexpectedly removed: ok=%v err=%v", ok, err)
+	}
+
+	// Clear() must wipe BOTH series_thumbnails and book_thumbnails (DB + disk).
+	if err := service.Clear(ctx); err != nil {
+		t.Fatalf("Clear: %v", err)
+	}
+	var bookThumbCount int
+	if err := store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM book_thumbnails`).Scan(&bookThumbCount); err != nil {
+		t.Fatal(err)
+	}
+	if bookThumbCount != 0 {
+		t.Fatalf("book_thumbnails count after Clear = %d, want 0", bookThumbCount)
+	}
+	entries, err := os.ReadDir(service.bookThumbnailDir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("book-thumbnails dir not empty after Clear: entries=%d err=%v", len(entries), err)
+	}
+
+	// ClearBangumiCovers() must also clear book_metadata.bgm_cover_path.
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO book_metadata(book_id,bgm_subject_id,bgm_cover_path,updated_at) VALUES(?,123,'bgm_123.jpg','')`, second.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.ClearBangumiCovers(ctx); err != nil {
+		t.Fatalf("ClearBangumiCovers: %v", err)
+	}
+	var bgmPath string
+	if err := store.DB().QueryRowContext(ctx, `SELECT bgm_cover_path FROM book_metadata WHERE book_id=?`, second.ID).Scan(&bgmPath); err != nil {
+		t.Fatal(err)
+	}
+	if bgmPath != "" {
+		t.Fatalf("book_metadata.bgm_cover_path after ClearBangumiCovers = %q, want empty", bgmPath)
+	}
+}
+
+func TestServiceCloseCancelsAndDrainsDetachedWarmers(t *testing.T) {
+	store, first, _ := thumbnailTestStore(t)
+	ctx := t.Context()
+	service, err := New(store, filepath.Join(t.TempDir(), "series"), slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series_metadata(series_id,bgm_subject_id,bgm_cover_url,updated_at) VALUES(?,555,'https://example.test/c.jpg','')`, first.SeriesID); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	service.SetBangumiCoverFetcher(func(fctx context.Context, _ string, _ int64) ([]byte, error) {
+		close(started)
+		<-fctx.Done()
+		close(canceled)
+		return nil, fctx.Err()
+	})
+	reqCtx, reqCancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer reqCancel()
+	_, _, _ = service.GetForThumbnail(reqCtx, first.SeriesID)
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("detached Bangumi cover fetcher never started")
+	}
+	service.Close()
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Service.Close did not cancel detached cover warmer goroutine")
+	}
+}
+
+func TestCompressWithMaxEdgeUsesEinkimgGuard(t *testing.T) {
+	// 16-bit PNG exceeding 20M pixel cap (5000 x 5000 = 25M > 20M) must be rejected before full decode.
+	var hdr bytes.Buffer
+	hdr.Write([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	// IHDR chunk: length=13, width=5000, height=5000, bitDepth=16, colorType=2 (RGB)
+	ihdr := []byte{
+		0x00, 0x00, 0x00, 0x0d,
+		'I', 'H', 'D', 'R',
+		0x00, 0x00, 0x13, 0x88, // 5000
+		0x00, 0x00, 0x13, 0x88, // 5000
+		16, 2, 0, 0, 0,
+		0, 0, 0, 0, // dummy CRC (DecodeConfig reads dimensions/depth before CRC)
+	}
+	hdr.Write(ihdr)
+	if _, _, _, err := compressWithMaxEdge(hdr.Bytes(), 300); err == nil {
+		t.Fatal("expected 25M 16-bit PNG to be rejected by einkimg.CheckImageSafe 20M cap")
+	}
+}
+
+func TestBatchSelectMissingUnboundSkipsUnionSeriesWithMemberThumbnail(t *testing.T) {
+	ctx := t.Context()
+	store, first, _ := thumbnailTestStore(t)
+	dataDir := t.TempDir()
+	service, err := NewWithDataDir(store, filepath.Join(dataDir, "cache", "thumbnails"), dataDir, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	// Cache thumbnail on physical member series ONLY (not on union series).
+	if err := service.Generate(ctx, first, testPNG(t, 120, 160)); err != nil {
+		t.Fatal(err)
+	}
+	unionLib, _, err := store.CreateUnionLibrary(ctx, "Cover Union", false, []string{first.LibraryID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batchMgr := NewBatchManager(store, nil, service, slog.Default())
+	defer batchMgr.Close()
+
+	missing, err := batchMgr.selectMissingUnbound(ctx, unionLib.ID, true, 0)
+	if err != nil {
+		t.Fatalf("selectMissingUnbound: %v", err)
+	}
+	if len(missing) != 0 {
+		t.Fatalf("union series with valid physical member thumbnail should be skipped, got %+v", missing)
+	}
+	filtered, err := batchMgr.selectMissingUnboundFiltered(ctx, unionLib.ID, MissingUnboundOptions{
+		IncludeLocal: true, IncludeRemote: true, RemoteAll: true,
+	})
+	if err != nil {
+		t.Fatalf("selectMissingUnboundFiltered: %v", err)
+	}
+	if len(filtered) != 0 {
+		t.Fatalf("selectMissingUnboundFiltered should skip union series with valid member thumbnail, got %+v", filtered)
+	}
+}

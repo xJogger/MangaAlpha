@@ -138,11 +138,13 @@ type App struct {
 	shutdownCh     chan struct{}
 	shutdownChOnce sync.Once
 
-	lanMu     sync.Mutex
-	lanServer *http.Server
-	lanPort   int
-	lanAddr   string
-	lanErr    string
+	lanOpMu       sync.Mutex
+	lanMu         sync.Mutex
+	lanServer     *http.Server
+	lanBaseCancel context.CancelFunc
+	lanPort       int
+	lanAddr       string
+	lanErr        string
 }
 
 func New(ctx context.Context, options Options) (*App, error) {
@@ -690,6 +692,13 @@ func (a *App) StartLANServer(port int) (string, error) {
 		return "", err
 	}
 
+	a.lanOpMu.Lock()
+	defer a.lanOpMu.Unlock()
+
+	if a.isShuttingDown() {
+		return "", httpserver.ErrServerShuttingDown
+	}
+
 	a.lanMu.Lock()
 	if a.lanServer != nil && a.lanPort == port {
 		addr := a.lanAddr
@@ -697,7 +706,9 @@ func (a *App) StartLANServer(port int) (string, error) {
 		return addr, nil
 	}
 	prev := a.lanServer
+	prevCancel := a.lanBaseCancel
 	a.lanServer = nil
+	a.lanBaseCancel = nil
 	a.lanPort = 0
 	a.lanAddr = ""
 	a.lanErr = ""
@@ -705,8 +716,18 @@ func (a *App) StartLANServer(port int) (string, error) {
 
 	if prev != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = prev.Shutdown(ctx)
+		shErr := prev.Shutdown(ctx)
 		cancel()
+		if prevCancel != nil {
+			prevCancel()
+		}
+		if shErr != nil {
+			_ = prev.Close()
+		}
+	}
+
+	if a.isShuttingDown() {
+		return "", httpserver.ErrServerShuttingDown
 	}
 
 	addr := net.JoinHostPort("0.0.0.0", strconv.Itoa(port))
@@ -724,15 +745,23 @@ func (a *App) StartLANServer(port int) (string, error) {
 		})
 		return "", err
 	}
+	lanBaseCtx, lanBaseCancel := context.WithCancel(context.Background())
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           a.rawHandler,
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       2 * time.Minute,
+		BaseContext:       func(net.Listener) context.Context { return lanBaseCtx },
 	}
 	bound := listener.Addr().String()
+	if a.isShuttingDown() {
+		lanBaseCancel()
+		_ = listener.Close()
+		return "", httpserver.ErrServerShuttingDown
+	}
 	a.lanMu.Lock()
 	a.lanServer = srv
+	a.lanBaseCancel = lanBaseCancel
 	a.lanPort = port
 	a.lanAddr = bound
 	a.lanErr = ""
@@ -753,11 +782,13 @@ func (a *App) StartLANServer(port int) (string, error) {
 			a.lanMu.Lock()
 			if a.lanServer == srv {
 				a.lanServer = nil
+				a.lanBaseCancel = nil
 				a.lanPort = 0
 				a.lanAddr = ""
 				a.lanErr = err.Error()
 			}
 			a.lanMu.Unlock()
+			lanBaseCancel()
 			a.diag.Record(diagnostics.Event{
 				Level:     diagnostics.LevelError,
 				Component: "app",
@@ -772,15 +803,26 @@ func (a *App) StartLANServer(port int) (string, error) {
 	return bound, nil
 }
 
+func (a *App) isShuttingDown() bool {
+	a.srvMu.Lock()
+	defer a.srvMu.Unlock()
+	return a.shuttingDown
+}
+
 func (a *App) StopLANServer() error {
 	return a.stopLANServer(context.Background())
 }
 
 func (a *App) stopLANServer(ctx context.Context) error {
+	a.lanOpMu.Lock()
+	defer a.lanOpMu.Unlock()
+
 	a.lanMu.Lock()
 	srv := a.lanServer
+	baseCancel := a.lanBaseCancel
 	port := a.lanPort
 	a.lanServer = nil
+	a.lanBaseCancel = nil
 	a.lanPort = 0
 	a.lanAddr = ""
 	a.lanErr = ""
@@ -791,6 +833,9 @@ func (a *App) stopLANServer(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	err := srv.Shutdown(ctx)
+	if baseCancel != nil {
+		baseCancel()
+	}
 	if err != nil {
 		_ = srv.Close()
 	}
@@ -887,6 +932,9 @@ func (a *App) Start() (<-chan error, error) {
 	errCh := make(chan error, 1)
 	a.errCh = errCh
 	a.errChClosed = false
+	warmCtx, warmCancel := context.WithCancel(context.Background())
+	warmDone := make(chan struct{})
+	a.warmCancel, a.warmDone = warmCancel, warmDone
 	a.srvMu.Unlock()
 
 	a.logger.Info("server listening", "address", addr, "port", boundPort, "startup_duration_ms", time.Since(a.initStartedAt).Milliseconds())
@@ -898,13 +946,11 @@ func (a *App) Start() (<-chan error, error) {
 		Detail:    "HTTP server started",
 		Meta:      map[string]any{"port": boundPort, "version": buildinfo.Version},
 	})
-	ctx, cancel := context.WithCancel(context.Background())
-	a.warmCancel, a.warmDone = cancel, make(chan struct{})
 	stagger := a.stagger
 	go func() {
-		defer close(a.warmDone)
+		defer close(warmDone)
 		if a.upgradeGate != nil {
-			if err := a.upgradeGate.WaitReady(ctx); err != nil {
+			if err := a.upgradeGate.WaitReady(warmCtx); err != nil {
 				return
 			}
 		}
@@ -912,23 +958,23 @@ func (a *App) Start() (<-chan error, error) {
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
-			if !waitContextDelay(ctx, stagger.WarmShelfDelay) {
+			if !waitContextDelay(warmCtx, stagger.WarmShelfDelay) {
 				return
 			}
-			a.store.WarmShelf(ctx)
+			a.store.WarmShelf(warmCtx)
 		}()
 		if a.metadata != nil {
 			bgWG.Add(1)
 			go func() {
 				defer bgWG.Done()
-				if !waitContextDelay(ctx, stagger.GalleryMaintenanceDelay) {
+				if !waitContextDelay(warmCtx, stagger.GalleryMaintenanceDelay) {
 					return
 				}
 				a.metadata.StartGalleryMaintenance()
 			}()
 		}
 		if a.fsWatch != nil {
-			a.fsWatch.Start(ctx)
+			a.fsWatch.Start(warmCtx)
 		}
 		if a.cd2Watch != nil {
 			bgWG.Add(1)
@@ -1034,8 +1080,11 @@ func (a *App) cancelWork() {
 	if a.httpSrv != nil {
 		a.httpSrv.CloseSSE()
 	}
-	if a.warmCancel != nil {
-		a.warmCancel()
+	a.srvMu.Lock()
+	warmCancel := a.warmCancel
+	a.srvMu.Unlock()
+	if warmCancel != nil {
+		warmCancel()
 	}
 	if a.pipelines != nil {
 		a.pipelines.Stop()
@@ -1076,9 +1125,9 @@ func (a *App) CloseContext(ctx context.Context) error {
 
 func (a *App) closeResources() error {
 	a.signalShutdownCh()
-	_ = a.StopLANServer()
 	a.srvMu.Lock()
 	a.shuttingDown = true
+	warmDone := a.warmDone
 	targets := make([]*activeHTTPServer, 0, 1+len(a.drainingSrvs))
 	if a.activeSrv != nil {
 		targets = append(targets, a.activeSrv)
@@ -1087,13 +1136,14 @@ func (a *App) closeResources() error {
 		targets = append(targets, inst)
 	}
 	a.srvMu.Unlock()
+	_ = a.StopLANServer()
 	for _, inst := range targets {
 		inst.cancelBase()
 		_ = inst.srv.Close()
 		<-inst.done
 	}
-	if a.warmDone != nil {
-		<-a.warmDone
+	if warmDone != nil {
+		<-warmDone
 	}
 	a.upgradeWG.Wait()
 	a.bgGateWG.Wait()

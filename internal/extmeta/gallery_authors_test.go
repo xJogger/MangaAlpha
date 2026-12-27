@@ -625,3 +625,47 @@ func TestExternalMetadataAndSearchCandidatesResolveGalleryAuthors(t *testing.T) 
 		t.Fatalf("RefreshGalleryAuthors(all) on already translated series = %+v", allRes)
 	}
 }
+
+func TestRefreshGalleryAuthorsSkipsAgentOrigin(t *testing.T) {
+	ctx := context.Background()
+	store, manager, root := newTestManager(t, ManagerOptions{})
+	seedMetadataLibrary(t, store, "lib-main", true)
+	upstream := filepath.Join(root, "gallery_agent.sqlite")
+	createAuthorRefreshFixtureGallery(t, upstream)
+
+	src := addManagerSource(t, manager, database.MetadataSource{
+		Name:           "Gallery Agent Guard",
+		Kind:           KindOfflineSQLite,
+		SchemaType:     SchemaGalleryV1,
+		LocalPath:      upstream,
+		TagDisplayMode: string(ModeZH),
+		TitleMode:      "zh_clean",
+		Enabled:        true,
+	})
+	syncManagerFixture(t, manager, src, false, "success")
+
+	seedMetadataSeries(t, store, "s-agent", "lib-main", "Agent Curated Work")
+	execManagerFixture(t, store.DB(), `
+INSERT INTO series_metadata(series_id, ext_source_id, ext_entry_id, match_origin, title, title_sort, authors_json, authors_lock, updated_at)
+VALUES('s-agent', ?, '201', 'agent', 'Agent Title', 'Agent Title', '[{"name":"Agent 精修画师","role":"writer"}]', 0, '2026-01-01T00:00:00Z')`, src.ID)
+	execManagerFixture(t, store.DB(), `INSERT INTO series_authors(series_id, name, role) VALUES('s-agent', 'Agent 精修画师', 'writer')`)
+	if err := store.UpsertSeriesSourceBindings(ctx, []database.SeriesSourceBinding{
+		{SeriesID: "s-agent", SourceID: src.ID, EntryID: "201", MatchOrigin: "agent"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	beforeMeta, beforeAuth := snapshotSeriesMetadataAndAuthors(t, store.DB(), "s-agent")
+	res, err := manager.RefreshGalleryAuthors(ctx, GalleryAuthorRefreshOptions{SourceID: src.ID})
+	if err != nil {
+		t.Fatalf("RefreshGalleryAuthors: %v", err)
+	}
+	if res.Scanned != 1 || res.Updated != 0 || res.SkippedLockedOrManual != 1 {
+		t.Fatalf("unexpected stats for agent-curated series: %+v", res)
+	}
+	afterMeta, afterAuth := snapshotSeriesMetadataAndAuthors(t, store.DB(), "s-agent")
+	if afterMeta != beforeMeta || !reflect.DeepEqual(afterAuth, beforeAuth) {
+		t.Fatalf("RefreshGalleryAuthors mutated match_origin='agent' series!\nbefore=%+v %+v\nafter=%+v %+v",
+			beforeMeta, beforeAuth, afterMeta, afterAuth)
+	}
+}

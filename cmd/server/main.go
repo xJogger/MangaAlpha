@@ -75,13 +75,10 @@ func main() {
 
 	trayMode := isWindowsTrayEnabled(*noTray)
 	shelfURL := localAdminURL(*host, *port)
-	if err != nil {
-		_, _ = fmt.Fprintln(os.Stderr, err)
-		if trayMode {
-			showStartupErrorDialog(err, *port, shelfURL, "")
-		}
-		os.Exit(1)
-	}
+	exitOnStartupError(err, trayMode, *port, shelfURL)
+	dirLock, lockErr := acquireDataDirLock(dataDir)
+	exitOnStartupError(lockErr, trayMode, *port, shelfURL)
+	defer dirLock.Release()
 	cleanupStaleUpdateFilesForCurrentExe()
 
 	logger, logPath, closeLogger := newServerLogger(dataDir, trayMode)
@@ -230,6 +227,7 @@ func main() {
 		os.Exit(1)
 	}
 	closeLogger()
+	dirLock.Release()
 	restartDataDir := dataDir
 	if explicitDataDir {
 		restartDataDir = ""
@@ -310,6 +308,17 @@ func openURL(goos, url string) error {
 	}
 	go func() { _ = command.Wait() }()
 	return nil
+}
+
+func exitOnStartupError(err error, trayMode bool, port int, shelfURL string) {
+	if err == nil {
+		return
+	}
+	_, _ = fmt.Fprintln(os.Stderr, err)
+	if trayMode {
+		showStartupErrorDialog(err, port, shelfURL, "")
+	}
+	os.Exit(1)
 }
 
 func browserCommand(goos, url string) (string, []string, error) {

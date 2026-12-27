@@ -358,7 +358,7 @@ func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry)
 				if pStatErr != nil && (errors.Is(pStatErr, context.DeadlineExceeded) || errors.Is(pStatErr, context.Canceled)) {
 					return nil, false, false, false, "", fmt.Errorf("stat local %s: %w", parentRel, pStatErr)
 				}
-				if pStatErr == nil && pInfo.isDir {
+				if (pStatErr == nil && pInfo.isDir) || (errors.Is(pStatErr, fs.ErrNotExist) && parentRel != ".") {
 					relDir = parentRel
 				}
 			}
@@ -546,22 +546,11 @@ func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry)
 	}
 
 	// Zero-unpack active-write deferral for watch-triggered local refreshes:
-	// if any comic archive is still 0 bytes or growing relative to the previous snapshot,
-	// defer without incrementing failure retryCount (capped by MaxActiveWriteWait = 30m).
+	// if any comic archive is still 0 bytes, newly modified within the active-write window,
+	// or still growing relative to the previous snapshot, defer without incrementing failure
+	// retryCount (capped by MaxActiveWriteWait = 30m).
 	if entry.watchTriggered && entry.action != ActionDelete {
-		deferReason := ""
-		for relPath, curStat := range currentSnap {
-			if curStat.size == 0 {
-				deferReason = "local comic file is still empty (size=0); deferring"
-				break
-			}
-			if prev, seen := entry.localFileSnap[relPath]; seen {
-				if curStat.size != prev.size || !curStat.modTime.Equal(prev.modTime) {
-					deferReason = "local comic file is still growing; deferring"
-					break
-				}
-			}
-		}
+		deferReason := c.checkLocalActiveWriteDeferral(entry, currentSnap)
 		entry.localFileSnap = currentSnap
 		if deferReason != "" {
 			if c.nowFn().Sub(entry.firstSeen) < c.maxActiveWriteWait {
@@ -584,6 +573,26 @@ func (c *Coordinator) collectLocalDirs(ctx context.Context, entry *pendingEntry)
 		}
 	}
 	return out, false, false, truncated || depthTruncated, "", nil
+}
+
+func (c *Coordinator) checkLocalActiveWriteDeferral(entry *pendingEntry, currentSnap map[string]localFileStat) string {
+	now := c.nowFn()
+	activeWindow := min(c.activeWriteDelay, 2*time.Second)
+	for relPath, curStat := range currentSnap {
+		if curStat.size == 0 {
+			return "local comic file is still empty (size=0); deferring"
+		}
+		if prev, seen := entry.localFileSnap[relPath]; seen {
+			if curStat.size != prev.size || !curStat.modTime.Equal(prev.modTime) {
+				return "local comic file is still growing; deferring"
+			}
+			continue
+		}
+		if activeWindow > 0 && !curStat.modTime.IsZero() && now.Sub(curStat.modTime) < activeWindow && curStat.modTime.Sub(now) <= time.Minute {
+			return "local comic file was just modified; deferring to confirm write completion"
+		}
+	}
+	return ""
 }
 
 func makeEmptyLocalScopedDir(rootName, relDir string) database.ScopedRefreshDir {
@@ -809,99 +818,13 @@ func (c *Coordinator) collect115Dirs(
 		return nil
 	}
 
+	var missingParentRel string
 	handleMissing115 := func() ([]database.ScopedRefreshDir, bool, bool, string, error) {
-		// On explicit delete, immediately check DB + probe root and wipe cleanly.
-		// On refresh, retry with backoff for CD2->115 eventual consistency first.
-		if entry.action != ActionDelete && !isFinalAttempt {
-			return nil, true, false, "115 target folder not yet visible; retrying", nil
-		}
-		var parentCIDs []string
-		if entry.target.isCID {
-			if entry.recursive {
-				var dirRel string
-				if err := c.store.DB().QueryRowContext(ctx, `SELECT relative_path FROM series WHERE library_id=? AND cid=? AND one_shot=0 LIMIT 1`, lib.ID, entry.target.cid).Scan(&dirRel); err == nil {
-					dirRel = normalize115RelDir(dirRel)
-				} else if !errors.Is(err, sql.ErrNoRows) {
-					return nil, false, false, "", err
-				}
-				if dirRel == "" {
-					var oneShotRel string
-					if err := c.store.DB().QueryRowContext(ctx, `
-SELECT s.relative_path
-FROM books b
-JOIN series s ON s.id=b.series_id
-WHERE b.library_id=? AND b.parent_cid=? AND s.one_shot=1
-LIMIT 1`, lib.ID, entry.target.cid).Scan(&oneShotRel); err == nil {
-						oneShotRel = strings.ReplaceAll(strings.TrimSpace(oneShotRel), "\\", "/")
-						if oneShotRel != "" {
-							dirRel = normalize115RelDir(path.Dir(oneShotRel))
-						}
-					} else if !errors.Is(err, sql.ErrNoRows) {
-						return nil, false, false, "", err
-					}
-				}
-				if dirRel != "" {
-					var qErr error
-					parentCIDs, qErr = c.existing115ParentCIDsForFullRel(ctx, lib.ID, dirRel, true, false)
-					if qErr != nil {
-						return nil, false, false, "", qErr
-					}
-				}
-			}
-			if len(parentCIDs) == 0 {
-				var exists bool
-				if err := c.store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM books WHERE library_id=? AND parent_cid=?)`, lib.ID, entry.target.cid).Scan(&exists); err != nil {
-					return nil, false, false, "", err
-				}
-				if exists {
-					parentCIDs = []string{entry.target.cid}
-				}
-			}
-		} else if rootInfo, rErr := c.cached115RootPath(ctx, lib, false); rErr == nil {
-			rootName := rootInfo.rootName
-			if lib.RootCID == "0" || strings.TrimSpace(rootName) == "" {
-				rootName = lib.Name
-			}
-			var qErr error
-			parentCIDs, qErr = c.existing115ParentCIDsForPath(ctx, lib, rootName, entry.target.relPath, entry.recursive, false)
-			if qErr != nil {
-				return nil, false, false, "", qErr
-			}
-		}
-
-		if len(parentCIDs) == 0 {
-			if entry.action == ActionDelete {
-				return nil, false, false, "", nil
-			}
-			return nil, true, false, "115 target folder not found after retries", nil
-		}
-		if entry.action != ActionDelete && len(entry.expectFiles) > 0 {
-			return nil, true, false, "115 target folder not found for expected files", nil
-		}
-		if err := probe115RootNonEmpty(); err != nil {
-			return nil, false, false, "", err
-		}
-		dirs := make([]database.ScopedRefreshDir, 0, len(parentCIDs))
-		for _, pcid := range parentCIDs {
-			dirs = append(dirs, database.ScopedRefreshDir{ParentCID: pcid, Files: nil})
-		}
-		return dirs, false, false, "", nil
+		return c.handleMissing115Entry(ctx, lib, entry, isFinalAttempt, missingParentRel, probe115RootNonEmpty)
 	}
 
-	var detail oneonefive.FolderDetail
-	var err error
-	if entry.target.isCID {
-		detail, err = c.one115.FolderInfoWithPaths(ctx, entry.target.cid)
-	} else {
-		detail, err = c.one115.FolderInfoByPath(ctx, entry.target.abs115Path)
-		if err != nil && oneonefive.IsNotFoundError(err) && isComic(path.Base(entry.target.abs115Path)) {
-			// Caller notified a specific comic file path; try its parent folder.
-			parentAbs := oneonefive.NormalizeAbsPath(path.Dir(entry.target.abs115Path))
-			if pDetail, pErr := c.one115.FolderInfoByPath(ctx, parentAbs); pErr == nil {
-				detail, err = pDetail, nil
-			}
-		}
-	}
+	detail, resolvedMissingParent, err := c.resolve115FolderTarget(ctx, entry)
+	missingParentRel = resolvedMissingParent
 	if err != nil {
 		if oneonefive.IsNotFoundError(err) {
 			return handleMissing115()
@@ -1385,6 +1308,132 @@ func cleanSlashPath(raw string) string {
 		cleaned = strings.TrimRight(cleaned, "/")
 	}
 	return cleaned
+}
+
+func (c *Coordinator) resolve115FolderTarget(ctx context.Context, entry *pendingEntry) (oneonefive.FolderDetail, string, error) {
+	if entry.target.isCID {
+		detail, err := c.one115.FolderInfoWithPaths(ctx, entry.target.cid)
+		return detail, "", err
+	}
+	detail, err := c.one115.FolderInfoByPath(ctx, entry.target.abs115Path)
+	if err == nil || !oneonefive.IsNotFoundError(err) || !isComic(path.Base(entry.target.abs115Path)) {
+		return detail, "", err
+	}
+	// Caller notified a specific comic file path; try its parent folder.
+	parentAbs := oneonefive.NormalizeAbsPath(path.Dir(entry.target.abs115Path))
+	pDetail, pErr := c.one115.FolderInfoByPath(ctx, parentAbs)
+	if pErr == nil {
+		return pDetail, "", nil
+	}
+	if oneonefive.IsNotFoundError(pErr) {
+		if parentRel := path.Dir(entry.target.relPath); parentRel != "" && parentRel != "." {
+			return detail, parentRel, err
+		}
+	}
+	return detail, "", err
+}
+
+func (c *Coordinator) resolveMissing115CIDParentCIDs(ctx context.Context, lib database.Library, entry *pendingEntry) ([]string, error) {
+	var parentCIDs []string
+	if entry.recursive {
+		var dirRel string
+		if err := c.store.DB().QueryRowContext(ctx, `SELECT relative_path FROM series WHERE library_id=? AND cid=? AND one_shot=0 LIMIT 1`, lib.ID, entry.target.cid).Scan(&dirRel); err == nil {
+			dirRel = normalize115RelDir(dirRel)
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		if dirRel == "" {
+			var oneShotRel string
+			if err := c.store.DB().QueryRowContext(ctx, `
+SELECT s.relative_path
+FROM books b
+JOIN series s ON s.id=b.series_id
+WHERE b.library_id=? AND b.parent_cid=? AND s.one_shot=1
+LIMIT 1`, lib.ID, entry.target.cid).Scan(&oneShotRel); err == nil {
+				oneShotRel = strings.ReplaceAll(strings.TrimSpace(oneShotRel), "\\", "/")
+				if oneShotRel != "" {
+					dirRel = normalize115RelDir(path.Dir(oneShotRel))
+				}
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				return nil, err
+			}
+		}
+		if dirRel != "" {
+			var qErr error
+			parentCIDs, qErr = c.existing115ParentCIDsForFullRel(ctx, lib.ID, dirRel, true, false)
+			if qErr != nil {
+				return nil, qErr
+			}
+		}
+	}
+	if len(parentCIDs) == 0 {
+		var exists bool
+		if err := c.store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM books WHERE library_id=? AND parent_cid=?)`, lib.ID, entry.target.cid).Scan(&exists); err != nil {
+			return nil, err
+		}
+		if exists {
+			parentCIDs = []string{entry.target.cid}
+		}
+	}
+	return parentCIDs, nil
+}
+
+func (c *Coordinator) handleMissing115Entry(
+	ctx context.Context,
+	lib database.Library,
+	entry *pendingEntry,
+	isFinalAttempt bool,
+	missingParentRel string,
+	probe115RootNonEmpty func() error,
+) ([]database.ScopedRefreshDir, bool, bool, string, error) {
+	// On explicit delete, immediately check DB + probe root and wipe cleanly.
+	// On refresh, retry with backoff for CD2->115 eventual consistency first.
+	if entry.action != ActionDelete && !isFinalAttempt {
+		return nil, true, false, "115 target folder not yet visible; retrying", nil
+	}
+	var (
+		parentCIDs []string
+		qErr       error
+	)
+	if entry.target.isCID {
+		parentCIDs, qErr = c.resolveMissing115CIDParentCIDs(ctx, lib, entry)
+		if qErr != nil {
+			return nil, false, false, "", qErr
+		}
+	} else if rootInfo, rErr := c.cached115RootPath(ctx, lib, false); rErr == nil {
+		rootName := rootInfo.rootName
+		if lib.RootCID == "0" || strings.TrimSpace(rootName) == "" {
+			rootName = lib.Name
+		}
+		parentCIDs, qErr = c.existing115ParentCIDsForPath(ctx, lib, rootName, entry.target.relPath, entry.recursive, false)
+		if qErr != nil {
+			return nil, false, false, "", qErr
+		}
+		if len(parentCIDs) == 0 && missingParentRel != "" {
+			parentCIDs, qErr = c.existing115ParentCIDsForPath(ctx, lib, rootName, missingParentRel, entry.recursive, false)
+			if qErr != nil {
+				return nil, false, false, "", qErr
+			}
+		}
+	}
+
+	if len(parentCIDs) == 0 {
+		if entry.action == ActionDelete {
+			return nil, false, false, "", nil
+		}
+		return nil, true, false, "115 target folder not found after retries", nil
+	}
+	if entry.action != ActionDelete && len(entry.expectFiles) > 0 {
+		return nil, true, false, "115 target folder not found for expected files", nil
+	}
+	if err := probe115RootNonEmpty(); err != nil {
+		return nil, false, false, "", err
+	}
+	dirs := make([]database.ScopedRefreshDir, 0, len(parentCIDs))
+	for _, pcid := range parentCIDs {
+		dirs = append(dirs, database.ScopedRefreshDir{ParentCID: pcid, Files: nil})
+	}
+	return dirs, false, false, "", nil
 }
 
 func stripPathPrefix(target, root string) (string, bool) {

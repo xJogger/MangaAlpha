@@ -393,18 +393,21 @@ ORDER BY s.name,s.rowid LIMIT ?`, id, lastName, lastRow, batchPageSize)
 }
 
 func (m *Manager) eachBookPage(ctx context.Context, series database.Series, visit func([]database.Book) error) error {
-	var lastNumber float64
-	var lastRow int64
+	var (
+		lastEffNumber float64
+		lastName      string
+		lastID        string
+	)
 	for {
 		query := `
-SELECT b.id,b.file_id,b.name,b.size,b.sha1,b.file_modified_at,b.parent_cid,b.pick_code,b.epub_mode_override,b.number_sort,b.rowid
+SELECT b.id,b.file_id,b.name,b.size,b.raw_size,b.need_size_calibration,b.resource_key,b.sha1,b.file_modified_at,b.parent_cid,b.pick_code,b.epub_mode_override,b.number_sort,b.effective_number_sort
 FROM books b JOIN libraries l ON l.id=b.library_id AND l.enabled=1 WHERE b.series_id=?`
 		args := []any{series.ID}
-		if lastRow != 0 {
-			query += ` AND (b.number_sort,b.rowid)>(?,?)`
-			args = append(args, lastNumber, lastRow)
+		if lastID != "" {
+			query += ` AND (b.effective_number_sort,b.name COLLATE NOCASE,b.id)>(?,?,?)`
+			args = append(args, lastEffNumber, lastName, lastID)
 		}
-		query += ` ORDER BY b.number_sort,b.rowid LIMIT ?`
+		query += ` ORDER BY b.effective_number_sort,b.name COLLATE NOCASE,b.id LIMIT ?`
 		args = append(args, batchPageSize)
 		books, err := func() ([]database.Book, error) {
 			rows, err := m.store.DB().QueryContext(ctx, query, args...)
@@ -415,11 +418,19 @@ FROM books b JOIN libraries l ON l.id=b.library_id AND l.enabled=1 WHERE b.serie
 			books := make([]database.Book, 0, batchPageSize)
 			for rows.Next() {
 				book := database.Book{SeriesID: series.ID, LibraryID: series.LibraryID}
-				var modified sql.NullString
-				if err := rows.Scan(&book.ID, &book.FileID, &book.Name, &book.Size, &book.SHA1,
-					&modified, &book.ParentCID, &book.PickCode, &book.EPUBModeOverride, &lastNumber, &lastRow); err != nil {
+				var (
+					modified     sql.NullString
+					needCal      int
+					numberSort   float64
+					effNumberSrt float64
+				)
+				if err := rows.Scan(&book.ID, &book.FileID, &book.Name, &book.Size,
+					&book.RawSize, &needCal, &book.ResourceKey, &book.SHA1,
+					&modified, &book.ParentCID, &book.PickCode, &book.EPUBModeOverride,
+					&numberSort, &effNumberSrt); err != nil {
 					return nil, err
 				}
+				book.NeedSizeCalibration = needCal != 0
 				if modified.Valid && modified.String != "" {
 					value, err := time.Parse(time.RFC3339Nano, modified.String)
 					if err != nil {
@@ -427,7 +438,10 @@ FROM books b JOIN libraries l ON l.id=b.library_id AND l.enabled=1 WHERE b.serie
 					}
 					book.FileModifiedAt = &value
 				}
-				book.NumberSort = lastNumber
+				book.NumberSort = numberSort
+				lastEffNumber = effNumberSrt
+				lastName = book.Name
+				lastID = book.ID
 				books = append(books, book)
 			}
 			if err := rows.Err(); err != nil {

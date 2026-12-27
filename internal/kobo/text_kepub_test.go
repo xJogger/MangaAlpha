@@ -136,3 +136,17 @@ func TestLegacyHTMLAndPrefixedXHTML(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacyHTMLTripleDashCommentsValidXML(t *testing.T) {
+	markup := `<!doctype html><html><head><title>C</title></head><body><!-- --- --><!-- -------- --><!-- trailing- --><p>Hello</p></body></html>`
+	src := makeTextEPUB(t, "comments.epub", markup, "text/html", false)
+	dst := filepath.Join(t.TempDir(), "comments.kepub.epub")
+	if err := ConvertTextEPUBToKepub(src, dst); err != nil {
+		t.Fatalf("ConvertTextEPUBToKepub with --- HTML comments failed: %v", err)
+	}
+	chapter := entryText(t, openTestEPUB(t, dst), "OEBPS/chapter.xhtml")
+	assertXML(t, chapter)
+	if !strings.Contains(chapter, "Hello") {
+		t.Fatalf("converted chapter missing text: %s", chapter)
+	}
+}

@@ -184,7 +184,40 @@ func (m *Manager) Close() {
 			stop()
 		}
 		m.wg.Wait()
+		m.cancelQueuedRunsOnShutdown()
 	})
+}
+
+func (m *Manager) cancelQueuedRunsOnShutdown() {
+	for {
+		select {
+		case <-m.jobs:
+		default:
+			goto drained
+		}
+	}
+drained:
+	m.mu.Lock()
+	runIDs := make([]string, 0, len(m.queued))
+	for libID, runID := range m.queued {
+		if runID != "" {
+			runIDs = append(runIDs, runID)
+		}
+		delete(m.queued, libID)
+	}
+	m.mu.Unlock()
+	if m.store == nil || len(runIDs) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, runID := range runIDs {
+		_, _ = m.store.DB().ExecContext(ctx, `
+UPDATE pipeline_runs
+SET status='canceled',completed_at=?,error='service stopped before pipeline started'
+WHERE id=? AND status='queued'`, now, runID)
+	}
 }
 
 func (m *Manager) Start(ctx context.Context, libraryID, trigger string) (database.PipelineRun, error) {
@@ -246,10 +279,31 @@ VALUES(?,?,?,'queued','queued',?)`, runID, libraryID, trigger, now); err != nil 
 	select {
 	case m.jobs <- pipelineJob{runID: runID, libraryID: libraryID, sweep: sweep}:
 		return run, nil
+	case <-ctx.Done():
+		m.abortUnqueuedRun(libraryID, runID, ctx.Err())
+		return database.PipelineRun{}, ctx.Err()
 	case <-m.ctx.Done():
-		m.releaseQueued(libraryID)
+		m.abortUnqueuedRun(libraryID, runID, context.Canceled)
 		return database.PipelineRun{}, context.Canceled
 	}
+}
+
+func (m *Manager) abortUnqueuedRun(libraryID, runID string, reason error) {
+	m.releaseQueued(libraryID)
+	if m.store == nil || runID == "" {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	msg := "pipeline enqueue canceled"
+	if reason != nil {
+		msg = reason.Error()
+	}
+	_, _ = m.store.DB().ExecContext(cleanupCtx, `
+UPDATE pipeline_runs
+SET status='canceled',completed_at=?,error=?
+WHERE id=? AND status='queued'`, now, msg, runID)
 }
 
 func (m *Manager) Cancel(ctx context.Context, runID string) error {
@@ -387,7 +441,10 @@ func (m *Manager) CheckSchedulesOnce(ctx context.Context) {
 		if !m.store.IsLibraryEnabled(ctx, sched.LibraryID) {
 			continue
 		}
-		if _, err := m.Start(ctx, sched.LibraryID, "scheduled"); err != nil {
+		enqueueCtx, enqueueCancel := context.WithTimeout(ctx, 2*time.Second)
+		_, err := m.Start(enqueueCtx, sched.LibraryID, "scheduled")
+		enqueueCancel()
+		if err != nil {
 			if !errors.Is(err, ErrAlreadyQueued) && m.logger != nil {
 				m.logger.Error("trigger scheduled pipeline", "library", sched.LibraryID, "error", err)
 			}
@@ -539,8 +596,10 @@ func (m *Manager) execute(item pipelineJob) {
 		}
 		summaryParts = append(summaryParts, fmt.Sprintf("扫库完成（%d 部/%d 册）", sRun.SeriesSeen, sRun.BooksSeen))
 
-		// If this physical library is a union sub-library, refresh parent union and finish (no duplicate scrape/cover on sub-lib).
-		if parentID, isSub, _ := m.store.UnionParentLibraryID(ctx, lib.ID); isSub && parentID != "" {
+		// If this physical library belongs to an enabled parent union library, refresh parent union
+		// and finish (avoiding duplicate scrape/cover on the sub-library). When the parent union is
+		// disabled, keep running scan/scrape/cover on the enabled physical library directly.
+		if parentID := m.enabledUnionParentID(ctx, lib.ID); parentID != "" {
 			m.updateProgress(item.runID, "union_refresh", scanRunIDs, bgmRunID, coverRunID, strings.Join(summaryParts, "；"))
 			uRun, uErr := m.runAndWaitUnionRefresh(ctx, parentID)
 			if uErr != nil {
@@ -964,6 +1023,18 @@ func (m *Manager) releaseQueued(libraryID string) {
 	m.mu.Lock()
 	delete(m.queued, libraryID)
 	m.mu.Unlock()
+}
+
+func (m *Manager) enabledUnionParentID(ctx context.Context, libraryID string) string {
+	parentID, isSub, err := m.store.UnionParentLibraryID(ctx, libraryID)
+	if err != nil || !isSub || parentID == "" {
+		return ""
+	}
+	parentLib, err := m.store.LibraryBasic(ctx, parentID)
+	if err != nil || !parentLib.Enabled {
+		return ""
+	}
+	return parentID
 }
 
 func randomPipelineID() string {

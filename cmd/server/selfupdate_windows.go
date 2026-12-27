@@ -3,7 +3,6 @@
 package main
 
 import (
-	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -46,22 +45,8 @@ func waitForPIDExit(pid int, timeout time.Duration) {
 	_, _ = windows.WaitForSingleObject(handle, waitMs)
 }
 
-func applySelfUpdateAndRestart(plan updater.SelfUpdatePlan, origArgs, _ []string, dataDir string, trayMode bool) error {
-	rollback, targetPath, err := updater.ApplyWindowsSwap(plan)
-	if err != nil {
-		if trayMode {
-			showMessageBox("MangaAlpha 更新失败", updater.FormatApplyFailure(err), mbOK|mbIconError)
-		}
-		return err
-	}
-
-	origArgs = pinRestartDataDir(origArgs, dataDir)
-	var restArgs []string
-	if len(origArgs) > 1 {
-		restArgs = origArgs[1:]
-	}
-	restartArgs := buildWindowsRestartArgs(restArgs, os.Getpid())
-	cmd := exec.Command(targetPath, restartArgs...)
+func startWindowsDetachedProcess(exe string, args []string) error {
+	cmd := exec.Command(exe, args...)
 	// GUI builds can have absent standard handles when launched from Explorer.
 	if os.Stdout != nil {
 		cmd.Stdout = os.Stdout
@@ -72,12 +57,25 @@ func applySelfUpdateAndRestart(plan updater.SelfUpdatePlan, origArgs, _ []string
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP,
 	}
-	if err := cmd.Start(); err != nil {
-		err = errors.Join(updater.UpdateError("启动新版本失败", err), rollback())
-		if trayMode {
-			showMessageBox("MangaAlpha 重启失败", updater.FormatApplyFailure(err), mbOK|mbIconError)
+	return cmd.Start()
+}
+
+func applySelfUpdateAndRestart(plan updater.SelfUpdatePlan, origArgs, _ []string, dataDir string, trayMode bool) error {
+	prevExe, _ := os.Executable()
+	var onDialog func(title, msg string)
+	if trayMode {
+		onDialog = func(title, msg string) {
+			showMessageBox(title, msg, mbOK|mbIconError)
 		}
-		return err
 	}
-	return nil
+	return applyWindowsSelfUpdateWithOps(
+		plan,
+		prevExe,
+		origArgs,
+		dataDir,
+		os.Getpid(),
+		updater.ApplyWindowsSwap,
+		startWindowsDetachedProcess,
+		onDialog,
+	)
 }

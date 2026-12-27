@@ -874,3 +874,88 @@ DELETE FROM t;
 		t.Fatalf("3rd split statement = %q, want DELETE FROM t", stmts[2])
 	}
 }
+
+func TestMultiStmtDDLBatchExplainsPreIndexWriteAndTempTableDrop(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	cfg := Config{LargeTables: []string{"big_items"}}
+	db, tr := OpenTrackedSQLite(t, ":memory:", cfg)
+	db.SetMaxOpenConns(1)
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE big_items(id INTEGER PRIMARY KEY, tag TEXT NOT NULL);`); err != nil {
+		t.Fatal(err)
+	}
+	tr.Reset()
+
+	// Pre-index DELETE followed by CREATE INDEX and DROP TEMP TABLE in the same Exec batch:
+	// 1. Pre-index DELETE MUST still be explained before CREATE INDEX (catching R3).
+	// 2. Subsequent DROP TABLE tmp_ids MUST NOT cause false EXPLAIN errors on DML touching tmp_ids.
+	if _, err := db.ExecContext(ctx, `
+CREATE TEMP TABLE tmp_ids(id INTEGER PRIMARY KEY);
+INSERT INTO tmp_ids(id) VALUES (1);
+DELETE FROM big_items WHERE tag = 'stale';
+CREATE INDEX idx_big_items_tag ON big_items(tag);
+DROP TABLE tmp_ids;
+`); err != nil {
+		t.Fatalf("multi-stmt DDL+DML batch failed: %v", err)
+	}
+	if got := tr.ExplainErrors(); len(got) != 0 {
+		t.Fatalf("temp table drop caused false explain errors: %+v", got)
+	}
+	viols := tr.Violations()
+	foundR3 := false
+	for _, v := range viols {
+		if v.Rule == "R3" && v.Table == "big_items" {
+			foundR3 = true
+		}
+	}
+	if !foundR3 {
+		t.Fatalf("expected R3 violation for pre-index DELETE in multi-stmt DDL batch, got %+v", viols)
+	}
+}
+
+func TestFTSUnindexedCaughtOnOuterJoinWithoutWhere(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	cfg := Config{
+		LargeTables: []string{"items"},
+		FTSTables:   []string{"items_fts"},
+	}
+	db, tr := OpenTrackedSQLite(t, ":memory:", cfg)
+	db.SetMaxOpenConns(1)
+
+	if _, err := db.ExecContext(ctx, `
+CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT);
+CREATE VIRTUAL TABLE items_fts USING fts5(item_id UNINDEXED, body);
+`); err != nil {
+		t.Fatal(err)
+	}
+	tr.Reset()
+
+	// JOIN ... ON without WHERE places items_fts in outer loop (joinIdx=1) with empty VIRTUAL TABLE INDEX.
+	rows, err := db.QueryContext(ctx, `SELECT i.id FROM items_fts f JOIN items i ON i.id = f.item_id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rows.Close()
+
+	foundFTS := false
+	for _, v := range tr.Violations() {
+		if v.Rule == "FTS_UNINDEXED" && v.Table == "items_fts" {
+			foundFTS = true
+		}
+	}
+	if !foundFTS {
+		t.Fatalf("expected FTS_UNINDEXED on outer-loop FTS JOIN without WHERE, got %+v", tr.Violations())
+	}
+
+	// Single-table full COUNT(*) without WHERE or JOIN remains allowed.
+	tr.Reset()
+	var n int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM items_fts`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if len(tr.Violations()) != 0 {
+		t.Fatalf("single-table COUNT(*) on FTS should not trigger violation, got %+v", tr.Violations())
+	}
+}

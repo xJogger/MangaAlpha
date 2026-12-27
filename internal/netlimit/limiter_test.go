@@ -376,3 +376,28 @@ func TestDualChannelLimiter_ConcurrentPromoteAndCancelRaceStress(t *testing.T) {
 		t.Fatalf("expected clean idle limiter after stress, queued=%d hasTimer=%v", queued, hasTimer)
 	}
 }
+
+func TestDualChannelLimiter_ExtremeRatesAndBurstDoNotOverflowOrSpin(t *testing.T) {
+	// Tiny positive rate (1e-15) must clamp instead of overflowing int64 duration into a 1us spin loop.
+	tiny := NewDualChannelLimiter(1e-15, 1)
+	if tiny.rps < minRatePerSecond {
+		t.Fatalf("tiny rps = %v, want >= %v", tiny.rps, minRatePerSecond)
+	}
+	if err := tiny.WaitHigh(context.Background()); err != nil {
+		t.Fatalf("drain tiny initial token: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if err := tiny.WaitHigh(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("second WaitHigh on clamped slow limiter = %v, want DeadlineExceeded", err)
+	}
+
+	// Huge rate and huge explicit burst must clamp safely.
+	huge := NewDualChannelLimiter(1e30, math.MaxInt)
+	if huge.rps > maxRatePerSecond {
+		t.Fatalf("huge rps = %v, want <= %v", huge.rps, maxRatePerSecond)
+	}
+	if huge.Burst() != maxAutoBurst {
+		t.Fatalf("huge burst = %d, want %d", huge.Burst(), maxAutoBurst)
+	}
+}

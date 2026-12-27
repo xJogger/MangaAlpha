@@ -35,6 +35,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
+	"github.com/xJogger/fake-komga-115/internal/einkimg"
 	"github.com/xJogger/fake-komga-115/internal/importedcover"
 )
 
@@ -47,10 +48,10 @@ type CoverFetcher func(ctx context.Context, coverURL string, subjectID int64) ([
 const (
 	defaultMaxEdge         = 300
 	jpegQuality            = 75
-	maxImagePixels         = 100_000_000
 	bgmFailureTTL          = 5 * time.Minute
 	bgmTransientFailureTTL = 15 * time.Second
 	maxBgmFailures         = 2048
+	maxBookMatchCache      = 2048
 	bgmNSFWCooldown        = 30 * time.Minute
 )
 
@@ -147,6 +148,8 @@ type Service struct {
 	legacyBgmDir      string
 	bookCoverMu       sync.RWMutex
 	bookThumbnailMu   sync.RWMutex
+	bookMatchMu       sync.RWMutex
+	bookMatchCache    map[string]VolumeMatchResult
 
 	bgCtx         context.Context
 	bgCancel      context.CancelFunc
@@ -160,6 +163,7 @@ type Service struct {
 	statsCleanup   atomic.Uint64
 	inflightMu     sync.Mutex
 	inflight       map[string]struct{}
+	inflightCount  int
 	inflightDone   chan struct{}
 	inflightClosed bool
 	inflightWG     sync.WaitGroup
@@ -198,6 +202,7 @@ func NewWithDataDir(store *database.Store, root, dataDir string, logger *slog.Lo
 		bgmFailures:         make(map[string]time.Time),
 		bgmNSFWFailures:     make(map[string]bgmNSFWFailure),
 		bgmUserEpoch:        make(map[string]uint64),
+		bookMatchCache:      make(map[string]VolumeMatchResult),
 		bgCtx:               bgCtx,
 		bgCancel:            bgCancel,
 		inflight:            make(map[string]struct{}),
@@ -336,7 +341,7 @@ func (s *Service) MaybeGenerate(book database.Book, pageNumber int, page []byte)
 	go func() {
 		defer s.inflightWG.Done()
 		defer s.release(key)
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		if err := s.GenerateBookThumbnail(ctx, book, page); err != nil && s.logger != nil {
 			s.logger.Warn("could not cache book thumbnail", "book", book.ID)
@@ -481,19 +486,88 @@ func (s *Service) GetCachedBookThumbnail(ctx context.Context, book database.Book
 
 // GetForThumbnail limits the HTTP wait while a cold cover warms its disk cache.
 func (s *Service) GetForThumbnail(ctx context.Context, seriesID string) (Data, bool, error) {
-	return waitForThumbnailWithMeta(ctx, "series", seriesID, func(ctx context.Context) (Data, bool, error) {
+	return s.waitForThumbnailWithMeta(ctx, "series", seriesID, func(ctx context.Context) (Data, bool, error) {
 		return s.Get(ctx, seriesID)
 	})
 }
 
 func waitForThumbnail(ctx context.Context, resolve func(context.Context) (Data, bool, error)) (Data, bool, error) {
-	return waitForThumbnailWithMeta(ctx, "cover", "", resolve)
+	return (*Service)(nil).waitForThumbnailWithMeta(ctx, "cover", "", resolve)
 }
 
 func waitForThumbnailWithMeta(ctx context.Context, targetKind, targetID string, resolve func(context.Context) (Data, bool, error)) (Data, bool, error) {
+	return (*Service)(nil).waitForThumbnailWithMeta(ctx, targetKind, targetID, resolve)
+}
+
+func (s *Service) detachWithServiceLifecycle(ctx context.Context, timeout time.Duration) (context.Context, func()) {
+	dlCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	if s == nil || s.bgCtx == nil {
+		return dlCtx, cancel
+	}
+	stop := context.AfterFunc(s.bgCtx, cancel)
+	return dlCtx, func() {
+		stop()
+		cancel()
+	}
+}
+
+func resolveForegroundWaitPlan(ctx context.Context, probe *coverWarmProbe) (started, deadline time.Time, localCh, queuedCh <-chan struct{}) {
+	deferEnabled, deferSet := thumbnailDeferFromContext(ctx)
+	customBudget := foregroundBudget != defaultForegroundBudget
+	budget := foregroundBudget
+	if deferSet && !deferEnabled && !customBudget {
+		budget = nonDeferForegroundBudget
+	}
+	started = time.Now()
+	if sharedStart, ok := thumbnailBudgetStartFromContext(ctx); ok {
+		started = sharedStart
+	}
+	deadline = started.Add(budget)
+	if !customBudget {
+		localCh = probe.localDisk
+	}
+	if !deferSet || deferEnabled || customBudget {
+		// Non-defer clients (Mihon, OPDS, raw <img>) receive a 200 placeholder on
+		// timeout and do not auto-retry, so never fast-bail them in 60ms.
+		queuedCh = probe.queued
+	}
+	return started, deadline, localCh, queuedCh
+}
+
+func recordCoverWaitTimeout(ctx context.Context, queuedFastBailed bool, targetKind, targetID string, started time.Time) {
+	if queuedFastBailed || ctx.Err() != nil {
+		return
+	}
+	diagnostics.Default().Record(diagnostics.Event{
+		Level:         diagnostics.LevelWarn,
+		Component:     "thumbnail",
+		Stage:         "cover_timeout",
+		Action:        targetKind,
+		Code:          "COVER_WAIT_TIMEOUT",
+		DurationMs:    time.Since(started).Milliseconds(),
+		CorrelationID: targetID,
+		Detail:        "cover resolution exceeded foreground wait budget",
+		Meta:          map[string]any{"reason": "foreground_timeout"},
+	})
+}
+
+func resetWaitTimer(timer *time.Timer, d time.Duration) {
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	timer.Reset(max(time.Millisecond, d))
+}
+
+func (s *Service) waitForThumbnailWithMeta(ctx context.Context, targetKind, targetID string, resolve func(context.Context) (Data, bool, error)) (Data, bool, error) {
 	const backgroundBudget = 20 * time.Second
 	if err := ctx.Err(); err != nil {
 		return Data{}, false, err
+	}
+	if !s.tryTrackBackground() {
+		return Data{}, false, context.Canceled
 	}
 	type result struct {
 		data  Data
@@ -502,45 +576,16 @@ func waitForThumbnailWithMeta(ctx context.Context, targetKind, targetID string, 
 	}
 	probe := newCoverWarmProbe()
 	ready := make(chan result, 1)
-	deferEnabled, deferSet := thumbnailDeferFromContext(ctx)
-	customBudget := foregroundBudget != defaultForegroundBudget
-	budget := foregroundBudget
-	if deferSet && !deferEnabled && !customBudget {
-		budget = nonDeferForegroundBudget
-	}
-	started := time.Now()
-	if sharedStart, ok := thumbnailBudgetStartFromContext(ctx); ok {
-		started = sharedStart
-	}
-	deadline := started.Add(budget)
-	initialWait := max(time.Millisecond, time.Until(deadline))
-	timer := time.NewTimer(initialWait)
+	started, deadline, localCh, queuedCh := resolveForegroundWaitPlan(ctx, probe)
+	timer := time.NewTimer(max(time.Millisecond, time.Until(deadline)))
 	defer timer.Stop()
 	go func() {
-		downloadCtx, cancel := context.WithTimeout(withCoverWarmProbe(context.WithoutCancel(ctx), probe), backgroundBudget)
-		defer cancel()
+		defer s.finishBackground()
+		downloadCtx, cleanup := s.detachWithServiceLifecycle(withCoverWarmProbe(ctx, probe), backgroundBudget)
+		defer cleanup()
 		data, found, err := resolve(downloadCtx)
 		ready <- result{data, found, err}
 	}()
-	queuedCh := probe.queued
-	if deferSet && !deferEnabled && !customBudget {
-		// Non-defer clients (Mihon, OPDS, raw <img>) receive a 200 placeholder on
-		// timeout and do not auto-retry, so never fast-bail them in 60ms.
-		queuedCh = nil
-	}
-	localCh := probe.localDisk
-	if customBudget {
-		localCh = nil
-	}
-	resetTimer := func(d time.Duration) {
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
-		}
-		timer.Reset(max(time.Millisecond, d))
-	}
 	queuedFastBailed := false
 	for {
 		select {
@@ -552,32 +597,20 @@ func waitForThumbnailWithMeta(ctx context.Context, targetKind, targetID string, 
 			queuedCh = nil
 			if localDeadline := started.Add(localDiskForegroundBudget); localDeadline.After(deadline) {
 				deadline = localDeadline
-				resetTimer(time.Until(deadline))
+				resetWaitTimer(timer, time.Until(deadline))
 			}
 		case <-queuedCh:
 			queuedCh = nil
 			if queuedWait := queuedForegroundBudget; queuedWait > 0 && time.Now().Add(queuedWait).Before(deadline) {
 				queuedFastBailed = true
-				resetTimer(queuedWait)
+				resetWaitTimer(timer, queuedWait)
 			}
 		case <-timer.C:
 			select {
 			case result := <-ready:
 				return result.data, result.found, result.err
 			default:
-				if !queuedFastBailed && ctx.Err() == nil {
-					diagnostics.Default().Record(diagnostics.Event{
-						Level:         diagnostics.LevelWarn,
-						Component:     "thumbnail",
-						Stage:         "cover_timeout",
-						Action:        targetKind,
-						Code:          "COVER_WAIT_TIMEOUT",
-						DurationMs:    time.Since(started).Milliseconds(),
-						CorrelationID: targetID,
-						Detail:        "cover resolution exceeded foreground wait budget",
-						Meta:          map[string]any{"reason": "foreground_timeout"},
-					})
-				}
+				recordCoverWaitTimeout(ctx, queuedFastBailed, targetKind, targetID, started)
 				return Data{}, false, ErrCoverWarming
 			}
 		case result := <-ready:
@@ -715,6 +748,18 @@ func (s *Service) getOrFetchBangumiCoverWithPublic(ctx context.Context, subjectI
 	return s.fetchBangumiCover(ctx, subjectID, previewURL, diskFull, nsfwSeries, knownPublic)
 }
 
+func (s *Service) fetchBangumiCoverRaw(dlCtx context.Context, scope database.UserScope, coverURL string, subjectID int64, knownPublic bool) ([]byte, error) {
+	if knownPublic && s.publicBgmFetcher != nil {
+		return s.publicBgmFetcher(dlCtx, coverURL, subjectID)
+	}
+	if knownPublic {
+		fetchScope := scope
+		fetchScope.AllowNSFW, fetchScope.ShowNSFW = false, false
+		dlCtx = database.WithUserScope(dlCtx, fetchScope)
+	}
+	return s.bgmFetcher(dlCtx, coverURL, subjectID)
+}
+
 func (s *Service) fetchBangumiCover(ctx context.Context, subjectID int64, coverURL, diskFull string, nsfwSeries, knownPublic bool) (Data, error) {
 	scope, _ := database.UserScopeFromContext(ctx)
 	publicOnly := knownPublic || !scope.EffectiveShowNSFW()
@@ -744,6 +789,10 @@ func (s *Service) fetchBangumiCover(ctx context.Context, subjectID int64, coverU
 	defer unregisterAbort()
 
 	result := s.bgmFlight.DoChan(flightKey, func() (any, error) {
+		if !s.tryTrackBackground() {
+			return nil, context.Canceled
+		}
+		defer s.finishBackground()
 		s.bgmMu.RLock()
 		failureUntil, epoch, userEpoch, clearEpoch := s.bgmFailures[flightKey], s.bgmEpoch, s.bgmUserEpoch[scope.UserID], s.bgmClearEpoch
 		s.bgmMu.RUnlock()
@@ -753,33 +802,23 @@ func (s *Service) fetchBangumiCover(ctx context.Context, subjectID int64, coverU
 		if time.Now().Before(failureUntil) {
 			return nil, errBangumiCoverUnavailable
 		}
-		queueCtx, queueCancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+		queueCtx, queueCleanup := s.detachWithServiceLifecycle(ctx, 20*time.Second)
 		releaseSlot, err := s.bgmSlots.acquire(queueCtx, flightKey)
-		queueCancel()
+		queueCleanup()
 		if err != nil {
 			return nil, err
 		}
 		defer releaseSlot()
 
-		dlCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
-		defer cancel()
+		dlCtx, dlCleanup := s.detachWithServiceLifecycle(ctx, 20*time.Second)
+		defer dlCleanup()
 		if raw := s.readBangumiCover(diskFull, publicOnly); len(raw) > 0 {
 			return raw, nil
 		}
 		if nsfwSeries && s.bangumiNSFWCoolingDown(scope.UserID) {
 			return nil, errBangumiCoverUnavailable
 		}
-		var fetched []byte
-		if knownPublic && s.publicBgmFetcher != nil {
-			fetched, err = s.publicBgmFetcher(dlCtx, coverURL, subjectID)
-		} else {
-			if knownPublic {
-				fetchScope := scope
-				fetchScope.AllowNSFW, fetchScope.ShowNSFW = false, false
-				dlCtx = database.WithUserScope(dlCtx, fetchScope)
-			}
-			fetched, err = s.bgmFetcher(dlCtx, coverURL, subjectID)
-		}
+		fetched, err := s.fetchBangumiCoverRaw(dlCtx, scope, coverURL, subjectID, knownPublic)
 		if err != nil {
 			if nsfwSeries {
 				s.recordBangumiNSFWResult(scope.UserID, epoch, userEpoch, err)
@@ -1018,6 +1057,10 @@ func (s *Service) importedCover(ctx context.Context, ref string) Data {
 	coverWarmProbeFromContext(ctx).markLocalDisk()
 	for ctx.Err() == nil {
 		result := s.importedFlight.DoChan(ref, func() (any, error) {
+			if !s.tryTrackBackground() {
+				return Data{}, context.Canceled
+			}
+			defer s.finishBackground()
 			return s.generateImportedCover(ctx, ref, path)
 		})
 		select {
@@ -1450,14 +1493,29 @@ func (s *Service) StatsCleanupRevision() uint64 {
 	return s.statsCleanup.Load()
 }
 
+func (s *Service) clearBookMatchCache() {
+	if s == nil {
+		return
+	}
+	s.bookMatchMu.Lock()
+	clear(s.bookMatchCache)
+	s.bookMatchMu.Unlock()
+}
+
 func (s *Service) ClearBangumiCovers(ctx context.Context) error {
 	defer s.statsCleanup.Add(1)
 	defer s.invalidateFallbackCoverCache()
+	s.clearBookMatchCache()
 	if err := s.clearBangumiCoverFiles(); err != nil {
 		return err
 	}
-	_, err := s.store.DB().ExecContext(ctx, `UPDATE series_metadata SET bgm_cover_path='' WHERE bgm_cover_path<>''`)
-	return err
+	return s.store.WithTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE series_metadata SET bgm_cover_path='' WHERE bgm_cover_path<>''`); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE book_metadata SET bgm_cover_path='' WHERE bgm_cover_path<>''`)
+		return err
+	})
 }
 
 func (s *Service) clearBangumiCoverFiles() error {
@@ -1604,19 +1662,33 @@ func (s *Service) SeriesStats(
 
 func (s *Service) Clear(ctx context.Context) error {
 	defer s.statsCleanup.Add(1)
+	s.clearBookMatchCache()
 	s.operationMu.Lock()
 	defer s.operationMu.Unlock()
+	s.bookThumbnailMu.Lock()
+	defer s.bookThumbnailMu.Unlock()
 	if err := os.RemoveAll(s.root); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(s.root, 0o700); err != nil {
 		return err
 	}
+	if s.bookThumbnailDir != "" {
+		if err := os.RemoveAll(s.bookThumbnailDir); err != nil {
+			return err
+		}
+		if err := os.MkdirAll(s.bookThumbnailDir, 0o700); err != nil {
+			return err
+		}
+	}
 	if err := s.clearRemoteCoverFiles(); err != nil {
 		return err
 	}
 	err := s.store.WithTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM series_thumbnails`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM book_thumbnails`); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `UPDATE global_stats_rollup SET thumb_count=0,thumb_bytes=0 WHERE id=1`)
@@ -1671,6 +1743,37 @@ func (s *Service) path(name string) string {
 	return filepath.Join(s.root, filepath.Base(name))
 }
 
+func (s *Service) tryTrackBackground() bool {
+	if s == nil {
+		return true
+	}
+	s.inflightMu.Lock()
+	defer s.inflightMu.Unlock()
+	if s.inflightClosed {
+		return false
+	}
+	if len(s.inflight) == 0 && s.inflightCount == 0 {
+		s.inflightDone = make(chan struct{})
+	}
+	s.inflightCount++
+	s.inflightWG.Add(1)
+	return true
+}
+
+func (s *Service) finishBackground() {
+	if s == nil {
+		return
+	}
+	s.inflightMu.Lock()
+	s.inflightCount--
+	if len(s.inflight) == 0 && s.inflightCount == 0 && s.inflightDone != nil {
+		close(s.inflightDone)
+		s.inflightDone = nil
+	}
+	s.inflightMu.Unlock()
+	s.inflightWG.Done()
+}
+
 func (s *Service) claim(seriesID string) bool {
 	s.inflightMu.Lock()
 	defer s.inflightMu.Unlock()
@@ -1683,7 +1786,7 @@ func (s *Service) claim(seriesID string) bool {
 	if _, exists := s.inflight[seriesID]; exists {
 		return false
 	}
-	if len(s.inflight) == 0 {
+	if len(s.inflight) == 0 && s.inflightCount == 0 {
 		s.inflightDone = make(chan struct{})
 	}
 	s.inflight[seriesID] = struct{}{}
@@ -1694,7 +1797,7 @@ func (s *Service) claim(seriesID string) bool {
 func (s *Service) release(seriesID string) {
 	s.inflightMu.Lock()
 	delete(s.inflight, seriesID)
-	if len(s.inflight) == 0 && s.inflightDone != nil {
+	if len(s.inflight) == 0 && s.inflightCount == 0 && s.inflightDone != nil {
 		close(s.inflightDone)
 		s.inflightDone = nil
 	}
@@ -1781,7 +1884,77 @@ func (s *Service) cleanupOrphans(ctx context.Context) error {
 		}
 		s.removeOrphanIfUnreferenced(ctx, name, filepath.Join(s.root, name), cutoff)
 	}
+	return s.cleanupBookThumbnailOrphans(ctx, cutoff)
+}
+
+func (s *Service) cleanupBookThumbnailOrphans(ctx context.Context, cutoff time.Time) error {
+	if s.bookThumbnailDir == "" {
+		return nil
+	}
+	rows, err := s.store.DB().QueryContext(ctx, `SELECT path FROM book_thumbnails`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	known := make(map[string]struct{})
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		known[filepath.Base(name)] = struct{}{}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(s.bookThumbnailDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		if _, ok := known[name]; ok {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.ModTime().Before(cutoff) {
+			continue
+		}
+		s.removeBookOrphanIfUnreferenced(ctx, name, filepath.Join(s.bookThumbnailDir, name), cutoff)
+	}
 	return nil
+}
+
+func (s *Service) removeBookOrphanIfUnreferenced(ctx context.Context, name, fullPath string, cutoff time.Time) {
+	s.bookThumbnailMu.RLock()
+	defer s.bookThumbnailMu.RUnlock()
+	if ctx.Err() != nil {
+		return
+	}
+	info, err := os.Stat(fullPath)
+	if err != nil || info.IsDir() || !info.ModTime().Before(cutoff) {
+		return
+	}
+	var exists bool
+	if err := s.store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM book_thumbnails WHERE path=?)`, name).Scan(&exists); err != nil || exists {
+		return
+	}
+	_ = os.Remove(fullPath)
 }
 
 func (s *Service) removeOrphanIfUnreferenced(ctx context.Context, name, fullPath string, cutoff time.Time) {
@@ -1842,13 +2015,9 @@ func compressWithMaxEdge(data []byte, maxEdge int) ([]byte, int, int, error) {
 	if maxEdge <= 0 {
 		maxEdge = defaultMaxEdge
 	}
-	config, _, err := image.DecodeConfig(bytes.NewReader(data))
+	config, _, err := einkimg.CheckImageSafe(data)
 	if err != nil {
-		return nil, 0, 0, fmt.Errorf("decode cover image configuration: %w", err)
-	}
-	if config.Width <= 0 || config.Height <= 0 ||
-		int64(config.Width)*int64(config.Height) > maxImagePixels {
-		return nil, 0, 0, errors.New("cover image dimensions are invalid or too large")
+		return nil, 0, 0, fmt.Errorf("validate cover image: %w", err)
 	}
 	source, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {

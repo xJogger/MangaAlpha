@@ -9,10 +9,13 @@ package gdrive
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -203,6 +206,14 @@ func (m *Manager) InvalidateAccount(accountID string) {
 				entry.cancel()
 			}
 			delete(m.fsCache, k)
+		}
+	}
+	for k, flight := range m.fsInflight {
+		if strings.HasPrefix(k, prefix) {
+			if flight != nil && flight.cancel != nil {
+				flight.cancel()
+			}
+			delete(m.fsInflight, k)
 		}
 	}
 	m.fsMu.Unlock()
@@ -441,10 +452,14 @@ func (m *Manager) lazyDriveFs(ctx context.Context, account database.GDriveAccoun
 		rootFolderID = ""
 	}
 	cacheKey := strings.Join([]string{account.ID, rootFolderID, cleanRoot}, "|")
+	secretHash := sha256.Sum256([]byte(strings.TrimSpace(account.ClientSecret)))
+	// Derive cache signature solely from immutable Drive Fs configuration so routine
+	// OAuth access_token refreshes (which bump account.UpdatedAt) never tear down active ListR.
 	sig := strings.Join([]string{
-		account.UpdatedAt,
-		account.ClientID,
-		account.TeamDriveID,
+		account.ID,
+		strings.TrimSpace(account.ClientID),
+		hex.EncodeToString(secretHash[:]),
+		strings.TrimSpace(account.TeamDriveID),
 		strconv.FormatBool(account.UseProxy),
 		m.effectiveProxy(account.UseProxy),
 	}, "|")
@@ -681,60 +696,104 @@ func isSamePersistedCredentials(account, stored database.GDriveAccountSecret) bo
 		strings.TrimSpace(reqTok.RefreshToken) == strings.TrimSpace(storedTok.RefreshToken)
 }
 
-// TestConnection verifies credentials via metadata-only /about without reading any file content.
-// When testing an already-persisted account without credential overrides, it reuses TokenStore.ValidToken
-// singleflight refresh so concurrent refresh_token rotations never race.
-func (m *Manager) TestConnection(ctx context.Context, account database.GDriveAccountSecret) (string, error) {
-	accountID := strings.TrimSpace(account.ID)
-	useStoredSingleflight := false
-	if accountID != "" && m.store != nil {
-		if stored, gerr := m.store.GDriveAccountSecret(ctx, accountID); gerr == nil {
-			useStoredSingleflight = isSamePersistedCredentials(account, stored)
-		}
+func (m *Manager) refreshEphemeralAccessToken(ctx context.Context, account database.GDriveAccountSecret, tok *oauth2.Token) (string, error) {
+	if tok == nil || strings.TrimSpace(tok.RefreshToken) == "" || strings.TrimSpace(account.ClientID) == "" {
+		return "", errors.New("gdrive: cannot refresh token without refresh_token and client_id")
 	}
+	cfg := &oauth2.Config{
+		ClientID:     strings.TrimSpace(account.ClientID),
+		ClientSecret: strings.TrimSpace(account.ClientSecret),
+		Scopes:       []string{DefaultScope},
+		Endpoint: oauth2.Endpoint{
+			AuthURL:  m.authURL,
+			TokenURL: m.tokenURL,
+		},
+	}
+	oauthCtx := context.WithValue(ctx, oauth2.HTTPClient, m.apiHTTPClient(account.UseProxy))
+	refreshed, err := cfg.TokenSource(oauthCtx, &oauth2.Token{
+		RefreshToken: tok.RefreshToken,
+		TokenType:    tok.TokenType,
+		Expiry:       time.Now().Add(-time.Minute),
+	}).Token()
+	if err != nil {
+		return "", fmt.Errorf("gdrive: token refresh failed: %w", err)
+	}
+	return refreshed.AccessToken, nil
+}
 
-	var accessToken string
-	if useStoredSingleflight {
-		tok, err := m.tokens.ValidToken(ctx, accountID)
-		if err != nil {
-			return "", err
-		}
-		accessToken = tok.AccessToken
-	} else {
-		tok, err := parseTokenJSON(account.TokenJSON)
-		if err != nil {
-			return "", err
-		}
-		accessToken = tok.AccessToken
-		if !isTokenUsable(tok, time.Now()) {
-			if strings.TrimSpace(tok.RefreshToken) != "" && strings.TrimSpace(account.ClientID) != "" {
-				cfg := &oauth2.Config{
-					ClientID:     strings.TrimSpace(account.ClientID),
-					ClientSecret: strings.TrimSpace(account.ClientSecret),
-					Scopes:       []string{DefaultScope},
-					Endpoint: oauth2.Endpoint{
-						AuthURL:  m.authURL,
-						TokenURL: m.tokenURL,
-					},
-				}
-				oauthCtx := context.WithValue(ctx, oauth2.HTTPClient, m.apiHTTPClient(account.UseProxy))
-				refreshed, rerr := cfg.TokenSource(oauthCtx, &oauth2.Token{
-					RefreshToken: tok.RefreshToken,
-					TokenType:    tok.TokenType,
-					Expiry:       time.Now().Add(-time.Minute),
-				}).Token()
-				if rerr != nil {
-					return "", fmt.Errorf("gdrive: token refresh failed: %w", rerr)
-				}
-				accessToken = refreshed.AccessToken
+type testConnAuth struct {
+	accessToken           string
+	parsedTok             *oauth2.Token
+	useStoredSingleflight bool
+	refreshed             bool
+}
+
+func (m *Manager) resolveTestConnectionAuth(ctx context.Context, account database.GDriveAccountSecret) (testConnAuth, error) {
+	accountID := strings.TrimSpace(account.ID)
+	if accountID != "" && m.store != nil {
+		if stored, gerr := m.store.GDriveAccountSecret(ctx, accountID); gerr == nil && isSamePersistedCredentials(account, stored) {
+			tok, err := m.tokens.ValidToken(ctx, accountID)
+			if err != nil {
+				return testConnAuth{}, err
 			}
+			return testConnAuth{accessToken: tok.AccessToken, useStoredSingleflight: true}, nil
 		}
 	}
-	email, err := m.ProbeUserEmail(ctx, accessToken, account.UseProxy)
+	tok, err := parseTokenJSON(account.TokenJSON)
+	if err != nil {
+		return testConnAuth{}, err
+	}
+	auth := testConnAuth{accessToken: tok.AccessToken, parsedTok: tok}
+	if !isTokenUsable(tok, time.Now()) && strings.TrimSpace(tok.RefreshToken) != "" && strings.TrimSpace(account.ClientID) != "" {
+		nextTok, rerr := m.refreshEphemeralAccessToken(ctx, account, tok)
+		if rerr != nil {
+			return testConnAuth{}, rerr
+		}
+		auth.accessToken = nextTok
+		auth.refreshed = true
+	}
+	return auth, nil
+}
+
+func (m *Manager) retryTestConnectionAfter401(ctx context.Context, account database.GDriveAccountSecret, auth testConnAuth) (string, error) {
+	if auth.useStoredSingleflight {
+		nextTok, err := m.tokens.ForceRefresh(ctx, strings.TrimSpace(account.ID), auth.accessToken)
+		if err != nil {
+			return "", err
+		}
+		email, _, err := m.probeUserEmailStatus(ctx, nextTok.AccessToken, account.UseProxy)
+		return email, err
+	}
+	if auth.refreshed {
+		return "", errors.New("gdrive: already refreshed")
+	}
+	nextAccess, err := m.refreshEphemeralAccessToken(ctx, account, auth.parsedTok)
 	if err != nil {
 		return "", err
 	}
-	if useStoredSingleflight && email != "" && m.store != nil {
+	email, _, err := m.probeUserEmailStatus(ctx, nextAccess, account.UseProxy)
+	return email, err
+}
+
+// TestConnection verifies credentials via metadata-only /about without reading any file content.
+// When testing an already-persisted account without credential overrides, it reuses TokenStore.ValidToken
+// singleflight refresh so concurrent refresh_token rotations never race, and retries once on HTTP 401.
+func (m *Manager) TestConnection(ctx context.Context, account database.GDriveAccountSecret) (string, error) {
+	auth, err := m.resolveTestConnectionAuth(ctx, account)
+	if err != nil {
+		return "", err
+	}
+	email, status, err := m.probeUserEmailStatus(ctx, auth.accessToken, account.UseProxy)
+	if err != nil && status == http.StatusUnauthorized {
+		if retriedEmail, rerr := m.retryTestConnectionAfter401(ctx, account, auth); rerr == nil {
+			email, err = retriedEmail, nil
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	accountID := strings.TrimSpace(account.ID)
+	if auth.useStoredSingleflight && email != "" && m.store != nil {
 		if existing, gerr := m.store.GDriveAccountSecret(ctx, accountID); gerr == nil && existing.Email != email && existing.TokenJSON != "" {
 			_ = m.store.UpdateGDriveAccountToken(ctx, accountID, existing.TokenJSON, email)
 		}
@@ -762,7 +821,7 @@ func (m *Manager) ListFolders(ctx context.Context, accountID, parentFolderID str
 		folders   []FolderItem
 		pageToken string
 	)
-	escapedParent := strings.ReplaceAll(parent, `'`, `\'`)
+	escapedParent := strings.ReplaceAll(strings.ReplaceAll(parent, `\`, `\\`), `'`, `\'`)
 	q := fmt.Sprintf("'%s' in parents and trashed=false and (mimeType='%s' or mimeType='%s')", escapedParent, driveFolderMimeType, driveShortcutMimeType)
 
 	for {
@@ -800,8 +859,9 @@ func (m *Manager) ListFolders(ctx context.Context, accountID, parentFolderID str
 				MimeType        string `json:"mimeType"`
 				ResourceKey     string `json:"resourceKey"`
 				ShortcutDetails *struct {
-					TargetID       string `json:"targetId"`
-					TargetMimeType string `json:"targetMimeType"`
+					TargetID          string `json:"targetId"`
+					TargetMimeType    string `json:"targetMimeType"`
+					TargetResourceKey string `json:"targetResourceKey"`
 				} `json:"shortcutDetails"`
 			} `json:"files"`
 		}
@@ -810,11 +870,13 @@ func (m *Manager) ListFolders(ctx context.Context, accountID, parentFolderID str
 		}
 		for _, f := range resp.Files {
 			targetID := strings.TrimSpace(f.ID)
+			resourceKey := strings.TrimSpace(f.ResourceKey)
 			if f.MimeType == driveShortcutMimeType {
 				if f.ShortcutDetails == nil || f.ShortcutDetails.TargetMimeType != driveFolderMimeType {
 					continue
 				}
 				targetID = strings.TrimSpace(f.ShortcutDetails.TargetID)
+				resourceKey = strings.TrimSpace(f.ShortcutDetails.TargetResourceKey)
 			}
 			if targetID == "" {
 				continue
@@ -822,7 +884,7 @@ func (m *Manager) ListFolders(ctx context.Context, accountID, parentFolderID str
 			folders = append(folders, FolderItem{
 				ID:          targetID,
 				Name:        norm.NFC.String(f.Name),
-				ResourceKey: strings.TrimSpace(f.ResourceKey),
+				ResourceKey: resourceKey,
 			})
 		}
 		if resp.NextPageToken == "" {
@@ -887,7 +949,7 @@ func (m *Manager) OpenRawRangeByFileID(
 	start, end int64,
 	highPriority bool,
 ) ([]byte, error) {
-	if start < 0 || end < start {
+	if start < 0 || end < start || end-start >= math.MaxInt64-1 {
 		return nil, fmt.Errorf("gdrive: invalid range %d-%d", start, end)
 	}
 	fileID = DereferenceID(fileID)

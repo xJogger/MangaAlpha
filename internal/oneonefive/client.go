@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"path"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	sdk "github.com/OpenListTeam/115-sdk-go"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/netlimit"
@@ -25,7 +27,27 @@ const (
 	DefaultRateBurst = 1
 	MinRateBurst     = 1
 	MaxRateBurst     = 20
+
+	defaultRatePerSecond = 1.0
+	minRatePerSecond     = 0.05
+	maxRatePerSecond     = 1000.0
+	refreshHTTPTimeout   = 30 * time.Second
 )
+
+var errSDKRefreshIntercepted = errors.New("115 sdk internal refresh intercepted")
+
+func clampRatePerSecond(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return defaultRatePerSecond
+	}
+	if v < minRatePerSecond {
+		return minRatePerSecond
+	}
+	if v > maxRatePerSecond {
+		return maxRatePerSecond
+	}
+	return v
+}
 
 // ClampRateBurst clamps the 115 token-bucket burst size into the safe [1, 20] window.
 func ClampRateBurst(v int) int {
@@ -248,14 +270,41 @@ type ConnectionInfo struct {
 	VIP      string `json:"vip"`
 }
 
+type blockAutoRefreshTransport struct {
+	base http.RoundTripper
+}
+
+func (t blockAutoRefreshTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req != nil && req.URL != nil && req.URL.String() == sdk.ApiRefreshToken {
+		return nil, errSDKRefreshIntercepted
+	}
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(req)
+}
+
+type sdkSnapshot struct {
+	client      *sdk.Client
+	accessToken string
+	tokenGen    uint64
+}
+
 type Client struct {
 	store  *database.Store
 	logger *slog.Logger
 	http   *http.Client
 
-	mu      sync.RWMutex
-	sdk     *sdk.Client
-	limiter *netlimit.DualChannelLimiter
+	credentialMu sync.Mutex
+	refreshGroup singleflight.Group
+
+	mu           sync.RWMutex
+	sdk          *sdk.Client
+	accessToken  string
+	refreshToken string
+	tokenGen     uint64
+	limiter      *netlimit.DualChannelLimiter
 }
 
 // newOneOneFiveTransport clones a dedicated pooled Transport (MaxIdleConnsPerHost >= 16)
@@ -286,31 +335,45 @@ func New(store *database.Store, logger *slog.Logger) *Client {
 	return c
 }
 
+func (c *Client) apiHTTPClient() *http.Client {
+	if c.http == nil {
+		return &http.Client{
+			Timeout:   45 * time.Second,
+			Transport: blockAutoRefreshTransport{base: http.DefaultTransport},
+		}
+	}
+	return &http.Client{
+		Timeout:       c.http.Timeout,
+		CheckRedirect: c.http.CheckRedirect,
+		Jar:           c.http.Jar,
+		Transport:     blockAutoRefreshTransport{base: c.http.Transport},
+	}
+}
+
+func (c *Client) newImmutableSDK(accessToken string) *sdk.Client {
+	// Immutable per-token SDK client: refreshToken stays empty and ApiRefreshToken is
+	// intercepted so 115-sdk-go never mutates accessToken/refreshToken concurrently.
+	client := sdk.New(sdk.WithAccessToken(accessToken))
+	client.SetHttpClient(c.apiHTTPClient()).SetUserAgent(UserAgent)
+	return client
+}
+
 func (c *Client) Reload(ctx context.Context) {
 	account, err := c.store.Account(ctx)
 	if err != nil {
 		c.logger.Error("load 115 account", "error", err)
 		return
 	}
-	requestRate := c.store.Float64Setting(ctx, "api_rate_per_second", 1)
-	if requestRate <= 0 {
-		requestRate = 1
-	}
+	requestRate := clampRatePerSecond(c.store.Float64Setting(ctx, "api_rate_per_second", defaultRatePerSecond))
 	burst := ClampRateBurst(int(c.store.Int64Setting(ctx, "api_rate_burst", DefaultRateBurst)))
-	client := sdk.New(
-		sdk.WithAccessToken(account.AccessToken),
-		sdk.WithRefreshToken(account.RefreshToken),
-		sdk.WithOnRefreshToken(func(accessToken, refreshToken string) {
-			if err := c.store.SaveAccount(context.Background(), accessToken, refreshToken); err != nil {
-				c.logger.Error("persist refreshed 115 token", "error", err)
-			}
-		}),
-	)
-	client.SetHttpClient(c.http).SetUserAgent(UserAgent)
+	client := c.newImmutableSDK(account.AccessToken)
 	// Default burst=1 on the shared DualChannelLimiter (configurable via api_rate_burst, clamped to [1, 20])
 	// to prevent unbounded bursts triggering upstream 115 risk-control throttling while letting foreground reads preempt scans.
 	c.mu.Lock()
 	c.sdk = client
+	c.accessToken = account.AccessToken
+	c.refreshToken = account.RefreshToken
+	c.tokenGen++
 	c.limiter = netlimit.NewDualChannelLimiter(requestRate, burst)
 	c.mu.Unlock()
 }
@@ -350,6 +413,8 @@ func (c *Client) SaveAndTest(ctx context.Context, accessToken, refreshToken stri
 	if err != nil {
 		return ConnectionInfo{}, fmt.Errorf("get user info: %w", err)
 	}
+	c.credentialMu.Lock()
+	defer c.credentialMu.Unlock()
 	if err := c.store.SaveAccount(ctx, currentAccess, currentRefresh); err != nil {
 		return ConnectionInfo{}, err
 	}
@@ -360,26 +425,18 @@ func (c *Client) SaveAndTest(ctx context.Context, accessToken, refreshToken stri
 }
 
 func (c *Client) Test(ctx context.Context) (ConnectionInfo, error) {
-	client, err := c.current()
+	snap, err := c.snapshot()
 	if err != nil {
 		return ConnectionInfo{}, err
 	}
-	account, err := c.store.Account(ctx)
-	if err != nil {
-		return ConnectionInfo{}, err
-	}
-	if account.AccessToken == "" {
-		if err := c.wait(ctx); err != nil {
-			return ConnectionInfo{}, err
-		}
-		if _, err := client.RefreshToken(ctx); err != nil {
+	if snap.accessToken == "" {
+		if err := c.RefreshToken(ctx); err != nil {
 			return ConnectionInfo{}, fmt.Errorf("refresh token: %w", err)
 		}
 	}
-	if err := c.wait(ctx); err != nil {
-		return ConnectionInfo{}, err
-	}
-	info, err := client.UserInfo(ctx)
+	info, err := doWithAutoRefresh(ctx, c, func(sc *sdk.Client) (*sdk.UserInfoResp, error) {
+		return sc.UserInfo(ctx)
+	})
 	if err != nil {
 		return ConnectionInfo{}, fmt.Errorf("get user info: %w", err)
 	}
@@ -391,29 +448,111 @@ func (c *Client) Test(ctx context.Context) (ConnectionInfo, error) {
 }
 
 func (c *Client) RefreshToken(ctx context.Context) error {
-	client, err := c.current()
+	snap, err := c.snapshot()
 	if err != nil {
 		return err
 	}
-	if err := c.wait(ctx); err != nil {
-		return err
-	}
-	_, err = client.RefreshToken(ctx)
+	_, err = c.refreshTokenSingleflight(ctx, snap.accessToken, snap.tokenGen)
 	return err
+}
+
+func (c *Client) refreshTokenSingleflight(ctx context.Context, failedAccessToken string, failedGen uint64) (sdkSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return sdkSnapshot{}, err
+	}
+	v, err, _ := c.refreshGroup.Do("refresh", func() (any, error) {
+		c.mu.RLock()
+		curGen := c.tokenGen
+		curAccess := c.accessToken
+		curRefresh := c.refreshToken
+		curSDK := c.sdk
+		c.mu.RUnlock()
+		if curSDK == nil {
+			return sdkSnapshot{}, errors.New("115 client is not configured")
+		}
+		if curGen != failedGen && curAccess != "" && curAccess != failedAccessToken {
+			return sdkSnapshot{client: curSDK, accessToken: curAccess, tokenGen: curGen}, nil
+		}
+		if curRefresh == "" {
+			return sdkSnapshot{}, errors.New("115 refresh token is not configured")
+		}
+		refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshHTTPTimeout)
+		defer cancel()
+		if err := c.wait(refreshCtx); err != nil {
+			return sdkSnapshot{}, err
+		}
+		ephemeral := sdk.New(sdk.WithRefreshToken(curRefresh))
+		ephemeral.SetHttpClient(c.http).SetUserAgent(UserAgent)
+		resp, err := ephemeral.RefreshToken(refreshCtx)
+		if err != nil {
+			return sdkSnapshot{}, err
+		}
+		return c.commitRefreshedToken(refreshCtx, curGen, resp.AccessToken, resp.RefreshToken)
+	})
+	if err != nil {
+		return sdkSnapshot{}, err
+	}
+	return v.(sdkSnapshot), nil
+}
+
+func (c *Client) commitRefreshedToken(ctx context.Context, baseGen uint64, newAccess, newRefresh string) (sdkSnapshot, error) {
+	c.credentialMu.Lock()
+	defer c.credentialMu.Unlock()
+
+	c.mu.RLock()
+	if c.tokenGen != baseGen {
+		snap := sdkSnapshot{client: c.sdk, accessToken: c.accessToken, tokenGen: c.tokenGen}
+		c.mu.RUnlock()
+		return snap, nil
+	}
+	c.mu.RUnlock()
+
+	if c.store != nil {
+		if err := c.store.SaveAccount(ctx, newAccess, newRefresh); err != nil {
+			c.logger.Error("persist refreshed 115 token", "error", err)
+		}
+	}
+	newSDK := c.newImmutableSDK(newAccess)
+	c.mu.Lock()
+	c.sdk = newSDK
+	c.accessToken = newAccess
+	c.refreshToken = newRefresh
+	c.tokenGen++
+	snap := sdkSnapshot{client: newSDK, accessToken: newAccess, tokenGen: c.tokenGen}
+	c.mu.Unlock()
+	return snap, nil
+}
+
+func doWithAutoRefresh[T any](ctx context.Context, c *Client, fn func(*sdk.Client) (T, error)) (T, error) {
+	var zero T
+	snap, err := c.snapshot()
+	if err != nil {
+		return zero, err
+	}
+	if err := c.wait(ctx); err != nil {
+		return zero, err
+	}
+	res, err := fn(snap.client)
+	if !errors.Is(err, errSDKRefreshIntercepted) {
+		return res, err
+	}
+	refreshed, rerr := c.refreshTokenSingleflight(ctx, snap.accessToken, snap.tokenGen)
+	if rerr != nil {
+		return zero, rerr
+	}
+	if err := c.wait(ctx); err != nil {
+		return zero, err
+	}
+	return fn(refreshed.client)
 }
 
 func (c *Client) FolderInfo(ctx context.Context, cid string) (Folder, error) {
 	if cid == "0" {
 		return Folder{ID: "0", Name: "115"}, nil
 	}
-	client, err := c.current()
-	if err != nil {
-		return Folder{}, err
-	}
-	if err := c.wait(ctx); err != nil {
-		return Folder{}, err
-	}
-	info, err := client.GetFolderInfo(ctx, cid)
+	info, err := doWithAutoRefresh(ctx, c, func(sc *sdk.Client) (*sdk.GetFolderInfoResp, error) {
+		return sc.GetFolderInfo(ctx, cid)
+	})
 	if err != nil {
 		return Folder{}, err
 	}
@@ -430,14 +569,9 @@ func (c *Client) FolderInfoWithPaths(ctx context.Context, cid string) (FolderDet
 			Paths: []PathSegment{{ID: "0", Name: "115"}},
 		}, nil
 	}
-	client, err := c.current()
-	if err != nil {
-		return FolderDetail{}, err
-	}
-	if err := c.wait(ctx); err != nil {
-		return FolderDetail{}, err
-	}
-	info, err := client.GetFolderInfo(ctx, cid)
+	info, err := doWithAutoRefresh(ctx, c, func(sc *sdk.Client) (*sdk.GetFolderInfoResp, error) {
+		return sc.GetFolderInfo(ctx, cid)
+	})
 	if err != nil {
 		return FolderDetail{}, err
 	}
@@ -454,14 +588,9 @@ func (c *Client) FolderInfoByPath(ctx context.Context, absPath string) (FolderDe
 			Paths: []PathSegment{{ID: "0", Name: "115"}},
 		}, nil
 	}
-	client, err := c.current()
-	if err != nil {
-		return FolderDetail{}, err
-	}
-	if err := c.wait(ctx); err != nil {
-		return FolderDetail{}, err
-	}
-	info, err := client.GetFolderInfoByPath(ctx, clean)
+	info, err := doWithAutoRefresh(ctx, c, func(sc *sdk.Client) (*sdk.GetFolderInfoResp, error) {
+		return sc.GetFolderInfoByPath(ctx, clean)
+	})
 	if err != nil {
 		return FolderDetail{}, err
 	}
@@ -469,22 +598,20 @@ func (c *Client) FolderInfoByPath(ctx context.Context, absPath string) (FolderDe
 }
 
 func (c *Client) ListDirectory(ctx context.Context, cid string) ([]File, error) {
-	client, err := c.current()
-	if err != nil {
+	if _, err := c.snapshot(); err != nil {
 		return nil, err
 	}
 	return collectDirectoryPages(ctx, cid, func(ctx context.Context, cid string, limit, offset int64) (*sdk.GetFilesResp, error) {
-		if err := c.wait(ctx); err != nil {
-			return nil, err
-		}
-		return client.GetFiles(ctx, &sdk.GetFilesReq{
-			CID:     cid,
-			Limit:   limit,
-			Offset:  offset,
-			ASC:     true,
-			O:       "file_name",
-			ShowDir: true,
-			Cur:     1,
+		return doWithAutoRefresh(ctx, c, func(sc *sdk.Client) (*sdk.GetFilesResp, error) {
+			return sc.GetFiles(ctx, &sdk.GetFilesReq{
+				CID:     cid,
+				Limit:   limit,
+				Offset:  offset,
+				ASC:     true,
+				O:       "file_name",
+				ShowDir: true,
+				Cur:     1,
+			})
 		})
 	})
 }
@@ -541,17 +668,12 @@ func collectDirectoryPages(
 }
 
 func (c *Client) DownloadURL(ctx context.Context, fileID, pickCode, userAgent string) (Download, error) {
-	client, err := c.current()
-	if err != nil {
-		return Download{}, err
-	}
 	if userAgent == "" {
 		userAgent = UserAgent
 	}
-	if err := c.wait(ctx); err != nil {
-		return Download{}, err
-	}
-	response, err := client.DownURL(ctx, pickCode, userAgent)
+	response, err := doWithAutoRefresh(ctx, c, func(sc *sdk.Client) (sdk.DownURLResp, error) {
+		return sc.DownURL(ctx, pickCode, userAgent)
+	})
 	if err != nil {
 		return Download{}, err
 	}
@@ -562,13 +684,17 @@ func (c *Client) DownloadURL(ctx context.Context, fileID, pickCode, userAgent st
 	return Download{URL: item.URL.URL, UserAgent: userAgent}, nil
 }
 
-func (c *Client) current() (*sdk.Client, error) {
+func (c *Client) snapshot() (sdkSnapshot, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if c.sdk == nil {
-		return nil, errors.New("115 client is not configured")
+		return sdkSnapshot{}, errors.New("115 client is not configured")
 	}
-	return c.sdk, nil
+	return sdkSnapshot{
+		client:      c.sdk,
+		accessToken: c.accessToken,
+		tokenGen:    c.tokenGen,
+	}, nil
 }
 
 func (c *Client) wait(ctx context.Context) error {

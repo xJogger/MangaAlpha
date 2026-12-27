@@ -187,7 +187,7 @@ func writeXHTMLNode(out *bytes.Buffer, node *html.Node, parentNS string) error {
 	case html.TextNode:
 		return xml.EscapeText(out, []byte(node.Data))
 	case html.CommentNode:
-		safe := strings.ReplaceAll(node.Data, "--", "- -")
+		safe := sanitizeXMLComment(node.Data)
 		fmt.Fprintf(out, "<!--%s -->", safe)
 		return nil
 	case html.DoctypeNode:
@@ -240,6 +240,17 @@ func writeXHTMLNode(out *bytes.Buffer, node *html.Node, parentNS string) error {
 		fmt.Fprintf(out, "</%s>", node.Data)
 	}
 	return nil
+}
+
+func sanitizeXMLComment(data string) string {
+	safe := data
+	for strings.Contains(safe, "--") {
+		safe = strings.ReplaceAll(safe, "--", "- -")
+	}
+	if strings.HasSuffix(safe, "-") {
+		safe += " "
+	}
+	return safe
 }
 
 func htmlVoidElement(name string) bool {

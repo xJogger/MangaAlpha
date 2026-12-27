@@ -1,11 +1,15 @@
 package oneonefive
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
+	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -259,5 +263,102 @@ func TestClampRateBurstAndClientReload(t *testing.T) {
 	client.Reload(ctx)
 	if got := client.LimiterBurst(); got != MinRateBurst {
 		t.Fatalf("after Reload(0) LimiterBurst() = %d, want clamped %d", got, MinRateBurst)
+	}
+
+	// Extreme rate values (1e-15, NaN, Inf) must clamp safely without panicking or spinning.
+	for _, raw := range []string{"1e-15", "NaN", "Inf", "1e30"} {
+		if err := store.SetSetting(ctx, "api_rate_per_second", raw); err != nil {
+			t.Fatalf("SetSetting(%s): %v", raw, err)
+		}
+		client.Reload(ctx)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
+}
+
+func jsonHTTPResponse(status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(bytes.NewBufferString(body)),
+	}
+}
+
+func TestClientConcurrent401AutoRefreshSingleflightAndRaceFree(t *testing.T) {
+	store, err := database.Open(filepath.Join(t.TempDir(), "115-race.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	if err := store.SetSetting(ctx, "api_rate_per_second", "100"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetSetting(ctx, "api_rate_burst", "20"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveAccount(ctx, "old-access", "one-time-refresh-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	var refreshCalls atomic.Int32
+	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() == sdk.ApiRefreshToken {
+			n := refreshCalls.Add(1)
+			// Simulate network latency so concurrent callers coalesce in singleflight.
+			time.Sleep(30 * time.Millisecond)
+			if n > 1 {
+				return jsonHTTPResponse(http.StatusOK, `{"code":40140119,"message":"refresh token already used"}`), nil
+			}
+			return jsonHTTPResponse(http.StatusOK, `{"code":0,"data":{"access_token":"new-access","refresh_token":"one-time-refresh-2","expires_in":7200}}`), nil
+		}
+		auth := req.Header.Get("Authorization")
+		if auth != "Bearer new-access" {
+			return jsonHTTPResponse(http.StatusOK, `{"state":false,"code":40140125,"message":"access_token expired"}`), nil
+		}
+		return jsonHTTPResponse(http.StatusOK, `{"state":true,"data":{"file_id":"100","file_name":"Manga","pick_code":"pc100"}}`), nil
+	})
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	client := New(store, logger)
+	client.http = &http.Client{Timeout: 5 * time.Second, Transport: transport}
+	client.Reload(ctx)
+
+	const workers = 12
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			f, err := client.FolderInfo(ctx, "100")
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if f.ID != "100" || f.Name != "Manga" {
+				errCh <- io.ErrUnexpectedEOF
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent FolderInfo failed: %v", err)
+	}
+	if got := refreshCalls.Load(); got != 1 {
+		t.Fatalf("refreshCalls = %d, want 1 (singleflight must prevent refresh_token double-spend)", got)
+	}
+	acct, err := store.Account(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acct.AccessToken != "new-access" || acct.RefreshToken != "one-time-refresh-2" {
+		t.Fatalf("persisted tokens = (%q, %q), want (new-access, one-time-refresh-2)", acct.AccessToken, acct.RefreshToken)
 	}
 }

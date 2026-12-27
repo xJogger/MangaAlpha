@@ -12,7 +12,12 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/updater"
 )
 
-const mainDatabaseName = "fake-komga-115.db"
+const (
+	mainDatabaseName    = "fake-komga-115.db"
+	dataDirLockFileName = ".mangaalpha.lock"
+)
+
+var ErrDataDirLocked = errors.New("数据目录正在被另一个 MangaAlpha 实例占用，请先关闭已有实例或通过 --data-dir 指定其他目录")
 
 type windowsDataDirDeps struct {
 	getenv        func(string) string
@@ -66,6 +71,20 @@ func resolveStartupDataDir(goos, cliDir string, explicit bool, deps windowsDataD
 	return dir, warning, err
 }
 
+func resolvePortableSymlink(portable string, info os.FileInfo, deps windowsDataDirDeps) (os.FileInfo, error) {
+	if info == nil || info.Mode()&os.ModeSymlink == 0 {
+		return info, nil
+	}
+	target, err := deps.stat(portable)
+	if err != nil {
+		return nil, err
+	}
+	if !target.IsDir() {
+		return nil, errors.New("符号链接目标不是目录")
+	}
+	return target, nil
+}
+
 func resolveWindowsDataDir(deps windowsDataDirDeps) (dir string, warning, err error) {
 	var legacy []string
 	if base := strings.TrimSpace(deps.getenv("LOCALAPPDATA")); base != "" {
@@ -89,11 +108,9 @@ func resolveWindowsDataDir(deps windowsDataDirDeps) (dir string, warning, err er
 	if err != nil && !create {
 		return failPortable(err)
 	}
-	if info != nil && info.Mode()&os.ModeSymlink != 0 {
-		info, err = deps.stat(portable)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return failPortable(err)
-		}
+	info, err = resolvePortableSymlink(portable, info, deps)
+	if err != nil {
+		return failPortable(err)
 	}
 	if info != nil && info.IsDir() {
 		if err := deps.checkReadDir(portable); err != nil {

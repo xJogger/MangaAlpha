@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"testing"
 	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/httpserver"
 )
 
 func pickFreePort(t *testing.T) int {
@@ -141,5 +144,39 @@ func TestDualListenerLANServerIsolation(t *testing.T) {
 	lhResp.Body.Close()
 	if lhResp.StatusCode != http.StatusOK {
 		t.Fatalf("loopback /health status=%d, want 200", lhResp.StatusCode)
+	}
+}
+
+func TestStartLANServerBlocksAfterShutdownAndStartCloseWarmRaceFree(t *testing.T) {
+	dataDir := t.TempDir()
+	a, err := New(context.Background(), Options{
+		Host:                 "127.0.0.1",
+		Port:                 0,
+		DataDir:              dataDir,
+		Logger:               slog.New(slog.NewTextHandler(io.Discard, nil)),
+		InitialAdminUsername: "admin",
+		InitialAdminPassword: "password123",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	if _, err := a.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	// Immediately race Shutdown + StartLANServer to prove no warmCancel/warmDone race and no zombie LAN listener.
+	shCtx, shCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer shCancel()
+	if err := a.Shutdown(shCtx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if _, err := a.StartLANServer(pickFreePort(t)); !errors.Is(err, httpserver.ErrServerShuttingDown) {
+		t.Fatalf("StartLANServer after Shutdown err = %v, want ErrServerShuttingDown", err)
+	}
+	if active, _, _ := a.LANStatus(); active {
+		t.Fatal("LAN server must remain inactive after Shutdown")
+	}
+	if err := a.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
 	}
 }

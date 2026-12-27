@@ -283,3 +283,117 @@ func TestPrepareStartupDataDir(t *testing.T) {
 		})
 	}
 }
+
+func TestAcquireDataDirLockExclusiveAndRelease(t *testing.T) {
+	dir := t.TempDir()
+	lock1, err := acquireDataDirLock(dir)
+	if err != nil {
+		t.Fatalf("first acquireDataDirLock: %v", err)
+	}
+	defer lock1.Release()
+
+	if lock2, err := acquireDataDirLock(dir); !errors.Is(err, ErrDataDirLocked) {
+		if lock2 != nil {
+			lock2.Release()
+		}
+		t.Fatalf("second acquireDataDirLock err = %v, want ErrDataDirLocked", err)
+	}
+
+	lock1.Release()
+	// Idempotent double release must not fail or panic.
+	lock1.Release()
+
+	lock3, err := acquireDataDirLock(dir)
+	if err != nil {
+		t.Fatalf("re-acquire after Release: %v", err)
+	}
+	lock3.Release()
+}
+
+type fakeSymlinkInfo struct{ name string }
+
+func (f fakeSymlinkInfo) Name() string       { return f.name }
+func (f fakeSymlinkInfo) Size() int64        { return 0 }
+func (f fakeSymlinkInfo) Mode() os.FileMode  { return os.ModeSymlink | 0o777 }
+func (f fakeSymlinkInfo) ModTime() time.Time { return time.Time{} }
+func (f fakeSymlinkInfo) IsDir() bool        { return false }
+func (f fakeSymlinkInfo) Sys() any           { return nil }
+
+func TestResolveWindowsDataDirDanglingSymlinkFailsClosed(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	exeDir := filepath.Join(root, "install")
+	exe := filepath.Join(exeDir, "mangaalpha.exe")
+	writeDataDirFixture(t, exe)
+
+	portable := filepath.Join(exeDir, "data")
+
+	deps := systemWindowsDataDirDeps()
+	local := filepath.Join(root, "local")
+	deps.getenv = func(name string) string {
+		if name == "LOCALAPPDATA" {
+			return local
+		}
+		return ""
+	}
+	deps.executable = func() (string, error) { return exe, nil }
+	deps.userConfigDir = func() (string, error) { return filepath.Join(root, "config"), nil }
+	deps.userCacheDir = func() (string, error) { return filepath.Join(root, "cache"), nil }
+	deps.tempDir = func() string { return filepath.Join(root, "temp") }
+	deps.lstat = func(path string) (os.FileInfo, error) {
+		if path == portable {
+			return fakeSymlinkInfo{name: "data"}, nil
+		}
+		return os.Lstat(path)
+	}
+	deps.stat = func(path string) (os.FileInfo, error) {
+		if path == portable {
+			return nil, os.ErrNotExist
+		}
+		return os.Stat(path)
+	}
+
+	got, warn, err := resolveStartupDataDir("windows", "", false, deps)
+	if err == nil || got != "" || warn != nil || !strings.Contains(err.Error(), "--data-dir") {
+		t.Fatalf("dangling portable symlink must fail closed, got (%q, %v, %v)", got, warn, err)
+	}
+}
+
+func TestRollingLogWriterPreservesBackupAndRecovers(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "server.log")
+	w, err := newRollingLogWriter(logPath, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+
+	if _, err := w.Write([]byte("0123456789abcdef")); err != nil {
+		t.Fatal(err)
+	}
+	// Second write exceeds maxBytes=16 and rotates first chunk into .1 cleanly.
+	if _, err := w.Write([]byte("second-entry")); err != nil {
+		t.Fatal(err)
+	}
+	b1, err := os.ReadFile(logPath + ".1")
+	if err != nil || string(b1) != "0123456789abcdef" {
+		t.Fatalf(".1 backup = (%q, %v), want first chunk", string(b1), err)
+	}
+	cur, err := os.ReadFile(logPath)
+	if err != nil || string(cur) != "second-entry" {
+		t.Fatalf("current log = (%q, %v), want second-entry", string(cur), err)
+	}
+
+	// Simulate transient nil file handle (e.g. previous open failed): next Write must reopen instead of dropping logs.
+	w.mu.Lock()
+	_ = w.file.Close()
+	w.file = nil
+	w.mu.Unlock()
+	if _, err := w.Write([]byte("-ok")); err != nil {
+		t.Fatalf("recovery write failed: %v", err)
+	}
+	curAfter, err := os.ReadFile(logPath)
+	if err != nil || string(curAfter) != "second-entry-ok" {
+		t.Fatalf("recovered log = (%q, %v), want second-entry-ok", string(curAfter), err)
+	}
+}

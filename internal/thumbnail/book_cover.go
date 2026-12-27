@@ -95,7 +95,7 @@ LEFT JOIN series_metadata sm ON sm.series_id=? WHERE l.id=?`, source.SeriesID, s
 
 // GetBookCoverForThumbnail returns ErrCoverWarming if the ordered lookup is still running.
 func (s *Service) GetBookCoverForThumbnail(ctx context.Context, bookID string) (Data, bool, error) {
-	return waitForThumbnail(ctx, func(ctx context.Context) (Data, bool, error) {
+	return s.waitForThumbnailWithMeta(ctx, "book", bookID, func(ctx context.Context) (Data, bool, error) {
 		return s.GetBookCover(ctx, bookID)
 	})
 }
@@ -457,16 +457,70 @@ func (s bookCoverResolver) loadBangumi(ctx context.Context, meta database.BookMe
 	return bookCoverHit{Data: data, source: "bangumi"}
 }
 
+func (s *Service) cachedBookMatch(bookID string, parentSubjectID int64) (VolumeMatchResult, bool) {
+	if s == nil {
+		return VolumeMatchResult{}, false
+	}
+	s.bookMatchMu.RLock()
+	match, ok := s.bookMatchCache[bookID]
+	s.bookMatchMu.RUnlock()
+	if !ok || match.SubjectID <= 0 || (parentSubjectID > 0 && match.ParentSubjectID != 0 && match.ParentSubjectID != parentSubjectID) {
+		return VolumeMatchResult{}, false
+	}
+	return match, true
+}
+
+func (s *Service) storeBookMatch(bookID string, match VolumeMatchResult) {
+	if s == nil || bookID == "" || match.SubjectID <= 0 {
+		return
+	}
+	s.bookMatchMu.Lock()
+	defer s.bookMatchMu.Unlock()
+	if s.bookMatchCache == nil {
+		s.bookMatchCache = make(map[string]VolumeMatchResult)
+	}
+	if len(s.bookMatchCache) >= maxBookMatchCache {
+		clear(s.bookMatchCache)
+	}
+	s.bookMatchCache[bookID] = match
+}
+
 func (s bookCoverResolver) matchBookCover(ctx context.Context, book database.Book, meta database.BookMetadata) bookCoverHit {
-	match, ok := s.findBookCoverMatch(ctx, book, meta)
-	if !ok {
+	if database.ProtectedBookMatch(meta.MatchOrigin) {
 		return bookCoverHit{}
 	}
-	if s.cacheOnly {
-		return s.loadBangumi(ctx, database.BookMetadata{BgmSubjectID: match.SubjectID, BgmIsNSFW: match.NSFW})
+	match, ok := s.lookupOrFindBookCoverMatch(ctx, book, meta)
+	if !ok || !match.NSFWKnown {
+		return bookCoverHit{}
 	}
-	data, _, _ := s.CacheBookBangumiCover(ctx, book.ID, meta, &match, false)
-	return bookCoverHit{Data: data, source: "bangumi"}
+	if match.NSFW && !s.store.ShowNSFW(ctx) {
+		return bookCoverHit{}
+	}
+	// Read-only book thumbnail requests must never mutate book_metadata or bump shelf_revision.catalog.
+	// Cache the verified match in memory and fetch only the cover image file to disk.
+	if !s.cacheOnly {
+		s.storeBookMatch(book.ID, match)
+	}
+	return s.loadBangumi(ctx, database.BookMetadata{
+		BgmSubjectID: match.SubjectID,
+		BgmCoverURL:  match.CoverURL,
+		BgmIsNSFW:    match.NSFW,
+	})
+}
+
+func (s *Service) lookupOrFindBookCoverMatch(ctx context.Context, book database.Book, meta database.BookMetadata) (VolumeMatchResult, bool) {
+	series, err := s.store.SeriesByID(ctx, book.SeriesID)
+	if err != nil {
+		return VolumeMatchResult{}, false
+	}
+	seriesMeta, err := s.store.SeriesMetadataByID(ctx, series)
+	if err != nil || seriesMeta.BgmSubjectID == nil || *seriesMeta.BgmSubjectID <= 0 {
+		return VolumeMatchResult{}, false
+	}
+	if cached, ok := s.cachedBookMatch(book.ID, *seriesMeta.BgmSubjectID); ok {
+		return cached, true
+	}
+	return s.findBookCoverMatch(ctx, book, meta)
 }
 
 func (s *Service) findBookCoverMatch(ctx context.Context, book database.Book, meta database.BookMetadata) (VolumeMatchResult, bool) {

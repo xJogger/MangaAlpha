@@ -436,6 +436,9 @@ func (w *linuxWatcher) failAndStop(err error) {
 	if err == nil {
 		return
 	}
+	if errors.Is(err, context.Canceled) && w.ctx != nil && w.ctx.Err() != nil {
+		return
+	}
 	w.mu.Lock()
 	if w.degraded {
 		w.mu.Unlock()
@@ -725,14 +728,25 @@ func (w *linuxWatcher) handleEvent(wd int32, mask, cookie uint32, name string) {
 	w.handleFileEvent(mask, childRel)
 }
 
+func (w *linuxWatcher) attachSubtreeWatch(childRel string) bool {
+	absDir, err := localfs.ResolveSafePath(w.rootPath, childRel)
+	if err != nil {
+		return true
+	}
+	if err := w.addWatchRecursive(absDir, childRel, false); err != nil {
+		if !errors.Is(err, context.Canceled) && (w.ctx == nil || w.ctx.Err() == nil) {
+			w.failAndStop(err)
+		}
+		return false
+	}
+	return true
+}
+
 func (w *linuxWatcher) handleDirEvent(mask, cookie uint32, childRel string) {
 	switch {
 	case mask&unix.IN_CREATE != 0:
-		if absDir, err := localfs.ResolveSafePath(w.rootPath, childRel); err == nil {
-			if err := w.addWatchRecursive(absDir, childRel, false); err != nil {
-				w.failAndStop(err)
-				return
-			}
+		if !w.attachSubtreeWatch(childRel) {
+			return
 		}
 		w.emitEvent(Event{
 			LibraryID:    w.libraryID,
@@ -781,13 +795,8 @@ func (w *linuxWatcher) handleDirEvent(mask, cookie uint32, childRel string) {
 			w.mu.Unlock()
 		}
 		if hadMatch {
-			if reattachedCount == 0 {
-				if absDir, err := localfs.ResolveSafePath(w.rootPath, childRel); err == nil {
-					if err := w.addWatchRecursive(absDir, childRel, false); err != nil {
-						w.failAndStop(err)
-						return
-					}
-				}
+			if reattachedCount == 0 && !w.attachSubtreeWatch(childRel) {
+				return
 			}
 			// Parent directory renamed within watched tree: both old and new subtrees notified.
 			w.emitEvent(Event{
@@ -807,11 +816,8 @@ func (w *linuxWatcher) handleDirEvent(mask, cookie uint32, childRel string) {
 			return
 		}
 		// Directory moved into the watched root from outside: attach watches recursively.
-		if absDir, err := localfs.ResolveSafePath(w.rootPath, childRel); err == nil {
-			if err := w.addWatchRecursive(absDir, childRel, false); err != nil {
-				w.failAndStop(err)
-				return
-			}
+		if !w.attachSubtreeWatch(childRel) {
+			return
 		}
 		w.emitEvent(Event{
 			LibraryID:    w.libraryID,

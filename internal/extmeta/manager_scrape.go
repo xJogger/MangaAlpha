@@ -98,9 +98,37 @@ func (p scrapePlan) hasReadyChain(libraryID string, bgmReady bool) bool {
 	return false
 }
 
+// onlineForLibrary resolves eligible online sources for libraryID in fallback-chain priority order.
+// When neither a library-specific chain nor an explicit global default chain is configured,
+// all enabled online sources are eligible.
+func (p scrapePlan) onlineForLibrary(libraryID string) []database.MetadataSource {
+	if len(p.online) == 0 {
+		return nil
+	}
+	if len(p.chains[libraryID]) == 0 && len(p.defaultChain) == 0 {
+		return p.online
+	}
+	var out []database.MetadataSource
+	seen := make(map[string]struct{}, len(p.online))
+	for _, link := range p.chain(libraryID) {
+		if !link.Enabled {
+			continue
+		}
+		if _, dup := seen[link.SourceID]; dup {
+			continue
+		}
+		src, ok := p.sources[link.SourceID]
+		if ok && src.Enabled && src.OnlineEnabled && src.OnlineAPIURL != "" && src.Kind == KindOfflineSQLite {
+			seen[link.SourceID] = struct{}{}
+			out = append(out, src)
+		}
+	}
+	return out
+}
+
 func (p scrapePlan) hasReadySources(libraryID string, bgmReady, allowOnline bool) bool {
 	// Mapping records resolve through a ready index in the library's chain.
-	return p.hasReadyChain(libraryID, bgmReady) || (allowOnline && len(p.online) > 0)
+	return p.hasReadyChain(libraryID, bgmReady) || (allowOnline && len(p.onlineForLibrary(libraryID)) > 0)
 }
 
 func (m *Manager) HasReadySourcesForLibrary(ctx context.Context, libraryID string, allowOnline bool) (bool, error) {
@@ -721,13 +749,14 @@ func (m *Manager) multiScrape(ctx context.Context, run *ScrapeRun, selected []st
 		return err
 	}
 	bgmReady := m.bangumi != nil && m.bangumi.ArchiveStatus().Ready
-	allowOnline := run.AllowOnline && len(plan.online) > 0
 	force := run.Mode == bangumi.ScrapeModeForce
 	readyOffline := make(map[string]bool, len(selected))
+	readyOnline := make(map[string]bool, len(selected))
 	var komgaLibraries []string
 	for _, id := range selected {
 		readyOffline[id] = plan.hasReadyChain(id, bgmReady)
-		if !readyOffline[id] && !allowOnline {
+		readyOnline[id] = run.AllowOnline && len(plan.onlineForLibrary(id)) > 0
+		if !readyOffline[id] && !readyOnline[id] {
 			skippedLibraries[id] = true
 		}
 		for _, link := range plan.chain(id) {
@@ -750,13 +779,14 @@ func (m *Manager) multiScrape(ctx context.Context, run *ScrapeRun, selected []st
 		}
 		run.CurrentSeries = target.series.Name
 		m.publishScrapeProgress(run)
+		libAllowOnline := readyOnline[target.series.LibraryID]
 		// Online enrichment handles unbound series only.
-		if !readyOffline[target.series.LibraryID] && (!allowOnline || target.bound) {
+		if !readyOffline[target.series.LibraryID] && (!libAllowOnline || target.bound) {
 			m.recordScrapeResult(run, target.series.LibraryID, skippedLibraries, database.ScrapedMetadata{}, false, database.ErrMetadataChanged)
 			continue
 		}
 		hits, bangumiAmbiguous, err := m.matchOffline(ctx, target, plan, force)
-		if err == nil && len(hits) == 0 && bangumiAmbiguous == nil && !target.bound && allowOnline {
+		if err == nil && len(hits) == 0 && bangumiAmbiguous == nil && !target.bound && libAllowOnline {
 			pending = append(pending, target)
 			continue
 		}
@@ -781,21 +811,49 @@ func (m *Manager) multiScrape(ctx context.Context, run *ScrapeRun, selected []st
 		}
 		m.recordScrapeResult(run, target.series.LibraryID, skippedLibraries, incoming, len(hits) > 0, err)
 	}
-	return m.enrichOnline(ctx, run, plan.online, pending, skippedLibraries)
+	return m.enrichOnline(ctx, run, plan, pending, skippedLibraries)
 }
 
-func (m *Manager) finishSeries(ctx context.Context, run *ScrapeRun, target scrapeSeries, incoming database.ScrapedMetadata, matched bool, err error, skippedLibraries map[string]bool) error {
+func (m *Manager) finishOnlineSeries(ctx context.Context, run *ScrapeRun, target scrapeSeries, matched *onlineMatchResult, err error, skippedLibraries map[string]bool) error {
+	var incoming database.ScrapedMetadata
+	found := matched != nil
+	if found {
+		incoming = matched.meta
+	}
 	if err == nil {
 		switch {
-		case matched:
-			_, err = m.store.ApplyScrapedMetadata(ctx, target.series, incoming)
-
+		case found:
+			chainMatch := database.ChainSeriesMatch{
+				Metadata: matched.meta,
+				Bindings: []database.SeriesSourceBinding{{
+					SeriesID:         target.series.ID,
+					SourceID:         matched.source.ID,
+					EntryID:          matched.meta.ExtEntryID,
+					MatchOrigin:      matched.meta.MatchOrigin,
+					Confidence:       matched.meta.Confidence,
+					SourceGeneration: sourceGeneration(matched.source),
+				}},
+			}
+			if matched.coverKind != "" && matched.coverRef != "" {
+				chainMatch.Covers = []database.SeriesCoverCandidate{{
+					SeriesID:         target.series.ID,
+					SourceID:         matched.source.ID,
+					EntryID:          matched.meta.ExtEntryID,
+					CoverKind:        matched.coverKind,
+					CoverRef:         matched.coverRef,
+					IsNSFW:           matched.meta.IsNSFW,
+					NSFWKnown:        true,
+					RankOrder:        matched.rank,
+					SourceGeneration: sourceGeneration(matched.source),
+				}}
+			}
+			_, _, err = m.store.ApplyMetadataChain(ctx, target.series, chainMatch)
 		case !target.bound:
 			inferred := bangumi.InferPathNSFW(target.series.Name, target.series.RelativePath)
 			err = m.store.MarkSeriesScrapeStatusWithNSFW(ctx, target.series, database.ScrapeStatusUnmatched, 0, inferred)
 		}
 	}
-	m.recordScrapeResult(run, target.series.LibraryID, skippedLibraries, incoming, matched, err)
+	m.recordScrapeResult(run, target.series.LibraryID, skippedLibraries, incoming, found, err)
 	return err
 }
 

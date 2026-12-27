@@ -1178,3 +1178,113 @@ func TestSHA256SUMSUnifiedMaxManifestBytesBoundary(t *testing.T) {
 		t.Fatalf("fetchChecksumsForTag(512KiB+1) err = %v, want ErrMalformedManifest", err)
 	}
 }
+
+func TestDownloadVerifiedAssetThrottlesProgressAndEmitsFinalFrame(t *testing.T) {
+	ctx := t.Context()
+	// Stream 2 MiB chunked without Content-Length across many small writes.
+	payload := make([]byte, 2<<20)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+	digest := sha256.Sum256(payload)
+	expectedHex := hex.EncodeToString(digest[:])
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		flusher, _ := w.(http.Flusher)
+		w.WriteHeader(http.StatusOK)
+		const chunk = 8 << 10
+		for off := 0; off < len(payload); off += chunk {
+			end := min(off+chunk, len(payload))
+			_, _ = w.Write(payload[off:end])
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}))
+	defer ts.Close()
+
+	svc := NewService(nil, nil)
+	defer svc.Close()
+
+	var (
+		callbacks int
+		lastDone  int64
+		lastTotal int64
+		firstDone int64
+	)
+	dst := filepath.Join(t.TempDir(), "asset.bin")
+	err := svc.downloadVerifiedAssetToFile(
+		ctx,
+		ts.Client(),
+		ts.URL+"/asset.bin",
+		"asset.bin",
+		0,
+		expectedHex,
+		10<<20,
+		dst,
+		"",
+		func(done, total int64) {
+			callbacks++
+			if callbacks == 1 {
+				firstDone = done
+			}
+			lastDone = done
+			lastTotal = total
+		},
+	)
+	if err != nil {
+		t.Fatalf("downloadVerifiedAssetToFile: %v", err)
+	}
+	if callbacks < 1 || callbacks > 25 {
+		t.Fatalf("progress callbacks = %d, expected source-throttled <= 25 (not unthrottled 256+)", callbacks)
+	}
+	if firstDone <= 0 {
+		t.Fatalf("first progress frame must report > 0 bytes, got %d", firstDone)
+	}
+	if lastDone != int64(len(payload)) || lastTotal != int64(len(payload)) {
+		t.Fatalf("final progress frame = (%d, %d), want (%d, %d)", lastDone, lastTotal, len(payload), len(payload))
+	}
+}
+
+func TestStartSelfUpdateAfterCloseFailsClosed(t *testing.T) {
+	store, err := database.Open(filepath.Join(t.TempDir(), "upd-close.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	binDir := t.TempDir()
+	binPath := filepath.Join(binDir, "mangaalpha")
+	if err := os.WriteFile(binPath, []byte("old-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := NewService(store, nil)
+	svc.SetAllowLoopbackTestURLs(true)
+	svc.SetDataDir(t.TempDir())
+	svc.SetEnvProbe(&EnvProbe{
+		GOOS:                    svc.goos,
+		GOARCH:                  svc.goarch,
+		CurrentVersion:          "v4.9.0",
+		ExecutablePath:          binPath,
+		Args0:                   binPath,
+		WorkingDir:              binDir,
+		TempDir:                 t.TempDir(),
+		CheckWritableFn:         func(string) error { return nil },
+		SkipVersionCheckForTest: true,
+	})
+	svc.mu.Lock()
+	svc.currentVersion = "v4.9.0"
+	svc.cached = cachedRelease{
+		LatestVersion: "v4.10.0",
+		AssetName:     expectedAssetFilename("v4.10.0", svc.goos, svc.goarch),
+		AssetURL:      "http://127.0.0.1:1/asset.tar.gz",
+		ChecksumsURL:  "http://127.0.0.1:1/SHA256SUMS",
+	}
+	svc.mu.Unlock()
+
+	svc.Close()
+	if _, err := svc.StartSelfUpdate(context.Background(), ApplyRequest{Version: "v4.10.0"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("StartSelfUpdate after Close err = %v, want context.Canceled", err)
+	}
+}

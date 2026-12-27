@@ -1,29 +1,59 @@
 package natsort
 
-import (
-	"strconv"
-	"strings"
-	"unicode"
-)
+import "strings"
+
+func isASCIIDigit(r rune) bool {
+	return r >= '0' && r <= '9'
+}
+
+// compareASCIIDigitRuns compares two non-empty ASCII digit runs by arbitrary-precision
+// numeric value first, then by raw run length to preserve strict weak ordering.
+func compareASCIIDigitRuns(a, b []rune) int {
+	aStart := 0
+	for aStart < len(a) && a[aStart] == '0' {
+		aStart++
+	}
+	bStart := 0
+	for bStart < len(b) && b[bStart] == '0' {
+		bStart++
+	}
+	aTrim, bTrim := a[aStart:], b[bStart:]
+	if len(aTrim) != len(bTrim) {
+		if len(aTrim) < len(bTrim) {
+			return -1
+		}
+		return 1
+	}
+	for k := range aTrim {
+		if aTrim[k] != bTrim[k] {
+			if aTrim[k] < bTrim[k] {
+				return -1
+			}
+			return 1
+		}
+	}
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	}
+	return 0
+}
 
 func Less(a, b string) bool {
 	ar, br := []rune(strings.ToLower(a)), []rune(strings.ToLower(b))
 	for i, j := 0, 0; i < len(ar) && j < len(br); {
-		if unicode.IsDigit(ar[i]) && unicode.IsDigit(br[j]) {
+		if isASCIIDigit(ar[i]) && isASCIIDigit(br[j]) {
 			ai, aj := i, j
-			for ai < len(ar) && unicode.IsDigit(ar[ai]) {
+			for ai < len(ar) && isASCIIDigit(ar[ai]) {
 				ai++
 			}
-			for aj < len(br) && unicode.IsDigit(br[aj]) {
+			for aj < len(br) && isASCIIDigit(br[aj]) {
 				aj++
 			}
-			an, _ := strconv.ParseUint(string(ar[i:ai]), 10, 64)
-			bn, _ := strconv.ParseUint(string(br[j:aj]), 10, 64)
-			if an != bn {
-				return an < bn
-			}
-			if ai-i != aj-j {
-				return ai-i < aj-j
+			if cmp := compareASCIIDigitRuns(ar[i:ai], br[j:aj]); cmp != 0 {
+				return cmp < 0
 			}
 			i, j = ai, aj
 			continue
@@ -33,9 +63,6 @@ func Less(a, b string) bool {
 		}
 		i++
 		j++
-		if i == len(ar) || j == len(br) {
-			return len(ar) < len(br)
-		}
 	}
 	return len(ar) < len(br)
 }

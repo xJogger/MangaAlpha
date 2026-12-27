@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -455,5 +456,39 @@ func TestLinuxWatcherInitConcurrentRenameRace(t *testing.T) {
 		case <-waitDeadline:
 			t.Fatalf("timed out waiting for writes under concurrently-renamed init dirs; found=%+v", wantPaths)
 		}
+	}
+}
+
+func TestLinuxWatcherCloseDoesNotMarkDegraded(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	subDir := filepath.Join(root, "SubA")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var onErrCalled atomic.Bool
+	wCtx, wCancel := context.WithCancel(context.Background())
+	lw := &linuxWatcher{
+		libraryID:    "lib-close",
+		providerType: "local_fs",
+		rootPath:     root,
+		ctx:          wCtx,
+		cancel:       wCancel,
+		tree:         newWatchTree(),
+		pendingMoves: make(map[uint32]*pendingDirMove),
+		cb: WatcherCallbacks{
+			OnError: func(error) { onErrCalled.Store(true) },
+		},
+	}
+
+	// Simulate normal shutdown cancellation occurring just before handleDirEvent attaches watches.
+	wCancel()
+	lw.handleDirEvent(unix.IN_CREATE|unix.IN_ISDIR, 0, "SubA")
+	lw.handleDirEvent(unix.IN_MOVED_TO|unix.IN_ISDIR, 0, "SubA")
+
+	st := lw.Stats()
+	if st.Degraded || st.LastError != "" || onErrCalled.Load() {
+		t.Fatalf("normal Close cancellation falsely marked watcher degraded: stats=%+v onErr=%v", st, onErrCalled.Load())
 	}
 }

@@ -51,7 +51,35 @@ func (m *Manager) setOnlineStatus(status OnlineStatus) {
 	m.online = status
 }
 
-func (m *Manager) enrichOnline(ctx context.Context, run *ScrapeRun, sources []database.MetadataSource, pending []scrapeSeries, skippedLibraries map[string]bool) error {
+type onlineMatchResult struct {
+	meta      database.ScrapedMetadata
+	source    database.MetadataSource
+	coverKind string
+	coverRef  string
+	rank      int
+}
+
+func (m *Manager) matchOnlineSources(ctx context.Context, client *http.Client, sources []database.MetadataSource, target scrapeSeries, query string, status *OnlineStatus) (*onlineMatchResult, error) {
+	if query == "" || containsSensitiveOrPrivateValue(target.series.Name) || containsSensitiveOrPrivateValue(query) {
+		return nil, nil
+	}
+	var failed error
+	for idx, source := range sources {
+		res, found, err := m.onlineMatch(ctx, client, source.ID, target, query, idx+1, status)
+		if found {
+			return &res, err
+		}
+		if errors.Is(err, database.ErrMetadataChanged) {
+			return nil, err
+		}
+		if err != nil {
+			failed = err
+		}
+	}
+	return nil, failed
+}
+
+func (m *Manager) enrichOnline(ctx context.Context, run *ScrapeRun, plan scrapePlan, pending []scrapeSeries, skippedLibraries map[string]bool) error {
 	if len(pending) == 0 {
 		return nil
 	}
@@ -79,28 +107,11 @@ func (m *Manager) enrichOnline(ctx context.Context, run *ScrapeRun, sources []da
 		m.publishScrapeProgress(run)
 		parsed := bangumi.ParseSeriesName(firstNonEmpty(StripArchiveExt(target.series.Name), target.series.Name))
 		query := firstNonEmpty(parsed.Candidates...)
-		var (
-			meta   database.ScrapedMetadata
-			found  bool
-			failed error
-		)
-		if query != "" && !containsSensitiveOrPrivateValue(target.series.Name) && !containsSensitiveOrPrivateValue(query) {
-			for _, source := range sources {
-				var err error
-				meta, found, err = m.onlineMatch(ctx, client, source.ID, target, query, &status)
-				if found || errors.Is(err, database.ErrMetadataChanged) {
-					failed = err
-					break
-				}
-				if err != nil {
-					failed = err
-				}
-			}
-		}
+		matched, failed := m.matchOnlineSources(ctx, client, plan.onlineForLibrary(target.series.LibraryID), target, query, &status)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		err := m.finishSeries(ctx, run, target, meta, found, failed, skippedLibraries)
+		err := m.finishOnlineSeries(ctx, run, target, matched, failed, skippedLibraries)
 		status.Processed++
 		switch {
 		case errors.Is(err, database.ErrMetadataChanged):
@@ -109,7 +120,7 @@ func (m *Manager) enrichOnline(ctx context.Context, run *ScrapeRun, sources []da
 			if failed == nil || status.LastError == "" {
 				status.LastError = "online metadata enrichment failed"
 			}
-		case found:
+		case matched != nil:
 			status.Matched++
 		}
 		m.setOnlineStatus(status)
@@ -117,8 +128,8 @@ func (m *Manager) enrichOnline(ctx context.Context, run *ScrapeRun, sources []da
 	return nil
 }
 
-func (m *Manager) onlineMatch(ctx context.Context, client *http.Client, sourceID string, target scrapeSeries, query string, status *OnlineStatus) (database.ScrapedMetadata, bool, error) {
-	var empty database.ScrapedMetadata
+func (m *Manager) onlineMatch(ctx context.Context, client *http.Client, sourceID string, target scrapeSeries, query string, rank int, status *OnlineStatus) (onlineMatchResult, bool, error) {
+	var empty onlineMatchResult
 	for trips := 0; ; trips++ {
 		if err := waitUntil(ctx, m.nextOnline); err != nil {
 			return empty, false, err
@@ -178,8 +189,15 @@ func (m *Manager) onlineMatch(ctx context.Context, client *http.Client, sourceID
 			}
 		}
 		meta := externalMetadata(source, entry, "auto", 1, series.Name, m.sourceTagDictionary(ctx, source.TagDictSourceID))
-		_, meta.ExtCoverURL = offlineCoverRef("", entry.CoverURL)
-		return meta, true, nil
+		coverKind, coverRef := offlineCoverRef("", entry.CoverURL)
+		meta.ExtCoverURL = coverRef
+		return onlineMatchResult{
+			meta:      meta,
+			source:    source,
+			coverKind: coverKind,
+			coverRef:  coverRef,
+			rank:      rank,
+		}, true, nil
 	}
 }
 

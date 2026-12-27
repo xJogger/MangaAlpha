@@ -1836,14 +1836,15 @@ func TestRecallTierBiEncoderAuthorlessBrakeToAmbiguous(t *testing.T) {
 	}
 
 	// 1b. Same guarantee when Mondrian Conformal calibration is enabled on the v3 engine.
-	engConf := *eng
 	confTbl := &microV3Conformal{beta: 0.5}
 	for b := 0; b < ConformalNumBuckets; b++ {
 		confTbl.matchQ[b] = 0.90
 		confTbl.ambigQ[b] = 0.99
 	}
-	engConf.v3Conf = confTbl
-	outWithConf := EvaluateOfflineMatch("Sakura [3完]", qNoAuth, hitsNoAuth, false, SeriesVolumeProbe{NetVolumeCount: 3}, nil, &engConf)
+	prevConf := eng.v3Conf
+	eng.v3Conf = confTbl
+	outWithConf := EvaluateOfflineMatch("Sakura [3完]", qNoAuth, hitsNoAuth, false, SeriesVolumeProbe{NetVolumeCount: 3}, nil, eng)
+	eng.v3Conf = prevConf
 	if outWithConf.Decision != MatchDecisionAmbiguous || outWithConf.Metadata.SubjectID != 0 || len(outWithConf.AmbiguousList) != 3 || outWithConf.AmbiguousList[0].SubjectID != 93001 {
 		t.Fatalf("authorless Tier 2F bi-encoder (with conformal) = decision:%q sid:%d ambig:%+v, want ambiguous + sid 0 + Top-3 cards led by 93001",
 			outWithConf.Decision, outWithConf.Metadata.SubjectID, outWithConf.AmbiguousList)

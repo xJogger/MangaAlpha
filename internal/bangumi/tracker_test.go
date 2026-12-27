@@ -673,3 +673,82 @@ func TestBangumiEpisodeCountFromLiveMetadata(t *testing.T) {
 		t.Fatalf("eps fallback = %+v", got)
 	}
 }
+
+func TestTrackerTestTokenDoesNotClobberConcurrentOAuthRotation(t *testing.T) {
+	ctx := database.WithUserID(context.Background(), database.PrimaryAdminUserID)
+	store, err := database.Open(filepath.Join(t.TempDir(), "tracker-race.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	inVerify := make(chan struct{})
+	releaseVerify := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v0/me" {
+			close(inVerify)
+			<-releaseVerify
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":42,"username":"alice","nickname":"Alice"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	svc, err := NewService(store, t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	svc.live.baseURL = srv.URL
+	svc.tracker.SetOAuthBaseURL(srv.URL)
+
+	// Seed initial OAuth token pair.
+	if err := store.SaveUserBangumiTrackerConfig(ctx, database.UserBangumiTracker{
+		UserID:       database.PrimaryAdminUserID,
+		Enabled:      true,
+		AuthMode:     TrackerAuthModeOAuth,
+		AccessToken:  "old-access",
+		RefreshToken: "old-refresh",
+		ExpiresAt:    time.Now().Add(48 * time.Hour).UTC().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	resCh := make(chan TrackerTestResult, 1)
+	go func() {
+		resCh <- svc.tracker.TestToken(ctx, nil)
+	}()
+
+	<-inVerify
+	// Simulate concurrent OAuth rotation completing while /v0/me is in flight.
+	userLock := svc.tracker.userRefreshLock(database.PrimaryAdminUserID)
+	userLock.Lock()
+	if err := store.SaveUserBangumiTrackerConfig(ctx, database.UserBangumiTracker{
+		UserID:       database.PrimaryAdminUserID,
+		Enabled:      true,
+		AuthMode:     TrackerAuthModeOAuth,
+		AccessToken:  "rotated-access",
+		RefreshToken: "rotated-refresh",
+		ExpiresAt:    time.Now().Add(7 * 24 * time.Hour).UTC().Format(time.RFC3339),
+	}); err != nil {
+		userLock.Unlock()
+		t.Fatal(err)
+	}
+	userLock.Unlock()
+	close(releaseVerify)
+
+	res := <-resCh
+	if !res.OK || res.Username != "alice" {
+		t.Fatalf("TestToken result = %+v", res)
+	}
+
+	stored := svc.tracker.loadConfig(ctx)
+	if stored.Token != "rotated-access" || stored.RefreshToken != "rotated-refresh" {
+		t.Fatalf("TestToken clobbered concurrent OAuth rotation: token=%q refresh=%q", stored.Token, stored.RefreshToken)
+	}
+	if stored.Username != "alice" || stored.UserID != "42" {
+		t.Fatalf("TestToken did not persist profile fields: %+v", stored)
+	}
+}

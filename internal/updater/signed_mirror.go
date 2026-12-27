@@ -590,6 +590,82 @@ func archiveSizeLimitError(got, maxBytes int64) error {
 	return fmt.Errorf("安装包体积 (%d 字节) 超过安全上限 (%d 字节)", got, maxBytes)
 }
 
+func assetTooLargeErr(maxBytes int64) error {
+	if maxBytes == releasesig.MaxMirrorAssetBytes {
+		return releasesig.ErrMirrorAssetTooLarge
+	}
+	return fmt.Errorf("update package exceeds max size limit (%d bytes)", maxBytes)
+}
+
+type throttledProgressEmitter struct {
+	fn                func(downloaded, total int64)
+	interval          time.Duration
+	emittedFirst      bool
+	lastEmitAt        time.Time
+	lastReportedBytes int64
+	lastReportedTotal int64
+}
+
+func (e *throttledProgressEmitter) report(curBytes, curTotal int64, force bool) {
+	if e.fn == nil {
+		return
+	}
+	if force {
+		if !e.emittedFirst || e.lastReportedBytes != curBytes || e.lastReportedTotal != curTotal {
+			e.fn(curBytes, curTotal)
+		}
+		return
+	}
+	now := time.Now()
+	if !e.emittedFirst || now.Sub(e.lastEmitAt) >= e.interval {
+		e.fn(curBytes, curTotal)
+		e.emittedFirst = true
+		e.lastEmitAt = now
+		e.lastReportedBytes = curBytes
+		e.lastReportedTotal = curTotal
+	}
+}
+
+func streamVerifiedAsset(
+	src io.Reader,
+	out io.Writer,
+	hasher io.Writer,
+	maxBytes int64,
+	total int64,
+	proxyRaw string,
+	onProgress func(downloaded, total int64),
+) error {
+	emitter := throttledProgressEmitter{fn: onProgress, interval: 100 * time.Millisecond}
+	limited := io.LimitReader(src, maxBytes+1)
+	buf := make([]byte, 128<<10)
+	var downloaded int64
+	for {
+		n, rErr := limited.Read(buf)
+		if n > 0 {
+			if downloaded+int64(n) > maxBytes {
+				return assetTooLargeErr(maxBytes)
+			}
+			if _, wErr := out.Write(buf[:n]); wErr != nil {
+				return wErr
+			}
+			_, _ = hasher.Write(buf[:n])
+			downloaded += int64(n)
+			emitter.report(downloaded, total, false)
+		}
+		if rErr == io.EOF {
+			finalTotal := total
+			if finalTotal <= 0 {
+				finalTotal = downloaded
+			}
+			emitter.report(downloaded, finalTotal, true)
+			return nil
+		}
+		if rErr != nil {
+			return wrapSanitizedDownloadError("download interrupted", rErr, proxyRaw)
+		}
+	}
+}
+
 func (s *Service) downloadVerifiedAssetToFile(
 	ctx context.Context,
 	client *http.Client,
@@ -603,10 +679,7 @@ func (s *Service) downloadVerifiedAssetToFile(
 	onProgress func(downloaded, total int64),
 ) error {
 	if hintSize > maxBytes {
-		if maxBytes == releasesig.MaxMirrorAssetBytes {
-			return releasesig.ErrMirrorAssetTooLarge
-		}
-		return fmt.Errorf("update package exceeds max size limit (%d bytes)", maxBytes)
+		return assetTooLargeErr(maxBytes)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, assetURL, nil)
 	if err != nil {
@@ -622,10 +695,7 @@ func (s *Service) downloadVerifiedAssetToFile(
 		return newGitHubHTTPStatusError("download update package", resp, nil)
 	}
 	if resp.ContentLength > maxBytes {
-		if maxBytes == releasesig.MaxMirrorAssetBytes {
-			return releasesig.ErrMirrorAssetTooLarge
-		}
-		return fmt.Errorf("update package exceeds max size limit (%d bytes)", maxBytes)
+		return assetTooLargeErr(maxBytes)
 	}
 
 	tmpPath := finalPath + ".part"
@@ -638,39 +708,10 @@ func (s *Service) downloadVerifiedAssetToFile(
 		total = hintSize
 	}
 	hasher := sha256.New()
-	limited := io.LimitReader(resp.Body, maxBytes+1)
-	buf := make([]byte, 128<<10)
-	var downloaded int64
-	for {
-		n, rErr := limited.Read(buf)
-		if n > 0 {
-			if downloaded+int64(n) > maxBytes {
-				out.Close()
-				_ = os.Remove(tmpPath)
-				if maxBytes == releasesig.MaxMirrorAssetBytes {
-					return releasesig.ErrMirrorAssetTooLarge
-				}
-				return fmt.Errorf("update package exceeds max size limit (%d bytes)", maxBytes)
-			}
-			if _, wErr := out.Write(buf[:n]); wErr != nil {
-				out.Close()
-				_ = os.Remove(tmpPath)
-				return wErr
-			}
-			_, _ = hasher.Write(buf[:n])
-			downloaded += int64(n)
-			if onProgress != nil {
-				onProgress(downloaded, total)
-			}
-		}
-		if rErr == io.EOF {
-			break
-		}
-		if rErr != nil {
-			out.Close()
-			_ = os.Remove(tmpPath)
-			return wrapSanitizedDownloadError("download interrupted", rErr, proxyRaw)
-		}
+	if err := streamVerifiedAsset(resp.Body, out, hasher, maxBytes, total, proxyRaw, onProgress); err != nil {
+		out.Close()
+		_ = os.Remove(tmpPath)
+		return err
 	}
 	if err := out.Close(); err != nil {
 		_ = os.Remove(tmpPath)

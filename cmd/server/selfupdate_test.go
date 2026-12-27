@@ -1,11 +1,14 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/updater"
 )
 
 func TestBuildWindowsRestartArgs(t *testing.T) {
@@ -130,4 +133,90 @@ func TestPinWindowsRestartDataDir(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestApplyWindowsSelfUpdateRelaunchesPreviousOnPreSwapOrRollbackRecovery(t *testing.T) {
+	t.Run("pre-swap failure relaunches intact previous exe", func(t *testing.T) {
+		var launched []string
+		err := applyWindowsSelfUpdateWithOps(
+			updater.SelfUpdatePlan{TargetBinPath: `C:\app\mangaalpha.exe`},
+			`C:\app\mangaalpha.exe`,
+			[]string{`C:\app\mangaalpha.exe`, "--no-tray"},
+			`C:\app\data`,
+			42,
+			func(updater.SelfUpdatePlan) (func() error, string, error) {
+				return nil, "", updater.UpdateError("保留旧程序失败", errors.New("busy"))
+			},
+			func(exe string, args []string) error {
+				launched = append(launched, exe)
+				return nil
+			},
+			nil,
+		)
+		if err == nil {
+			t.Fatal("expected pre-swap error to be returned")
+		}
+		if len(launched) != 1 || launched[0] != `C:\app\mangaalpha.exe` {
+			t.Fatalf("expected intact previous exe relaunch, got %v", launched)
+		}
+	})
+
+	t.Run("new exe start failure rolls back and relaunches restored old exe", func(t *testing.T) {
+		var launched []string
+		rolledBack := false
+		startCalls := 0
+		err := applyWindowsSelfUpdateWithOps(
+			updater.SelfUpdatePlan{TargetBinPath: `C:\app\mangaalpha.exe`},
+			`C:\app\mangaalpha.exe`,
+			[]string{`C:\app\mangaalpha.exe`, "--no-tray"},
+			`C:\app\data`,
+			42,
+			func(updater.SelfUpdatePlan) (func() error, string, error) {
+				return func() error {
+					rolledBack = true
+					return nil
+				}, `C:\app\mangaalpha.exe`, nil
+			},
+			func(exe string, args []string) error {
+				startCalls++
+				launched = append(launched, exe)
+				if startCalls == 1 {
+					return errors.New("corrupt new binary")
+				}
+				return nil
+			},
+			nil,
+		)
+		if err == nil || !rolledBack {
+			t.Fatalf("expected error + rollback, got err=%v rolledBack=%v", err, rolledBack)
+		}
+		if len(launched) != 2 {
+			t.Fatalf("expected failed start + restored old exe relaunch (2 calls), got %v", launched)
+		}
+	})
+
+	t.Run("double fault rollback failure must NOT relaunch", func(t *testing.T) {
+		startCalls := 0
+		err := applyWindowsSelfUpdateWithOps(
+			updater.SelfUpdatePlan{TargetBinPath: `C:\app\mangaalpha.exe`},
+			`C:\app\mangaalpha.exe`,
+			[]string{`C:\app\mangaalpha.exe`},
+			`C:\app\data`,
+			42,
+			func(updater.SelfUpdatePlan) (func() error, string, error) {
+				return func() error { return updater.ErrRollbackFailed }, `C:\app\mangaalpha.exe`, nil
+			},
+			func(exe string, args []string) error {
+				startCalls++
+				return errors.New("boom")
+			},
+			nil,
+		)
+		if !errors.Is(err, updater.ErrRollbackFailed) {
+			t.Fatalf("expected ErrRollbackFailed, got %v", err)
+		}
+		if startCalls != 1 {
+			t.Fatalf("double fault must not attempt second launch, got %d start calls", startCalls)
+		}
+	})
 }

@@ -149,24 +149,29 @@ func (m *Manager) ExchangeAuthCode(
 
 // ProbeUserEmail fetches the authenticated Google Drive account email via metadata-only /about.
 func (m *Manager) ProbeUserEmail(ctx context.Context, accessToken string, useProxy bool) (string, error) {
+	email, _, err := m.probeUserEmailStatus(ctx, accessToken, useProxy)
+	return email, err
+}
+
+func (m *Manager) probeUserEmailStatus(ctx context.Context, accessToken string, useProxy bool) (string, int, error) {
 	accessToken = strings.TrimSpace(accessToken)
 	if accessToken == "" {
-		return "", errors.New("gdrive: empty access token")
+		return "", 0, errors.New("gdrive: empty access token")
 	}
 	endpoint := strings.TrimRight(m.apiBaseURL, "/") + "/about?fields=user(emailAddress,displayName)"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	resp, err := m.apiHTTPClient(useProxy).Do(req)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("gdrive: /about returned HTTP %d", resp.StatusCode)
+		return "", resp.StatusCode, fmt.Errorf("gdrive: /about returned HTTP %d", resp.StatusCode)
 	}
 	var about struct {
 		User struct {
@@ -175,10 +180,10 @@ func (m *Manager) ProbeUserEmail(ctx context.Context, accessToken string, usePro
 		} `json:"user"`
 	}
 	if err := json.Unmarshal(body, &about); err != nil {
-		return "", fmt.Errorf("gdrive: parse /about response: %w", err)
+		return "", resp.StatusCode, fmt.Errorf("gdrive: parse /about response: %w", err)
 	}
 	if email := strings.TrimSpace(about.User.EmailAddress); email != "" {
-		return email, nil
+		return email, resp.StatusCode, nil
 	}
-	return strings.TrimSpace(about.User.DisplayName), nil
+	return strings.TrimSpace(about.User.DisplayName), resp.StatusCode, nil
 }

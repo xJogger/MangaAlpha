@@ -910,3 +910,76 @@ VALUES(?,'s-p2','lib-kobo-p2',?,'s-p2',?,?,'',?,?,?,?,'s1')`,
 		t.Fatalf("corruptBook %s coalesced with explicit request must NOT enter 1h failedCooldown", corruptBook.ID)
 	}
 }
+
+func TestKoboSameUserRestrictedScopeIntersection(t *testing.T) {
+	ctx := t.Context()
+	store, err := database.Open(filepath.Join(t.TempDir(), "kobo-scope.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO libraries(id,name,root_cid,provider_type,enabled,created_at,updated_at) VALUES
+ ('lib-a','LibA','0','local',1,?,?),
+ ('lib-b','LibB','1','local',1,?,?);
+INSERT INTO series(id,library_id,cid,name,relative_path,created_at,updated_at,seen_scan_id) VALUES
+ ('ser-a','lib-a','ca','SeriesA','SeriesA',?,?,'scan'),
+ ('ser-b','lib-b','cb','SeriesB','SeriesB',?,?,'scan');
+INSERT INTO series_metadata(series_id,is_nsfw,updated_at) VALUES('ser-a',1,?);
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id) VALUES
+ ('book-a','ser-a','lib-a','fa','ca','A01.cbz',10,'',1,?,?,'scan'),
+ ('book-b','ser-b','lib-b','fb','cb','B01.cbz',10,'',1,?,?,'scan');`,
+		now, now, now, now, now, now, now, now, now, now, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+	user, err := store.CreateUser(ctx, database.CreateUserInput{
+		Username:     "kobo-scope-owner",
+		Password:     t.Name() + "-pass",
+		AllLibraries: true,
+		AllowNSFW:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `UPDATE users SET show_nsfw=1 WHERE id=?`, user.ID); err != nil {
+		t.Fatal(err)
+	}
+	user.ShowNSFW = true
+	userCtx := database.WithUserScope(ctx, user.Scope())
+	device, err := store.CreateKoboDevice(userCtx, "MyKobo", "scope-digest", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewService(ctx, t.TempDir(), store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	// Call deviceContext with a narrower same-user scope (only lib-b allowed, ShowNSFW=false).
+	narrowCtx := database.WithUserScope(ctx, database.UserScope{
+		UserID:            user.ID,
+		AllowedLibraryIDs: []string{"lib-b"},
+		AllowNSFW:         true,
+		ShowNSFW:          false,
+	})
+	effectiveCtx, _, err := svc.deviceContext(narrowCtx, device.ID)
+	if err != nil {
+		t.Fatalf("deviceContext: %v", err)
+	}
+	effScope, ok := database.UserScopeFromContext(effectiveCtx)
+	if !ok {
+		t.Fatal("missing effective UserScope")
+	}
+	if effScope.ShowNSFW {
+		t.Fatal("same-user restricted ShowNSFW=false escalated to true")
+	}
+	if effScope.AllowsLibrary("lib-a") || !effScope.AllowsLibrary("lib-b") {
+		t.Fatalf("same-user restricted library whitelist not intersected: %+v", effScope.AllowedLibraryIDs)
+	}
+	if _, err := svc.EnsureComic(narrowCtx, device.ID, "book-a"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("EnsureComic for restricted lib-a/NSFW book err = %v, want sql.ErrNoRows", err)
+	}
+}

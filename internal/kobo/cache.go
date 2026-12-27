@@ -46,8 +46,13 @@ type Cache struct {
 	dir             string
 	mu              sync.Mutex
 	files           map[string]cacheFile
+	activeTemps     map[string]struct{}
 	total, maxBytes int64
 	generation      uint64
+}
+
+func isKoboTempFile(name string) bool {
+	return strings.HasPrefix(name, ".kobo-") && strings.HasSuffix(name, ".tmp")
 }
 
 func NewCache(dir string, maxBytes int64) (*Cache, error) {
@@ -57,12 +62,21 @@ func NewCache(dir string, maxBytes int64) (*Cache, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	c := &Cache{dir: dir, files: make(map[string]cacheFile), maxBytes: maxBytes}
+	c := &Cache{
+		dir:         dir,
+		files:       make(map[string]cacheFile),
+		activeTemps: make(map[string]struct{}),
+		maxBytes:    maxBytes,
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
 	}
 	for _, entry := range entries {
+		if isKoboTempFile(entry.Name()) && entry.Type().IsRegular() {
+			_ = os.Remove(filepath.Join(dir, entry.Name()))
+			continue
+		}
 		base, ok := strings.CutSuffix(entry.Name(), ".kepub.epub")
 		if !ok || len(base) != 64 || !entry.Type().IsRegular() {
 			continue
@@ -146,7 +160,19 @@ func (c *Cache) Write(ctx context.Context, key CacheKey, write func(io.Writer) e
 	if err != nil {
 		return "", err
 	}
-	defer discard()
+	tmpBase := filepath.Base(tmp.Name())
+	c.mu.Lock()
+	if c.activeTemps == nil {
+		c.activeTemps = make(map[string]struct{})
+	}
+	c.activeTemps[tmpBase] = struct{}{}
+	c.mu.Unlock()
+	defer func() {
+		discard()
+		c.mu.Lock()
+		delete(c.activeTemps, tmpBase)
+		c.mu.Unlock()
+	}()
 	if err := write(tmp); err != nil {
 		return "", err
 	}
@@ -242,7 +268,28 @@ func (c *Cache) Clear() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.generation++
-	return c.evict(0, "")
+	if err := c.evict(0, ""); err != nil {
+		return err
+	}
+	c.cleanStaleTempFilesLocked()
+	return nil
+}
+
+func (c *Cache) cleanStaleTempFilesLocked() {
+	entries, err := os.ReadDir(c.dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !isKoboTempFile(name) || !entry.Type().IsRegular() {
+			continue
+		}
+		if _, active := c.activeTemps[name]; active {
+			continue
+		}
+		_ = os.Remove(filepath.Join(c.dir, name))
+	}
 }
 
 func (c *Cache) SetMaxBytes(maxBytes int64) error {

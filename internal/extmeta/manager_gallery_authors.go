@@ -179,7 +179,7 @@ func (m *Manager) refreshGalleryAuthorsSource(ctx context.Context, id string, dr
 					batchStats.SkippedHigherMatch++
 					continue
 				}
-				if row.AuthorsLock || row.MatchOrigin == "manual" {
+				if row.AuthorsLock || row.MatchOrigin == "manual" || row.MatchOrigin == "agent" {
 					batchStats.SkippedLockedOrManual++
 					continue
 				}
@@ -478,7 +478,7 @@ ORDER BY gt.gid ASC, gt.tid ASC`, string(batch))
 
 // applyGalleryAuthorUpdates atomically updates series_metadata.authors_json and
 // series_authors in the same WithTx transaction while re-enforcing all three
-// SQL isolation gates (bgm_subject_id=0, authors_lock=0, match_origin<>'manual').
+// SQL isolation gates (bgm_subject_id=0, authors_lock=0, match_origin NOT IN ('manual','agent')).
 func (m *Manager) applyGalleryAuthorUpdates(ctx context.Context, updates []galleryAuthorUpdate) (int, error) {
 	if len(updates) == 0 {
 		return 0, nil
@@ -499,7 +499,7 @@ WHERE series_id = ?
   AND authors_json = ?
   AND COALESCE(bgm_subject_id, 0) = 0
   AND COALESCE(authors_lock, 0) = 0
-  AND COALESCE(match_origin, '') <> 'manual'
+  AND COALESCE(match_origin, '') NOT IN ('manual', 'agent')
   AND EXISTS (
     SELECT 1 FROM series s
     JOIN libraries l ON l.id = s.library_id AND l.enabled = 1

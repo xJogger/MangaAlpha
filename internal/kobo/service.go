@@ -917,7 +917,7 @@ func (s *Service) comicJob(ctx context.Context, device database.KoboDevice, book
 			ctx = database.WithUserScope(ctx, scope)
 			ctx, currentDevice, err := s.deviceContext(ctx, device.ID)
 			if err != nil {
-				return err
+				return wrapCallerPrecheckError(err)
 			}
 			var currentBook database.Book
 			if explicit {
@@ -926,13 +926,13 @@ func (s *Service) comicJob(ctx context.Context, device database.KoboDevice, book
 				currentBook, err = s.store.KoboSyncedBookForDevice(ctx, device.ID, book.ID)
 			}
 			if err != nil {
-				return err
+				return wrapCallerPrecheckError(err)
 			}
 			if scope, _ := database.UserScopeFromContext(ctx); !scope.DisplaysLibrary(currentBook.LibraryID) {
-				return sql.ErrNoRows
+				return wrapCallerPrecheckError(sql.ErrNoRows)
 			}
 			if ComicCacheKey(currentBook, currentDevice) != key {
-				return errors.New("Kobo book or conversion profile changed")
+				return wrapCallerPrecheckError(errors.New("Kobo book or conversion profile changed"))
 			}
 			model, err := ResolveModel(currentDevice)
 			if err != nil {

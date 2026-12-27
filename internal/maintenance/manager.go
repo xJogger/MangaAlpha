@@ -144,20 +144,9 @@ func New(
 				return false, err
 			}
 			started := time.Now()
-			physCtx := archive.WithPhysicalArchiveOnly(ctx)
-			var coverData []byte
-			page, err := archiveService.ReadPage(archive.WithoutComicInfoCaching(physCtx), book, 1)
-			if err != nil {
-				if errors.Is(err, archive.ErrEPUBReflowUnsupported) {
-					coverData, err = archiveService.ReadEPUBCover(physCtx, book)
-					if err != nil {
-						return false, err
-					}
-				} else {
-					return false, err
-				}
-			} else {
-				coverData = page.Data
+			coverData, skipped, err := readPhysicalCoverData(ctx, archiveService, book)
+			if err != nil || skipped {
+				return false, err
 			}
 			if err := thumbnailService.GenerateWithOptions(ctx, book, coverData, force); err != nil {
 				return false, err
@@ -223,6 +212,12 @@ func (m *Manager) StartBookIndex(
 	return m.start(ctx, OperationBookIndex, TargetBook, book.ID, book.Name, book.SeriesID, book.ID, force, 1)
 }
 
+func (m *Manager) countSeriesBooks(ctx context.Context, seriesID string) (int, error) {
+	var total int
+	err := m.store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM books WHERE series_id=?`, seriesID).Scan(&total)
+	return total, err
+}
+
 func (m *Manager) StartSeriesIndex(
 	ctx context.Context,
 	seriesID string,
@@ -232,13 +227,11 @@ func (m *Manager) StartSeriesIndex(
 	if err != nil {
 		return Run{}, err
 	}
-	books, _, err := m.store.BooksPage(ctx, database.BookQuery{
-		SeriesID: seriesID, Unpaged: true,
-	})
+	total, err := m.countSeriesBooks(ctx, series.ID)
 	if err != nil {
 		return Run{}, err
 	}
-	return m.start(ctx, OperationSeriesIndex, TargetSeries, series.ID, series.Name, series.ID, "", force, len(books))
+	return m.start(ctx, OperationSeriesIndex, TargetSeries, series.ID, series.Name, series.ID, "", force, total)
 }
 
 func (m *Manager) StartSeriesThumbnail(
@@ -443,7 +436,13 @@ func (m *Manager) worker() {
 }
 
 func (m *Manager) execute(item job) {
-	ctx, cancel := context.WithCancel(netlimit.WithLowPriority(m.ctx))
+	adminCtx := database.WithUserScope(netlimit.WithLowPriority(m.ctx), database.UserScope{
+		UserID:    database.PrimaryAdminUserID,
+		IsAdmin:   true,
+		AllowNSFW: true,
+		ShowNSFW:  true,
+	})
+	ctx, cancel := context.WithCancel(adminCtx)
 	m.mu.Lock()
 	m.activeRunID = item.runID
 	m.activeStop = cancel
@@ -504,8 +503,11 @@ func (m *Manager) executeBookIndex(ctx context.Context, run *Run) {
 	m.finishWithCounts(*run)
 }
 
+var errMaintenanceCanceled = errors.New("maintenance run canceled")
+
 func (m *Manager) executeSeriesIndex(ctx context.Context, run *Run) {
-	if _, err := m.store.SeriesByID(ctx, run.SeriesID); err != nil {
+	series, err := m.store.SeriesByID(ctx, run.SeriesID)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, context.Canceled) || ctx.Err() != nil {
 			m.finish(*run, "canceled")
 			return
@@ -514,9 +516,7 @@ func (m *Manager) executeSeriesIndex(ctx context.Context, run *Run) {
 		m.finish(*run, "failed")
 		return
 	}
-	books, _, err := m.store.BooksPage(ctx, database.BookQuery{
-		SeriesID: run.SeriesID, Unpaged: true,
-	})
+	total, err := m.countSeriesBooks(ctx, series.ID)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 			m.finish(*run, "canceled")
@@ -526,21 +526,31 @@ func (m *Manager) executeSeriesIndex(ctx context.Context, run *Run) {
 		m.finish(*run, "failed")
 		return
 	}
-	run.TotalItems = len(books)
+	run.TotalItems = total
 	if err := m.updateProgress(m.ctx, run); err != nil {
 		m.finish(*run, "canceled")
 		return
 	}
-	for _, book := range books {
-		if ctx.Err() != nil || m.cancelRequested(m.ctx, run.ID) {
+	err = m.eachBookPage(ctx, series, func(books []database.Book) error {
+		for _, book := range books {
+			if ctx.Err() != nil || m.cancelRequested(m.ctx, run.ID) {
+				return errMaintenanceCanceled
+			}
+			m.processBook(ctx, run, book)
+			if ctx.Err() != nil || m.updateProgress(m.ctx, run) != nil {
+				return errMaintenanceCanceled
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, errMaintenanceCanceled) || errors.Is(err, context.Canceled) || ctx.Err() != nil {
 			m.finish(*run, "canceled")
 			return
 		}
-		m.processBook(ctx, run, book)
-		if ctx.Err() != nil || m.updateProgress(m.ctx, run) != nil {
-			m.finish(*run, "canceled")
-			return
-		}
+		run.Errors = append(run.Errors, safeError(err))
+		m.finish(*run, "failed")
+		return
 	}
 	m.finishWithCounts(*run)
 }
@@ -667,8 +677,9 @@ func (m *Manager) releaseQueued(key string) {
 
 func safeError(err error) string {
 	message := diagnostics.SanitizeText(err.Error())
-	if len(message) > 300 {
-		message = message[:300] + "..."
+	runes := []rune(message)
+	if len(runes) > 300 {
+		message = string(runes[:300]) + "..."
 	}
 	return message
 }
@@ -679,6 +690,28 @@ func randomRunID() string {
 		return fmt.Sprintf("%d", time.Now().UnixNano())
 	}
 	return hex.EncodeToString(value[:])
+}
+
+func readPhysicalCoverData(ctx context.Context, archiveService *archive.Service, book database.Book) ([]byte, bool, error) {
+	physCtx := archive.WithPhysicalArchiveOnly(ctx)
+	page, err := archiveService.ReadPage(archive.WithoutComicInfoCaching(physCtx), book, 1)
+	if err == nil {
+		return page.Data, false, nil
+	}
+	if errors.Is(err, archive.ErrVirtualRemoteBook) {
+		return nil, true, nil
+	}
+	if !errors.Is(err, archive.ErrEPUBReflowUnsupported) {
+		return nil, false, err
+	}
+	coverData, err := archiveService.ReadEPUBCover(physCtx, book)
+	if errors.Is(err, archive.ErrVirtualRemoteBook) {
+		return nil, true, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return coverData, false, nil
 }
 
 func nullIfEmpty(value string) any {

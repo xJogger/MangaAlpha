@@ -207,6 +207,7 @@ type Service struct {
 	restartCh chan SelfUpdatePlan
 
 	mu                 sync.RWMutex
+	closed             bool
 	checking           bool
 	checkDone          chan struct{}
 	checkErr           *error
@@ -267,6 +268,9 @@ func (s *Service) Close() {
 	if s == nil {
 		return
 	}
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
 	s.cancel()
 	if s.done != nil {
 		<-s.done
@@ -1729,86 +1733,23 @@ func (s *Service) StartSelfUpdate(ctx context.Context, req ApplyRequest) (Status
 	if reqVer == "" {
 		return Status{}, ErrVersionRequired
 	}
-	s.mu.Lock()
-	if s.applyActive || s.selfUpdateState == SelfUpdateStateRestarting || s.selfUpdateState == SelfUpdateStateInstalling {
-		s.mu.Unlock()
-		return s.Status(ctx), ErrSelfUpdateInProgress
-	}
-
-	cur := s.currentVersion
-	c := s.cached
-	if isStaleCachedRelease(c, cur) || isUnhydratedPointerCache(c, cur) {
-		c = cachedRelease{}
-	}
-	goos, goarch, inDocker := s.goos, s.goarch, s.inDocker
-	allowLoopback := s.allowLoopbackTest
-	capRes := s.detectCapabilityLocked(goos, goarch, cur, inDocker)
-	if !capRes.Supported {
-		s.mu.Unlock()
-		return Status{}, fmt.Errorf("%w: %s", ErrSelfUpdateUnsupported, capRes.Reason)
-	}
-	if c.LatestVersion == "" || CompareVersions(c.LatestVersion, cur) <= 0 {
-		s.mu.Unlock()
-		return Status{}, ErrNoUpdateAvailable
-	}
-	if normalizeVersionTag(reqVer) != normalizeVersionTag(c.LatestVersion) {
-		s.mu.Unlock()
-		return Status{}, fmt.Errorf("%w: 请求版本与最新检测版本不一致，请刷新后重试", ErrVersionMismatch)
-	}
-	if !buildinfo.IsOfficialReleaseVersion(c.LatestVersion) {
-		s.mu.Unlock()
-		return Status{}, fmt.Errorf("%w: 目标版本不是正式发布版本", ErrSelfUpdateUnsupported)
-	}
-	if c.ChecksumsUnavailable {
-		s.mu.Unlock()
-		return Status{}, fmt.Errorf("%w: 校验文件（SHA256SUMS）下载受阻，请配置代理并重新检查更新后再试", ErrSelfUpdateUnsupported)
-	}
-	expectedAsset := expectedAssetFilename(c.LatestVersion, goos, goarch)
-	if c.AssetURL == "" || c.ChecksumsURL == "" || c.AssetName == "" || (expectedAsset != "" && c.AssetName != expectedAsset) {
-		s.mu.Unlock()
-		return Status{}, fmt.Errorf("%w: 最新发布版本缺少适配 %s/%s 的安装包或校验文件", ErrSelfUpdateUnsupported, goos, goarch)
-	}
-	if err := isAllowedUpdateURL(c.AssetURL, allowLoopback); err != nil {
-		s.mu.Unlock()
-		return Status{}, fmt.Errorf("%w: 安装包下载地址未通过安全校验", ErrSelfUpdateUnsupported)
-	}
-	if err := isAllowedUpdateURL(c.ChecksumsURL, allowLoopback); err != nil {
-		s.mu.Unlock()
-		return Status{}, fmt.Errorf("%w: 校验文件下载地址未通过安全校验", ErrSelfUpdateUnsupported)
-	}
-
-	backupDir := s.backupRootDirLocked()
-	dataDir := s.effectiveDataDirLocked()
-	freeSpaceFn := s.freeSpaceFn
-	s.mu.Unlock()
-
-	if req.BackupDB {
-		if s.store == nil || s.store.Path() == "" || dataDir == "" {
-			return Status{}, fmt.Errorf("%w: 数据库路径未就绪，无法创建备份", ErrInsufficientDiskSpace)
+	plan, err := s.prepareSelfUpdatePlan(reqVer)
+	if err != nil {
+		if errors.Is(err, ErrSelfUpdateInProgress) {
+			return s.Status(ctx), err
 		}
-		if err := checkBackupSpace(s.store.DatabaseSizeBytes(), backupDir, freeSpaceFn); err != nil {
-			return Status{}, err
+		return Status{}, err
+	}
+	if err := s.verifySelfUpdateBackupSpace(req.BackupDB, plan.dataDir, plan.backupDir, plan.freeSpaceFn); err != nil {
+		return Status{}, err
+	}
+	if err := s.claimSelfUpdateSlot(plan.cached); err != nil {
+		if errors.Is(err, ErrSelfUpdateInProgress) {
+			return s.Status(ctx), err
 		}
+		return Status{}, err
 	}
-
-	s.mu.Lock()
-	if s.applyActive || s.selfUpdateState == SelfUpdateStateRestarting || s.selfUpdateState == SelfUpdateStateInstalling {
-		s.mu.Unlock()
-		return s.Status(ctx), ErrSelfUpdateInProgress
-	}
-	s.applyActive = true
-	s.selfUpdateState = SelfUpdateStateDownloading
-	s.selfUpdateTarget = c.LatestVersion
-	s.selfUpdateProgress = 0
-	s.selfUpdateTotal = c.AssetSize
-	s.selfUpdateMessage = fmt.Sprintf("正在下载 %s 更新包…", c.LatestVersion)
-	s.selfUpdateError = ""
-	s.selfUpdateBackup = ""
-	frozen := c
-	s.applyWG.Add(1)
-	s.mu.Unlock()
-
-	go s.runSelfUpdate(frozen, capRes, req.BackupDB, cur, goos, goarch, dataDir)
+	go s.runSelfUpdate(plan.cached, plan.capRes, req.BackupDB, plan.cur, plan.goos, plan.goarch, plan.dataDir)
 	return s.Status(ctx), nil
 }
 

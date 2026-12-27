@@ -303,6 +303,19 @@ func (s *Service) scheduleVirtualCoverWarm(
 	}()
 }
 
+func (s *Service) commitVirtualCoverFile(diskName, diskPath, tmpPath string, clearEpoch uint64) error {
+	s.remoteCoverMu.Lock()
+	defer s.remoteCoverMu.Unlock()
+	if s.remoteCoverClearEpoch != clearEpoch {
+		return nil
+	}
+	if err := os.Rename(tmpPath, diskPath); err != nil {
+		return err
+	}
+	delete(s.remoteCoverFailures, diskName)
+	return nil
+}
+
 func (s *Service) fetchAndCacheVirtualCover(
 	ctx context.Context,
 	lib database.Library,
@@ -310,6 +323,10 @@ func (s *Service) fetchAndCacheVirtualCover(
 	fetcher VirtualCoverFetcher,
 ) (Data, error) {
 	ch := s.remoteCoverFlight.DoChan(diskName, func() (any, error) {
+		if !s.tryTrackBackground() {
+			return Data{}, context.Canceled
+		}
+		defer s.finishBackground()
 		if cached, hit := s.readCachedVirtualCover(diskPath); hit {
 			return cached, nil
 		}
@@ -320,16 +337,10 @@ func (s *Service) fetchAndCacheVirtualCover(
 		clearEpoch := s.remoteCoverClearEpoch
 		s.remoteCoverMu.RUnlock()
 
-		baseCtx := s.bgCtx
-		if baseCtx == nil {
-			baseCtx = context.Background()
-		}
 		// Preserve request context values (e.g., X-MA-Mount-Chain) while detaching
 		// from caller cancellation and binding lifetime to service shutdown.
-		dlCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
-		stopBgCancel := context.AfterFunc(baseCtx, cancel)
-		defer stopBgCancel()
-		defer cancel()
+		dlCtx, dlCleanup := s.detachWithServiceLifecycle(ctx, 20*time.Second)
+		defer dlCleanup()
 
 		select {
 		case s.remoteCoverSem <- struct{}{}:
@@ -363,16 +374,9 @@ func (s *Service) fetchAndCacheVirtualCover(
 		}
 		defer os.Remove(tmpPath)
 
-		s.remoteCoverMu.Lock()
-		if s.remoteCoverClearEpoch == clearEpoch {
-			if err := os.Rename(tmpPath, diskPath); err != nil {
-				s.remoteCoverMu.Unlock()
-				return Data{}, err
-			}
-			delete(s.remoteCoverFailures, diskName)
+		if err := s.commitVirtualCoverFile(diskName, diskPath, tmpPath, clearEpoch); err != nil {
+			return Data{}, err
 		}
-		s.remoteCoverMu.Unlock()
-
 		return Data{Bytes: compressed, MediaType: "image/jpeg", Width: width, Height: height}, nil
 	})
 
