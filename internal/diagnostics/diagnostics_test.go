@@ -3,10 +3,13 @@ package diagnostics
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -1205,5 +1208,108 @@ func TestSanitizeTextRedactsAbsoluteUnixWindowsAndUNCPathsWhilePreservingSafeRou
 		if got := SanitizeText(line); got != line {
 			t.Errorf("SanitizeText altered safe diagnostic text:\n got: %q\nwant: %q", got, line)
 		}
+	}
+}
+
+func TestNormalizeEventPreservesUpdaterRollbackAndSignedMirrorMeta(t *testing.T) {
+	rec, err := New(t.TempDir(), false)
+	if err != nil {
+		t.Fatalf("diagnostics.New: %v", err)
+	}
+
+	rec.Record(Event{
+		Level:     LevelError,
+		Component: "updater",
+		Stage:     "self_update",
+		Action:    "failed",
+		Code:      "IO_ERROR",
+		Detail:    "rollback failed",
+		Meta: map[string]any{
+			"targetVersion":  "v4.11.0",
+			"rollbackFailed": true,
+		},
+	})
+	rec.Record(Event{
+		Level:     LevelInfo,
+		Component: "updater",
+		Stage:     "self_update",
+		Action:    "signed_mirror_fallback_ok",
+		Detail:    "verified via signed mirror",
+		Meta: map[string]any{
+			"version":      "v4.11.0",
+			"primaryStage": "checksums",
+		},
+	})
+	rec.Record(Event{
+		Level:     LevelInfo,
+		Component: "updater",
+		Stage:     "update_check",
+		Action:    "fallback_ok",
+		Detail:    "resolved via signed_mirror",
+		Meta: map[string]any{
+			"phase":        "signed_mirror",
+			"primaryStage": "download",
+			"proxied":      false,
+			"version":      "v4.11.0",
+		},
+	})
+	rec.Record(Event{
+		Level:     LevelWarn,
+		Component: "updater",
+		Stage:     "update_check",
+		Action:    "bad_enum_test",
+		Detail:    "invalid enum should be stripped",
+		Meta: map[string]any{
+			"phase":        "/home/alice/secret",
+			"primaryStage": "/home/alice/secret",
+		},
+	})
+
+	events := rec.Recent(10)
+	if len(events) != 4 {
+		t.Fatalf("got %d events, want 4: %+v", len(events), events)
+	}
+	if events[0].Meta["rollbackFailed"] != true || events[0].Meta["targetVersion"] != "v4.11.0" {
+		t.Fatalf("rollbackFailed meta dropped: %+v", events[0].Meta)
+	}
+	if events[1].Meta["primaryStage"] != "checksums" || events[1].Meta["version"] != "v4.11.0" {
+		t.Fatalf("primaryStage=checksums meta dropped: %+v", events[1].Meta)
+	}
+	if events[2].Meta["phase"] != "signed_mirror" || events[2].Meta["primaryStage"] != "download" {
+		t.Fatalf("phase=signed_mirror / primaryStage=download meta dropped: %+v", events[2].Meta)
+	}
+	if len(events[3].Meta) != 0 {
+		t.Fatalf("invalid enum values must be stripped, got: %+v", events[3].Meta)
+	}
+}
+
+func TestClassifyWindowsConnRefused(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "windows english connectex actively refused",
+			err:  errors.New(`Get "http://127.0.0.1:1/SHA256SUMS": proxyconnect tcp: dial tcp 127.0.0.1:60816: connectex: No connection could be made because the target machine actively refused it.`),
+		},
+		{
+			name: "windows WSAECONNREFUSED errno wrapped in net.OpError (locale-independent)",
+			err: &net.OpError{
+				Op:  "dial",
+				Net: "tcp",
+				Err: fmt.Errorf("connectex: 由于目标计算机积极拒绝，无法连接。: %w", syscall.Errno(10061)),
+			},
+		},
+		{
+			name: "posix ECONNREFUSED",
+			err:  syscall.ECONNREFUSED,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClassifyError(tc.err); got != "CONN_REFUSED" {
+				t.Fatalf("ClassifyError(%v) = %q, want CONN_REFUSED", tc.err, got)
+			}
+		})
 	}
 }

@@ -178,6 +178,10 @@ func TestParseEinkOffloadQueryLooseClampingAndOverrides(t *testing.T) {
 }
 
 func TestEinkOffloadEnvelopeCacheHeadRawLowBWAndVary(t *testing.T) {
+	prevPutTimeout := pageCachePutTimeout
+	pageCachePutTimeout = 5 * time.Second
+	t.Cleanup(func() { pageCachePutTimeout = prevPutTimeout })
+
 	srv, store, _, _ := setupV27TestServer(t, "")
 	ctx := t.Context()
 	const ownerPass = "EinkOwner123!"

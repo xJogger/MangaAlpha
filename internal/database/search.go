@@ -3,8 +3,10 @@ package database
 // INVARIANT(§2.8, §2.9)
 
 import (
+	"context"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/xJogger/fake-komga-115/internal/cjk"
 )
@@ -138,11 +140,30 @@ func parseSearchQuery(raw string) searchExpr {
 		return searchTerm{value: raw}
 	}
 	p := &searchParser{tokens: tokens}
-	expr := p.parseOr("")
-	if expr == nil {
+	var topItems []searchExpr
+	for p.pos < len(p.tokens) {
+		before := p.pos
+		if tok, ok := p.peek(); ok && tok.kind == "RPAREN" {
+			// Skip stray unmatched closing parens so trailing terms still parse safely.
+			p.next()
+			continue
+		}
+		expr := p.parseOr("")
+		if expr != nil {
+			topItems = append(topItems, expr)
+			continue
+		}
+		if p.pos == before {
+			p.next()
+		}
+	}
+	if len(topItems) == 0 {
 		return searchTerm{value: raw}
 	}
-	return expr
+	if len(topItems) == 1 {
+		return topItems[0]
+	}
+	return searchAnd{items: topItems}
 }
 
 func (p *searchParser) peek() (searchToken, bool) {
@@ -194,11 +215,15 @@ func (p *searchParser) parseAnd(defaultField string) searchExpr {
 			p.next()
 			continue
 		}
+		before := p.pos
 		atom := p.parseUnary(defaultField)
-		if atom == nil {
+		if atom != nil {
+			items = append(items, atom)
+			continue
+		}
+		if p.pos == before {
 			break
 		}
-		items = append(items, atom)
 	}
 	if len(items) == 0 {
 		return nil
@@ -317,7 +342,7 @@ func searchExprNeedsFTS(raw string) (needSeries, needBooks bool) {
 			if val == "" || node.field == "language" || node.field == "status" {
 				return
 			}
-			if cjk.SearchKey(val) == "" || cjk.FTSQueryPhrase(val) == "" {
+			if cjk.SearchKey(val) == "" || safeFTSQueryPhrase(val) == "" {
 				return
 			}
 			needSeries = true
@@ -346,7 +371,7 @@ func taxonomyValuesNeedSeriesFTS(rawValues []string) bool {
 // (IncludeAllGenres / IncludeAllTags) will invoke series_search_fts for at least one element.
 func anyTaxonomyValueNeedsSeriesFTS(rawValues []string) bool {
 	for _, v := range cleanStringSlice(rawValues) {
-		if cjk.SearchKey(v) != "" && cjk.FTSQueryPhrase(v) != "" {
+		if cjk.SearchKey(v) != "" && safeFTSQueryPhrase(v) != "" {
 			return true
 		}
 	}
@@ -526,8 +551,9 @@ func renderSeriesSearchExpr(expr searchExpr, args *[]any) string {
 		}
 		return "(" + strings.Join(parts, " OR ") + ")"
 	case searchAnd:
-		parts := make([]string, 0, len(node.items))
-		for _, item := range node.items {
+		items := stripDecorativeAndTerms(node.items)
+		parts := make([]string, 0, len(items))
+		for _, item := range items {
 			if sub := renderSeriesSearchExpr(item, args); sub != "" {
 				parts = append(parts, sub)
 			}
@@ -560,7 +586,7 @@ func renderSeriesSearchExpr(expr searchExpr, args *[]any) string {
 			return `EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=s.id AND sm.status=?)`
 		}
 		folded := cjk.SearchKey(val)
-		phrase := cjk.FTSQueryPhrase(val)
+		phrase := safeFTSQueryPhrase(val)
 		if folded == "" || phrase == "" {
 			// Stripped punctuation/symbols with no FTS5 tokens must return constant false
 			// rather than expanding into unindexed full-table LIKE scans.
@@ -619,8 +645,9 @@ func renderBookSearchExpr(expr searchExpr, args *[]any) string {
 		}
 		return "(" + strings.Join(parts, " OR ") + ")"
 	case searchAnd:
-		parts := make([]string, 0, len(node.items))
-		for _, item := range node.items {
+		items := stripDecorativeAndTerms(node.items)
+		parts := make([]string, 0, len(items))
+		for _, item := range items {
 			if sub := renderBookSearchExpr(item, args); sub != "" {
 				parts = append(parts, sub)
 			}
@@ -653,7 +680,7 @@ func renderBookSearchExpr(expr searchExpr, args *[]any) string {
 			return `b.series_id IN (SELECT sm.series_id FROM series_metadata sm WHERE sm.status=?)`
 		}
 		folded := cjk.SearchKey(val)
-		phrase := cjk.FTSQueryPhrase(val)
+		phrase := safeFTSQueryPhrase(val)
 		if folded == "" || phrase == "" {
 			// Stripped punctuation/symbols with no FTS5 tokens must return constant false
 			// rather than expanding into unindexed full-table scans.
@@ -732,8 +759,9 @@ func renderSeriesCandidateSet(expr searchExpr, args *[]any) (string, bool) {
 		return strings.Join(parts, " UNION "), true
 
 	case searchAnd:
+		items := stripDecorativeAndTerms(node.items)
 		var pos, neg []string
-		for _, item := range node.items {
+		for _, item := range items {
 			if notNode, isNot := item.(searchNot); isNot {
 				sub, ok := renderSeriesCandidateSet(notNode.inner, args)
 				if !ok {
@@ -778,7 +806,7 @@ func renderSeriesCandidateSet(expr searchExpr, args *[]any) (string, bool) {
 			return `SELECT sm.series_id AS series_id FROM series_metadata sm WHERE sm.status=?`, true
 		}
 		folded := cjk.SearchKey(val)
-		phrase := cjk.FTSQueryPhrase(val)
+		phrase := safeFTSQueryPhrase(val)
 		if folded == "" || phrase == "" {
 			return `SELECT NULL AS series_id WHERE 0`, true
 		}
@@ -860,7 +888,7 @@ func collectBookOrParts(expr searchExpr, libs []string) ([]sqlFragment, []sqlFra
 			return nil, []sqlFragment{{sql: "SELECT series_id FROM (" + seriesSQL + ")", args: sArgs}}, true
 		default:
 			folded := cjk.SearchKey(val)
-			phrase := cjk.FTSQueryPhrase(val)
+			phrase := safeFTSQueryPhrase(val)
 			if folded == "" || phrase == "" {
 				return []sqlFragment{{sql: `SELECT NULL AS book_rowid WHERE 0`}}, nil, true
 			}
@@ -921,8 +949,9 @@ func renderBookCandidateSet(expr searchExpr, libs []string, args *[]any) (string
 		return strings.Join(bookParts, " UNION "), true
 
 	case searchAnd:
+		items := stripDecorativeAndTerms(node.items)
 		var pos, neg []string
-		for _, item := range node.items {
+		for _, item := range items {
 			if notNode, isNot := item.(searchNot); isNot {
 				sub, ok := renderBookCandidateSet(notNode.inner, libs, args)
 				if !ok {
@@ -1024,7 +1053,7 @@ func splitTaxonomyValues(cleaned []string) taxonomyValueBuckets {
 		if key == "" {
 			continue
 		}
-		if phrase := cjk.FTSQueryPhrase(v); phrase != "" {
+		if phrase := safeFTSQueryPhrase(v); phrase != "" {
 			b.ftsRaw = append(b.ftsRaw, v)
 			if !seenFolded[key] {
 				seenFolded[key] = true
@@ -1067,4 +1096,347 @@ func exactFoldedTaxonomyMatch(cleaned, folded []string, lookups ...string) (stri
 		}
 	}
 	return "(" + strings.Join(predicates, " OR ") + ")", args
+}
+
+const (
+	ftsFallbackMaxSteps              = 3
+	ftsFallbackMinTokens             = 2
+	ftsFallbackMinContinuousCJKUnits = 4
+)
+
+// SearchFallbackInfo describes an automatic 0-hit CJK suffix-stripping fallback
+// applied during catalog FTS5 search so callers can display a light UI hint
+// while keeping exact-hit searches completely untouched.
+type SearchFallbackInfo struct {
+	FallbackApplied bool   `json:"fallbackApplied"`
+	OriginalQuery   string `json:"originalQuery,omitempty"`
+	FallbackQuery   string `json:"fallbackQuery,omitempty"`
+	StrippedSteps   int    `json:"strippedSteps,omitempty"`
+}
+
+// SeriesPageSearchResult wraps SeriesPage results alongside optional CH-16 fallback metadata.
+type SeriesPageSearchResult struct {
+	Items    []Series
+	Total    int64
+	Fallback SearchFallbackInfo
+}
+
+// BookPageSearchResult wraps BooksPage results alongside optional CH-16 fallback metadata.
+type BookPageSearchResult struct {
+	Items    []Book
+	Total    int64
+	Fallback SearchFallbackInfo
+}
+
+func isCJKRune(r rune) bool {
+	return unicode.Is(unicode.Han, r) ||
+		unicode.Is(unicode.Hiragana, r) ||
+		unicode.Is(unicode.Katakana, r) ||
+		unicode.Is(unicode.Hangul, r)
+}
+
+func isDroppedProlongedRune(r rune) bool {
+	return r == '\u30FC' || r == '\u301C' || r == '\uFF5E'
+}
+
+// safeFTSQueryPhrase converts arbitrary user text (including FTS5 operators,
+// punctuation, brackets, quotes, colons, asterisks, and decorative symbols)
+// into a guaranteed syntax-safe double-quoted SQLite FTS5 MATCH phrase.
+// Returns "" when no indexable tokens remain.
+func safeFTSQueryPhrase(input string) string {
+	trimmed := strings.TrimSpace(input)
+	if trimmed == "" {
+		return ""
+	}
+	var cleaned strings.Builder
+	cleaned.Grow(len(trimmed))
+	hasUnsafe := false
+	for _, r := range trimmed {
+		if unicode.Is(unicode.Lm, r) && !isDroppedProlongedRune(r) && r != '\u3005' {
+			cleaned.WriteByte(' ')
+			hasUnsafe = true
+			continue
+		}
+		cleaned.WriteRune(r)
+	}
+	src := trimmed
+	if hasUnsafe {
+		src = cleaned.String()
+	}
+	phrase := cjk.FTSQueryPhrase(src)
+	if phrase == "" {
+		return ""
+	}
+	// Defensive check: never emit an empty double-quoted token `""`.
+	if strings.Contains(phrase, `""`) {
+		return ""
+	}
+	return phrase
+}
+
+func isDecorativeEmptyTerm(expr searchExpr) bool {
+	term, ok := expr.(searchTerm)
+	if !ok || term.field != "" {
+		return false
+	}
+	val := strings.TrimSpace(term.value)
+	if val == "" {
+		return true
+	}
+	return cjk.SearchKey(val) == "" || safeFTSQueryPhrase(val) == ""
+}
+
+// stripDecorativeAndTerms removes non-negated, fieldless pure-symbol separator
+// terms (e.g. "-" or "★" in "Re:Zero - 从零") from a searchAnd when at least
+// one real term is present. All-symbol queries remain untouched so they still
+// render constant false ("0") and never fail open.
+func stripDecorativeAndTerms(items []searchExpr) []searchExpr {
+	if len(items) <= 1 {
+		return items
+	}
+	hasReal := false
+	hasDecorative := false
+	for _, item := range items {
+		if isDecorativeEmptyTerm(item) {
+			hasDecorative = true
+		} else {
+			hasReal = true
+		}
+	}
+	if !hasReal || !hasDecorative {
+		return items
+	}
+	filtered := make([]searchExpr, 0, len(items))
+	for _, item := range items {
+		if !isDecorativeEmptyTerm(item) {
+			filtered = append(filtered, item)
+		}
+	}
+	return filtered
+}
+
+// isStrippableCJKSuffixTerm reports whether term consists strictly of CJK
+// script tokens (plus optional decorative punctuation) with zero Latin letters
+// and zero digits, protecting tokens like "Vol.2", "Part", "3", "2025",
+// "Season", "2", or English titles from ever being stripped.
+func isStrippableCJKSuffixTerm(term string) bool {
+	folded := cjk.ToSimplified(strings.TrimSpace(term))
+	if folded == "" {
+		return false
+	}
+	cjkCount := 0
+	for _, r := range folded {
+		if isDroppedProlongedRune(r) || r == '\u3005' {
+			continue
+		}
+		if unicode.IsDigit(r) {
+			return false
+		}
+		if isCJKRune(r) {
+			if !unicode.Is(unicode.Lm, r) {
+				cjkCount++
+			}
+			continue
+		}
+		if unicode.IsLetter(r) {
+			return false
+		}
+	}
+	return cjkCount > 0
+}
+
+type cjkFallbackUnit struct {
+	startByte int
+	endByte   int
+	isCJK     bool
+}
+
+func scanFallbackUnits(word string) []cjkFallbackUnit {
+	var units []cjkFallbackUnit
+	for i := 0; i < len(word); {
+		r, size := utf8.DecodeRuneInString(word[i:])
+		if size <= 0 {
+			break
+		}
+		if isDroppedProlongedRune(r) || unicode.Is(unicode.Lm, r) {
+			i += size
+			continue
+		}
+		if isCJKRune(r) {
+			units = append(units, cjkFallbackUnit{startByte: i, endByte: i + size, isCJK: true})
+			i += size
+			continue
+		}
+		if unicode.IsDigit(r) {
+			start := i
+			i += size
+			for i < len(word) {
+				nr, nsize := utf8.DecodeRuneInString(word[i:])
+				if nsize <= 0 || !unicode.IsDigit(nr) {
+					break
+				}
+				i += nsize
+			}
+			units = append(units, cjkFallbackUnit{startByte: start, endByte: i, isCJK: false})
+			continue
+		}
+		if unicode.IsLetter(r) {
+			start := i
+			i += size
+			for i < len(word) {
+				nr, nsize := utf8.DecodeRuneInString(word[i:])
+				if nsize <= 0 || !unicode.IsLetter(nr) || isCJKRune(nr) || unicode.Is(unicode.Lm, nr) {
+					break
+				}
+				i += nsize
+			}
+			units = append(units, cjkFallbackUnit{startByte: start, endByte: i, isCJK: false})
+			continue
+		}
+		i += size
+	}
+	return units
+}
+
+// buildCJKSuffixFallbackQueries generates up to ftsFallbackMaxSteps (3)
+// progressively shorter fallback queries for plain unquoted searches when the
+// exact query yields 0 hits:
+//   - Structured boolean / field / quoted queries return nil (never rewritten).
+//   - Every candidate keeps >= ftsFallbackMinTokens (2) effective tokens.
+//   - Trailing Latin or digit tokens are NEVER stripped.
+func buildCJKSuffixFallbackQueries(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsRune(trimmed, '"') {
+		return nil
+	}
+	tokens := tokenizeSearch(trimmed)
+	if len(tokens) == 0 {
+		return nil
+	}
+	words := make([]string, 0, len(tokens))
+	for _, tok := range tokens {
+		if tok.kind != "WORD" {
+			return nil
+		}
+		if safeFTSQueryPhrase(tok.value) != "" {
+			words = append(words, tok.value)
+		}
+	}
+	if len(words) == 0 {
+		return nil
+	}
+
+	var out []string
+	if len(words) >= 2 {
+		cur := append([]string(nil), words...)
+		for step := 0; step < ftsFallbackMaxSteps && len(cur) > ftsFallbackMinTokens; step++ {
+			if !isStrippableCJKSuffixTerm(cur[len(cur)-1]) {
+				break
+			}
+			cur = cur[:len(cur)-1]
+			cand := strings.Join(cur, " ")
+			if cand != "" && cand != trimmed {
+				out = append(out, cand)
+			}
+		}
+		return out
+	}
+
+	// Single continuous word without whitespace (e.g. "水星领航员特别篇"):
+	// strip trailing CJK rune tokens one at a time while keeping >= 4 CJK units
+	// (>= 2 two-character CJK words, honoring CH-16 ">=2 词" floor so short 5-char
+	// queries like "独立卷简介" never collapse to 2-3 chars and collide with titles)
+	// and stopping immediately before any trailing Latin or digit unit.
+	word := words[0]
+	units := scanFallbackUnits(word)
+	for step := 0; step < ftsFallbackMaxSteps && len(units) > ftsFallbackMinContinuousCJKUnits; step++ {
+		if !units[len(units)-1].isCJK {
+			break
+		}
+		units = units[:len(units)-1]
+		endByte := units[len(units)-1].endByte
+		cand := strings.TrimSpace(word[:endByte])
+		if cand == "" || cand == trimmed || safeFTSQueryPhrase(cand) == "" {
+			break
+		}
+		if len(out) == 0 || out[len(out)-1] != cand {
+			out = append(out, cand)
+		}
+	}
+	return out
+}
+
+func runSearchWithCJKFallback[T any](
+	origSearch string,
+	sink *SearchFallbackInfo,
+	exec func(search string) ([]T, int64, error),
+) ([]T, int64, error) {
+	if sink != nil {
+		*sink = SearchFallbackInfo{}
+	}
+	items, total, err := exec(origSearch)
+	if err != nil || total > 0 || strings.TrimSpace(origSearch) == "" {
+		return items, total, err
+	}
+	candidates := buildCJKSuffixFallbackQueries(origSearch)
+	for i, cand := range candidates {
+		fbItems, fbTotal, fbErr := exec(cand)
+		if fbErr != nil {
+			return nil, 0, fbErr
+		}
+		if fbTotal > 0 {
+			if sink != nil {
+				*sink = SearchFallbackInfo{
+					FallbackApplied: true,
+					OriginalQuery:   strings.TrimSpace(origSearch),
+					FallbackQuery:   cand,
+					StrippedSteps:   i + 1,
+				}
+			}
+			return fbItems, fbTotal, nil
+		}
+	}
+	return items, total, nil
+}
+
+func (s *Store) querySeriesPageWithFallback(ctx context.Context, q SeriesQuery) ([]Series, int64, error) {
+	sink := q.SearchFallback
+	q.SearchFallback = nil
+	return runSearchWithCJKFallback(q.Search, sink, func(search string) ([]Series, int64, error) {
+		attempt := q
+		attempt.Search = search
+		return s.querySeriesPage(ctx, attempt)
+	})
+}
+
+func (s *Store) queryBooksPageWithFallback(ctx context.Context, q BookQuery) ([]Book, int64, error) {
+	sink := q.SearchFallback
+	q.SearchFallback = nil
+	return runSearchWithCJKFallback(q.Search, sink, func(search string) ([]Book, int64, error) {
+		attempt := q
+		attempt.Search = search
+		return s.queryBooksPage(ctx, attempt)
+	})
+}
+
+// SeriesPageWithMeta runs SeriesPage and returns any CH-16 0-hit fallback metadata.
+func (s *Store) SeriesPageWithMeta(ctx context.Context, q SeriesQuery) (SeriesPageSearchResult, error) {
+	var info SearchFallbackInfo
+	q.SearchFallback = &info
+	items, total, err := s.SeriesPage(ctx, q)
+	if err != nil {
+		return SeriesPageSearchResult{}, err
+	}
+	return SeriesPageSearchResult{Items: items, Total: total, Fallback: info}, nil
+}
+
+// BooksPageWithMeta runs BooksPage and returns any CH-16 0-hit fallback metadata.
+func (s *Store) BooksPageWithMeta(ctx context.Context, q BookQuery) (BookPageSearchResult, error) {
+	var info SearchFallbackInfo
+	q.SearchFallback = &info
+	items, total, err := s.BooksPage(ctx, q)
+	if err != nil {
+		return BookPageSearchResult{}, err
+	}
+	return BookPageSearchResult{Items: items, Total: total, Fallback: info}, nil
 }

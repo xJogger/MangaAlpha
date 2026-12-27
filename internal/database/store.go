@@ -69,6 +69,7 @@ type Store struct {
 	db                   *sql.DB
 	path                 string
 	logger               *slog.Logger
+	slowQueryCfg         *slowQueryConfig
 	unpagedBookThreshold int64
 	performance          globalPerformanceCache
 	archiveIndexCleanup  atomic.Uint64
@@ -112,11 +113,15 @@ func effectiveHeavySchemaMigrationThresholdBytes() int64 {
 // and already up-to-date hot-restart databases skip withHeavyTaskDB to avoid
 // redundant double-open and STW debug.FreeOSMemory().
 func needsHeavySchemaMigration(path string) bool {
+	return needsHeavySchemaMigrationWithConfig(path, nil)
+}
+
+func needsHeavySchemaMigrationWithConfig(path string, cfg *slowQueryConfig) bool {
 	info, err := os.Stat(path)
 	if err != nil || info.IsDir() || info.Size() < effectiveHeavySchemaMigrationThresholdBytes() {
 		return false
 	}
-	roDB, err := openDatabaseSQLite(SQLiteFileURI(path, "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)"))
+	roDB, err := openDatabaseSQLiteWithConfig(SQLiteFileURI(path, "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)"), cfg)
 	if err != nil {
 		return true
 	}
@@ -212,10 +217,14 @@ var (
 )
 
 func openDatabaseSQLite(dsn string) (*sql.DB, error) {
+	return openDatabaseSQLiteWithConfig(dsn, nil)
+}
+
+func openDatabaseSQLiteWithConfig(dsn string, cfg *slowQueryConfig) (*sql.DB, error) {
 	databaseSQLiteDriverMu.RLock()
 	driverName := databaseSQLiteDriverName
 	databaseSQLiteDriverMu.RUnlock()
-	return sql.Open(driverName, dsn)
+	return openSQLiteDriverWithConfig(driverName, dsn, cfg)
 }
 
 // SetTestSQLiteDriver overrides the SQLite driver name used by database.Open
@@ -243,6 +252,7 @@ type OpenOptions struct {
 	DeferUpgradeToGate bool
 	DeferFTSStart      bool
 	UpgradeGate        *upgrade.Gate
+	SlowQueryThreshold time.Duration // 0 uses defaultSlowQueryThreshold (500ms); < 0 disables
 }
 
 func Open(path string) (*Store, error) {
@@ -258,13 +268,14 @@ func OpenWithLogger(path string, logger *slog.Logger) (*Store, error) {
 func OpenWithOptions(path string, opts OpenOptions) (*Store, error) {
 	openStart := time.Now()
 	logger := opts.Logger
+	slowCfg := newSlowQueryConfig(opts.SlowQueryThreshold, logger)
 	registerCJKSQLFunctions()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
 	dsn := SQLiteFileURI(path, "_txlock=immediate&_pragma=busy_timeout(30000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-16384)&_pragma=temp_store(MEMORY)")
 
-	useHeavyMigration := needsHeavySchemaMigration(path)
+	useHeavyMigration := needsHeavySchemaMigrationWithConfig(path, slowCfg)
 	if useHeavyMigration {
 		if logger != nil {
 			logger.Info("database stage start", "stage", "schema_and_migrations")
@@ -274,7 +285,7 @@ func OpenWithOptions(path string, opts OpenOptions) (*Store, error) {
 		// Existing large DB with pending schema migrations runs on an isolated ephemeral
 		// single-connection *sql.DB (physically purged via PRAGMA shrink_memory + Close +
 		// debug.FreeOSMemory) before opening the resident 8-connection Store.db pool.
-		if err := withHeavyTaskDB(context.Background(), path, heavyTaskConnOptions{Logger: logger}, func(migDB *sql.DB) error {
+		if err := withHeavyTaskDB(context.Background(), path, heavyTaskConnOptions{Logger: logger, SlowQueryCfg: slowCfg}, func(migDB *sql.DB) error {
 			if _, err := migDB.Exec(schema); err != nil {
 				return fmt.Errorf("apply schema: %w", err)
 			}
@@ -294,7 +305,7 @@ func OpenWithOptions(path string, opts OpenOptions) (*Store, error) {
 		logger.Info("database stage start", "stage", "open_sqlite")
 	}
 	stageStart := time.Now()
-	db, err := openDatabaseSQLite(dsn)
+	db, err := openDatabaseSQLiteWithConfig(dsn, slowCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -337,9 +348,10 @@ func OpenWithOptions(path string, opts OpenOptions) (*Store, error) {
 		absPath = filepath.Clean(resolved)
 	}
 	s := &Store{
-		db:     db,
-		path:   absPath,
-		logger: logger,
+		db:           db,
+		path:         absPath,
+		logger:       logger,
+		slowQueryCfg: slowCfg,
 		authCache: storeAuthCacheState{
 			cache: make(map[string]time.Time),
 		},
@@ -492,7 +504,7 @@ func (s *Store) ReadOnlyAuthDB() (*sql.DB, error) {
 		return s.roAuthDB, nil
 	}
 	dsn := SQLiteFileURI(s.path, "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(1500)")
-	roDB, err := openDatabaseSQLite(dsn)
+	roDB, err := openDatabaseSQLiteWithConfig(dsn, s.slowQueryCfg)
 	if err != nil {
 		return nil, fmt.Errorf("open read-only auth sqlite: %w", err)
 	}
@@ -1101,6 +1113,50 @@ WHERE l.id=?`, id).Scan(
 // LibraryBasic fetches a single library without running Series/Book aggregate subqueries.
 func (s *Store) LibraryBasic(ctx context.Context, id string) (Library, error) {
 	return s.libraryBasic(ctx, s.db, id)
+}
+
+// LibrarySSEAccessInfo fetches the minimal library visibility fields required for
+// live SSE delivery and Last-Event-ID replay authorization in a single indexed
+// LEFT JOIN union_layers query.
+func (s *Store) LibrarySSEAccessInfo(ctx context.Context, libraryID string) (enabled bool, providerType string, isUnionMember bool, found bool, err error) {
+	if s == nil || s.db == nil {
+		return false, "", false, false, sql.ErrConnDone
+	}
+	libraryID = strings.TrimSpace(libraryID)
+	if libraryID == "" {
+		return false, "", false, false, nil
+	}
+	queryOne := func(id string) (bool, string, bool, bool, error) {
+		var enabledInt, memberInt int
+		var provider string
+		qErr := s.db.QueryRowContext(ctx, `
+SELECT l.enabled, l.provider_type, CASE WHEN ul.union_library_id IS NOT NULL THEN 1 ELSE 0 END
+FROM libraries l
+LEFT JOIN union_layers ul ON ul.member_library_id = l.id
+WHERE l.id = ?`, id).Scan(&enabledInt, &provider, &memberInt)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return false, "", false, false, nil
+		}
+		if qErr != nil {
+			return false, "", false, false, qErr
+		}
+		return enabledInt != 0, normalizeScannedProvider(provider), memberInt != 0, true, nil
+	}
+	enabled, providerType, isUnionMember, found, err = queryOne(libraryID)
+	if err != nil || found {
+		return enabled, providerType, isUnionMember, found, err
+	}
+	resolved, rErr := s.resolveShortIDOnly(ctx, s.db, "libraries", "idx_libraries_short_id", libraryID)
+	if errors.Is(rErr, sql.ErrNoRows) {
+		return false, "", false, false, nil
+	}
+	if rErr != nil {
+		return false, "", false, false, rErr
+	}
+	if resolved == libraryID {
+		return false, "", false, false, nil
+	}
+	return queryOne(resolved)
 }
 
 func (s *Store) libraryBasic(ctx context.Context, q catalogQuerier, id string) (Library, error) {

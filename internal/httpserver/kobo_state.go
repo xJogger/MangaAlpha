@@ -184,6 +184,9 @@ func (s *Server) koboPutState(w http.ResponseWriter, r *http.Request) {
 	// Kobo adds firmware-specific state fields. Preserve bookmark and statistics
 	// payloads while accepting additional fields in the envelope.
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&request); err != nil {
+		if writeMaxBytesError(w, err) {
+			return
+		}
 		writeError(w, 400, "INVALID_KOBO_STATE", "Invalid Kobo reading state.")
 		return
 	}

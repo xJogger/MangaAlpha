@@ -7,8 +7,11 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"runtime"
 	"sync"
+	"syscall"
 
+	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/gdrive"
 	"github.com/xJogger/fake-komga-115/internal/webdav"
 )
@@ -53,7 +56,21 @@ func isTransportOrContextError(err error) bool {
 		errors.Is(err, gdrive.ErrRangeNotSupported) ||
 		errors.Is(err, webdav.ErrRangeNotSupported) ||
 		errors.Is(err, webdav.ErrAuthFailed) ||
-		errors.Is(err, webdav.ErrNotFound) {
+		errors.Is(err, webdav.ErrNotFound) ||
+		errors.Is(err, io.ErrShortWrite) ||
+		errors.Is(err, syscall.ENOSPC) ||
+		errors.Is(err, syscall.EDQUOT) ||
+		(runtime.GOOS == "windows" && (errors.Is(err, syscall.Errno(112)) || errors.Is(err, syscall.Errno(39)))) ||
+		errors.Is(err, syscall.EROFS) ||
+		errors.Is(err, syscall.EIO) ||
+		errors.Is(err, syscall.ETIMEDOUT) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ENETUNREACH) ||
+		database.IsBusyError(err) ||
+		database.IsDiskFullError(err) {
 		return true
 	}
 	var remoteErr remoteIOError

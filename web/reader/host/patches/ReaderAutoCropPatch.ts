@@ -14,6 +14,7 @@ import { requestManager } from '@/lib/requests/RequestManager.ts';
 import { ControlledPromise } from '@/lib/ControlledPromise.ts';
 import { defaultPromiseErrorHandler } from '@/lib/DefaultPromiseErrorHandler.ts';
 import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';
+import { isReaderPagePinned } from '@/host/ReaderPreloadWindow.ts';
 
 export interface AutoCropBounds {
     left: number;
@@ -157,6 +158,7 @@ export function createReaderAutoCropHost(helpers: AutoCropPixelHelpers) {
     const pendingCrops = new Map<string, PendingCrop>();
     let cropCacheGeneration = 0;
     const cropCacheListeners = new Set<() => void>();
+    const evictionListeners = new Map<string, Set<() => void>>();
 
     const subscribeCropCache = (listener: () => void): (() => void) => {
         cropCacheListeners.add(listener);
@@ -165,26 +167,59 @@ export function createReaderAutoCropHost(helpers: AutoCropPixelHelpers) {
         };
     };
 
+    const subscribeSrcEviction = (targetSrc: string, listener: () => void): (() => void) => {
+        let listeners = evictionListeners.get(targetSrc);
+        if (!listeners) {
+            listeners = new Set();
+            evictionListeners.set(targetSrc, listeners);
+        }
+        listeners.add(listener);
+        return () => {
+            const current = evictionListeners.get(targetSrc);
+            if (!current) return;
+            current.delete(listener);
+            if (current.size === 0) evictionListeners.delete(targetSrc);
+        };
+    };
+
+    const notifySrcEvicted = (evictedSrc: string): void => {
+        const listeners = evictionListeners.get(evictedSrc);
+        if (!listeners || listeners.size === 0) return;
+        Array.from(listeners).forEach((listener) => listener());
+    };
+
     const getCropCacheGeneration = (): number => cropCacheGeneration;
 
     const setCropCache = (src: string, resultUrl: string): void => {
+        const evictedKeys: string[] = [];
         if (cropCache.has(src)) {
             const oldUrl = cropCache.get(src);
             if (oldUrl && oldUrl !== src && oldUrl !== resultUrl && oldUrl.startsWith('blob:')) {
                 URL.revokeObjectURL(oldUrl);
             }
             cropCache.delete(src);
-        } else if (cropCache.size >= helpers.maxCacheSize) {
-            const oldestKey = cropCache.keys().next().value;
-            if (oldestKey) {
+        } else {
+            while (cropCache.size >= helpers.maxCacheSize) {
+                let oldestKey: string | undefined;
+                for (const key of cropCache.keys()) {
+                    if (!isReaderPagePinned(key)) {
+                        oldestKey = key;
+                        break;
+                    }
+                }
+                if (!oldestKey) break;
                 const oldestUrl = cropCache.get(oldestKey);
                 if (oldestUrl && oldestUrl !== oldestKey && oldestUrl.startsWith('blob:')) {
                     URL.revokeObjectURL(oldestUrl);
                 }
                 cropCache.delete(oldestKey);
+                evictedKeys.push(oldestKey);
             }
         }
         cropCache.set(src, resultUrl);
+        for (const evictedKey of evictedKeys) {
+            notifySrcEvicted(evictedKey);
+        }
     };
 
     const clearReaderAutoCropCache = (): void => {
@@ -212,8 +247,11 @@ export function createReaderAutoCropHost(helpers: AutoCropPixelHelpers) {
 
     const subscribeCropPageBorders = (imageSrc: string, priority?: QueuePriority): CropSubscription => {
         if (cropCache.has(imageSrc)) {
+            const cached = cropCache.get(imageSrc)!;
+            cropCache.delete(imageSrc);
+            cropCache.set(imageSrc, cached);
             return {
-                promise: Promise.resolve(cropCache.get(imageSrc)!),
+                promise: Promise.resolve(cached),
                 cancel: () => {},
                 updatePriority: () => {},
             };
@@ -339,6 +377,7 @@ export function createReaderAutoCropHost(helpers: AutoCropPixelHelpers) {
         src: string | undefined,
         enabled: boolean,
         priority?: QueuePriority,
+        inViewport?: boolean,
     ): { src: string | undefined; pending: boolean } => {
         const generation = useSyncExternalStore(subscribeCropCache, getCropCacheGeneration);
         const prevSrc = usePrevious(src);
@@ -346,29 +385,52 @@ export function createReaderAutoCropHost(helpers: AutoCropPixelHelpers) {
         const [cropState, setCropState] = useState<{ src: string; url: string; generation: number } | undefined>(() =>
             src && cachedUrl ? { src, url: cachedUrl, generation } : undefined,
         );
+        const [evictedAt, setEvictedAt] = useState<{ src: string; generation: number } | null>(null);
         const activeSubRef = useRef<CropSubscription | null>(null);
         const latestPriorityRef = useRef(priority);
         latestPriorityRef.current = priority;
 
+        const isEvicted = Boolean(evictedAt && evictedAt.src === src && evictedAt.generation === generation);
+        const pauseReCrop = isEvicted && inViewport !== true;
+
+        useEffect(() => {
+            if (!src || !enabled) return () => {};
+            return subscribeSrcEviction(src, () => {
+                setCropState((prev) => (prev && prev.src === src ? undefined : prev));
+                setEvictedAt({ src, generation: cropCacheGeneration });
+            });
+        }, [src, enabled]);
+
         useEffect(() => {
             if (!src || !enabled) {
                 setCropState(undefined);
+                setEvictedAt(null);
+                return () => {};
+            }
+
+            if (pauseReCrop) {
+                // Evicted while off-screen: fall back to original src and defer re-cropping
+                // until this page re-enters the viewport to avoid mutual eviction thrashing.
                 return () => {};
             }
 
             const cached = cropCache.get(src);
             if (cached) {
+                setEvictedAt((prev) => (prev ? null : prev));
                 setCropState({ src, url: cached, generation });
                 return () => {};
             }
 
+            setEvictedAt((prev) => (prev ? null : prev));
             let isSubscribed = true;
             const subscription = subscribeCropPageBorders(src, latestPriorityRef.current);
             activeSubRef.current = subscription;
             subscription.promise
                 .then((croppedUrl) => {
                     if (activeSubRef.current === subscription) activeSubRef.current = null;
-                    if (isSubscribed) setCropState({ src, url: croppedUrl, generation });
+                    if (isSubscribed && cropCache.get(src) === croppedUrl) {
+                        setCropState({ src, url: croppedUrl, generation });
+                    }
                 })
                 .catch(() => {
                     if (activeSubRef.current === subscription) activeSubRef.current = null;
@@ -379,7 +441,7 @@ export function createReaderAutoCropHost(helpers: AutoCropPixelHelpers) {
                 if (activeSubRef.current === subscription) activeSubRef.current = null;
                 subscription.cancel();
             };
-        }, [src, enabled, generation]);
+        }, [src, enabled, generation, pauseReCrop]);
 
         useEffect(() => {
             if (priority !== undefined) {
@@ -395,16 +457,18 @@ export function createReaderAutoCropHost(helpers: AutoCropPixelHelpers) {
             cropState !== undefined &&
             cropState.src === src &&
             cropState.generation === generation &&
+            cropCache.get(src) === cropState.url &&
             (prevSrc === undefined || prevSrc === src);
         const resolvedCropSrc = (isCurrentCrop ? cropState.url : cachedUrl) ?? src;
-        return { src: resolvedCropSrc, pending: !cachedUrl && !isCurrentCrop };
+        return { src: resolvedCropSrc, pending: !cachedUrl && !isCurrentCrop && !pauseReCrop };
     };
 
     const useReaderAutoCrop = (
         src: string | undefined,
         enabled: boolean,
         priority?: QueuePriority,
-    ): string | undefined => useReaderAutoCropState(src, enabled, priority).src;
+        inViewport?: boolean,
+    ): string | undefined => useReaderAutoCropState(src, enabled, priority, inViewport).src;
 
     return { clearReaderAutoCropCache, useReaderAutoCropState, useReaderAutoCrop };
 }

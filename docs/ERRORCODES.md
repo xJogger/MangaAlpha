@@ -145,6 +145,8 @@ This document is the canonical registry of MangaAlpha machine-readable error cod
 | `INVALID_PDF` | `httpserver` | 422 | Request parameter, payload, or configuration failed validation. |
 | `INVALID_POLL_TOKEN` | `httpserver` | 403 | Request parameter, payload, or configuration failed validation. |
 | `INVALID_PORT` | `httpserver` | 400 | Request parameter, payload, or configuration failed validation. |
+| `INVALID_PPROF_DEBUG` | `httpserver` | 400 | Invalid or unsupported debug query parameter for administrator on-demand pprof export. |
+| `INVALID_PPROF_PROFILE` | `httpserver` | 400 | Unsupported profile type requested from administrator on-demand pprof export. |
 | `INVALID_PROGRESS` | `httpserver` | 400 | Request parameter, payload, or configuration failed validation. |
 | `INVALID_PROVIDER` | `httpserver` | 400 | Request parameter, payload, or configuration failed validation. |
 | `INVALID_PROXY_URL` | `diagnostics, feedback, httpserver` | 400 | Request parameter, payload, or configuration failed validation. |
@@ -220,6 +222,9 @@ This document is the canonical registry of MangaAlpha machine-readable error cod
 | `PORT_MANAGED` | `httpserver` | 409 | HTTP listen port validation or hot-switch error. |
 | `PORT_SWITCH_FAILED` | `httpserver` | 500 | HTTP listen port validation or hot-switch error. |
 | `PORT_SWITCH_UNAVAILABLE` | `httpserver` | 503 | HTTP listen port validation or hot-switch error. |
+| `PPROF_CAPTURE_FAILED` | `httpserver` | 500 | Failed to capture or sanitize an administrator on-demand pprof snapshot. |
+| `PPROF_CAPTURE_IN_PROGRESS` | `httpserver` | 429 | Another administrator on-demand pprof snapshot capture is already running. |
+| `PPROF_UNAVAILABLE` | `httpserver` | 500 | Requested runtime pprof profile is unavailable in the current runtime. |
 | `QUEUE_FULL` | `httpserver` | 429 | Machine-readable API or subsystem error code. |
 | `RANGE_ERROR` | `diagnostics` | diagnostics / internal | Sanitized diagnostic error classification code emitted by diagnostics.ClassifyError. |
 | `RANGE_NOT_SUPPORTED` | `httpserver, webdav` | 501 | Upstream storage server does not support HTTP Range requests required for streaming reads. |

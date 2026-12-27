@@ -26,6 +26,19 @@ func IsBusyError(err error) bool {
 		strings.Contains(message, "sqlite_locked")
 }
 
+// IsDiskFullError reports SQLite SQLITE_FULL (code 13, including extended result codes).
+func IsDiskFullError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if SQLiteErrorCode(err)&0xff == 13 { // SQLITE_FULL
+		return true
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "sqlite_full") ||
+		strings.Contains(message, "database or disk is full")
+}
+
 // SQLiteErrorCode returns the extended result code, or zero for non-SQLite errors.
 func SQLiteErrorCode(err error) int {
 	var sqliteErr *sqlite.Error

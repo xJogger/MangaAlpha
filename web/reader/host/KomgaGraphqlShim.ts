@@ -25,6 +25,13 @@ import {
     type KomgaAPIError,
     type ReaderPageUrlPolicy,
 } from './ReaderPageUrlPolicy.ts';
+import {
+    WEBUI_SYSTEM_DEFAULT_META,
+    areOverrideValuesEqual,
+    buildWebUISystemDefaultMeta,
+    pruneSeriesOverridesAgainstDefaults,
+} from './ReaderSeriesOverrideStore.ts';
+import { isLongStripSeriesGenres } from './patches/MangaConstantsPatch.ts';
 
 export type KomgaReadingDirection = 'LEFT_TO_RIGHT' | 'RIGHT_TO_LEFT' | 'VERTICAL' | 'WEBTOON' | '';
 export type ReadingDirectionHint = 'rtl' | 'ltr' | '';
@@ -388,7 +395,9 @@ export class KomgaGraphqlShim {
         if (meta?.readingDirectionLock && (seriesDir === 'LEFT_TO_RIGHT' || seriesDir === 'RIGHT_TO_LEFT')) {
             return seriesDir;
         }
-        const hint = this.getChapterReadingDirectionHint(chapterId);
+        const targetChapId = chapterId ?? this.activeChapterId ?? undefined;
+        const targetChap = targetChapId !== undefined ? this.chaptersById.get(targetChapId) : undefined;
+        const hint = targetChap && targetChap.mangaId === mangaId ? this.getChapterReadingDirectionHint(targetChapId) : '';
         if (hint === 'rtl') return 'RIGHT_TO_LEFT';
         if (hint === 'ltr') return 'LEFT_TO_RIGHT';
         return seriesDir;
@@ -552,6 +561,7 @@ export class KomgaGraphqlShim {
             if (dto.id && dto.id !== bookId) this.bookIdAliases.set(bookId, dto.id);
             if (dto.seriesId && dto.seriesId !== seriesId) this.seriesIdAliases.set(seriesId, dto.seriesId);
             this.recordBookReadingDirectionHint(dto.id || bookId, dto.readingDirectionHint || headerDir);
+            this.progressSync.capturePreOpenBookSnapshot(bookId, dto, resp, pageOneBased);
             this.progressSync.recordBookServerBaseline(dto, resp);
             this.progressSync.reconcileLocalPendingProgressWithBook(dto, resp);
             return dto;
@@ -985,16 +995,114 @@ export class KomgaGraphqlShim {
                 const migrationIds = variables?.isMigration ? handleSetInput(variables.migrateInput) : [];
 
                 const edits: PendingMeta = {};
+                const emptyRemoteKeys: string[] = [];
+                const globalMeta = this.progressSync.readGlobalMeta();
+                // Use module-load-frozen system defaults (matching ReaderSettings.constants.tsx)
+                // so resizing the viewport across 900px never drifts pruning baselines.
+                const systemDefaults =
+                    typeof WEBUI_SYSTEM_DEFAULT_META === 'object' && WEBUI_SYSTEM_DEFAULT_META
+                        ? WEBUI_SYSTEM_DEFAULT_META
+                        : typeof buildWebUISystemDefaultMeta === 'function'
+                          ? buildWebUISystemDefaultMeta()
+                          : undefined;
+                const hasExplicitGlobalPageScaleMode = Object.keys(globalMeta).some(
+                    (key) => key.split('_').slice(-1)[0] === 'pageScaleMode',
+                );
                 for (const [mangaId, { meta, changes }] of updatedByManga) {
                     const seriesId = this.mangaIdToSeries.get(mangaId) ?? String(mangaId);
                     const storageKey = this.progressSync.seriesMetaKey(seriesId);
                     if (storageKey) {
-                        this.progressSync.applyReaderMeta(storageKey, meta);
+                        let effectiveMeta = meta;
+                        if (typeof pruneSeriesOverridesAgainstDefaults === 'function') {
+                            // Compute series-effective defaults strictly isomorphic with
+                            // useReaderSetSettingsState.ts + ReaderSettingsHostPatch.tsx:
+                            // 1) automaticMode (WEBTOON / auto-webtoon / long-strip / VERTICAL),
+                            // 2) active reading-mode profile + WEBTOON implicit WIDTH scale mode,
+                            // 3) effective readingDirection (series metadata / EPUB chapter hint).
+                            const effectiveGlobal: Record<string, string> = { ...globalMeta };
+                            const autoPolicy = this.getSeriesAutoWebtoonPolicy(mangaId);
+                            const seriesMeta = this.bundles.get(mangaId)?.series?.metadata;
+                            const seriesGenres = [
+                                ...(seriesMeta?.genres ?? []),
+                                ...(seriesMeta?.tags ?? []),
+                            ];
+                            const shouldUseAutoWebtoon = globalMeta.webUI_shouldUseAutoWebtoonMode !== 'false';
+                            const shouldUseWebtoonMode =
+                                !autoPolicy.suppressAutoWebtoon &&
+                                (autoPolicy.forceWebtoon ||
+                                    (shouldUseAutoWebtoon &&
+                                        (this.progressSync.isAutoWebtoonDetected(mangaId) ||
+                                            meta.fk115_autoWebtoonDetected === '1' ||
+                                            isLongStripSeriesGenres(seriesGenres))));
+                            const automaticMode = shouldUseWebtoonMode
+                                ? '4'
+                                : autoPolicy.readingDirection === 'VERTICAL'
+                                  ? '2'
+                                  : undefined;
+                            const defaultReadingMode =
+                                automaticMode ??
+                                (Object.prototype.hasOwnProperty.call(globalMeta, 'webUI_readingMode')
+                                    ? globalMeta.webUI_readingMode
+                                    : systemDefaults?.webUI_readingMode);
+                            const hasExplicitReadingModeOverride =
+                                Object.prototype.hasOwnProperty.call(meta, 'webUI_readingMode') &&
+                                (defaultReadingMode === undefined ||
+                                    !areOverrideValuesEqual(meta.webUI_readingMode, defaultReadingMode));
+                            const activeProfile = hasExplicitReadingModeOverride
+                                ? meta.webUI_readingMode
+                                : defaultReadingMode;
+                            if (activeProfile !== undefined) {
+                                const profilePrefix = `webUI_${activeProfile}_`;
+                                for (const [gKey, gVal] of Object.entries(globalMeta)) {
+                                    if (gKey.startsWith(profilePrefix)) {
+                                        effectiveGlobal[`webUI_${gKey.slice(profilePrefix.length)}`] = gVal;
+                                    }
+                                }
+                                if (activeProfile === '4' && !hasExplicitGlobalPageScaleMode) {
+                                    effectiveGlobal.webUI_pageScaleMode = '0';
+                                }
+                            }
+                            if (automaticMode !== undefined) {
+                                effectiveGlobal.webUI_readingMode = automaticMode;
+                            }
+                            const activeChapterForManga =
+                                this.activeChapterId !== null &&
+                                this.chaptersById.get(this.activeChapterId)?.mangaId === mangaId
+                                    ? this.activeChapterId
+                                    : undefined;
+                            const effectiveDir = this.resolveEffectiveReadingDirection(mangaId, activeChapterForManga);
+                            if (effectiveDir === 'LEFT_TO_RIGHT') {
+                                effectiveGlobal.webUI_readingDirection = '0';
+                            } else if (effectiveDir === 'RIGHT_TO_LEFT') {
+                                effectiveGlobal.webUI_readingDirection = '1';
+                            }
+                            const pruned = pruneSeriesOverridesAgainstDefaults(
+                                meta,
+                                effectiveGlobal,
+                                systemDefaults,
+                                (key) => key.startsWith('webUI_'),
+                            );
+                            effectiveMeta = pruned.meta;
+                            for (const prunedKey of pruned.prunedKeys) {
+                                changes[prunedKey] = null;
+                            }
+                        }
+                        this.progressSync.applyReaderMeta(storageKey, effectiveMeta);
+                        const remoteEffective = filterSeriesMeta(effectiveMeta, false);
                         const remoteChanges = filterSeriesMeta(changes, false);
-                        if (Object.keys(remoteChanges).length > 0) edits[SERIES_META_SETTING_PREFIX + seriesId] = remoteChanges;
+                        if (Object.keys(remoteChanges).length > 0) {
+                            const remoteKey = SERIES_META_SETTING_PREFIX + seriesId;
+                            edits[remoteKey] = remoteChanges;
+                            if (Object.keys(remoteEffective).length === 0) {
+                                emptyRemoteKeys.push(remoteKey);
+                            }
+                        }
                     }
                 }
                 await this.progressSync.syncClientSettings(edits);
+                if (emptyRemoteKeys.length > 0) {
+                    await this.progressSync.deleteRemoteClientSettings(emptyRemoteKeys);
+                }
 
                 const collectNodes = (ids: number[]) => ids.flatMap((id) => this.progressSync.getMangaMeta(id));
                 return {

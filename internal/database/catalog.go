@@ -84,19 +84,19 @@ func (n *FilterNode) needsSeriesFTS() bool {
 	switch strings.ToLower(strings.TrimSpace(n.Field)) {
 	case "publisher":
 		val := strings.TrimSpace(n.Value)
-		return val != "" && cjk.SearchKey(val) != "" && cjk.FTSQueryPhrase(val) != ""
+		return val != "" && cjk.SearchKey(val) != "" && safeFTSQueryPhrase(val) != ""
 	case "tag", "genre":
 		if strings.EqualFold(strings.TrimSpace(n.Op), "isnot") {
 			return false
 		}
 		val := strings.TrimSpace(n.Value)
-		return val != "" && cjk.SearchKey(val) != "" && cjk.FTSQueryPhrase(val) != ""
+		return val != "" && cjk.SearchKey(val) != "" && safeFTSQueryPhrase(val) != ""
 	case "author":
 		if strings.TrimSpace(n.Role) != "" {
 			return false
 		}
 		val := strings.TrimSpace(n.Value)
-		return val != "" && cjk.SearchKey(val) != "" && cjk.FTSQueryPhrase(val) != ""
+		return val != "" && cjk.SearchKey(val) != "" && safeFTSQueryPhrase(val) != ""
 	default:
 		return false
 	}
@@ -175,6 +175,7 @@ type SeriesQuery struct {
 	Unpaged          bool
 	Sort             string
 	Sorts            []string
+	SearchFallback   *SearchFallbackInfo
 }
 
 type BookQuery struct {
@@ -195,6 +196,7 @@ type BookQuery struct {
 	Offset             int // Explicit positive row offset for series detail pagination.
 	Sort               string
 	Sorts              []string
+	SearchFallback     *SearchFallbackInfo
 }
 
 func (s *Store) largeUnpagedThreshold() int64 {

@@ -38,7 +38,7 @@ var cloudMetadataPrefixes = [...]netip.Prefix{
 	netip.MustParsePrefix("fe80::/10"),          // IPv6 link-local
 	netip.MustParsePrefix("100.100.100.200/32"), // Alibaba Cloud IMDS (inside CGNAT)
 	netip.MustParsePrefix("fd00:ec2::254/128"),  // AWS IMDSv2 IPv6 (inside ULA)
-	netip.MustParsePrefix("::ffff:0:0/96"),      // RFC 2765 IPv4-translated prefix
+	netip.MustParsePrefix("::ffff:0:0:0/96"),    // RFC 2765 IPv4-translated prefix
 }
 
 // WithAllowPrivateLAN permits admin-configured private LAN ranges (RFC 1918,
@@ -522,9 +522,15 @@ func validatePinnedTargetURL(u *url.URL, allowPrivateLAN, allowLoopback bool) er
 	if rawHost == "" {
 		return ErrInvalidURL
 	}
+	if strings.Contains(u.Host, "%") || strings.Contains(rawHost, "%") {
+		return fmt.Errorf("%w: scoped IPv6 address with zone identifier is not allowed", ErrSSRFBlocked)
+	}
 	host := strings.TrimSuffix(strings.ToLower(rawHost), ".")
 	if host == "" {
 		return ErrInvalidURL
+	}
+	if strings.HasSuffix(host, ".") {
+		return fmt.Errorf("%w: malformed trailing dot host %q", ErrSSRFBlocked, host)
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
 		if addr.Is4In6() {
@@ -560,6 +566,12 @@ func makePinnedDialContext(
 		host = strings.TrimSuffix(strings.TrimSpace(strings.ToLower(host)), ".")
 		if host == "" {
 			return nil, fmt.Errorf("%w: empty host", ErrSSRFBlocked)
+		}
+		if strings.Contains(host, "%") {
+			return nil, fmt.Errorf("%w: scoped IPv6 address with zone identifier is not allowed", ErrSSRFBlocked)
+		}
+		if strings.HasSuffix(host, ".") {
+			return nil, fmt.Errorf("%w: malformed trailing dot host %q", ErrSSRFBlocked, host)
 		}
 		if !isAllASCIIDigits(port) {
 			return nil, fmt.Errorf("%w: invalid port %q", ErrSSRFBlocked, port)

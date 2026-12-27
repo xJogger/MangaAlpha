@@ -973,7 +973,11 @@ func (s *Server) komgaClaimCreate(w http.ResponseWriter, r *http.Request) {
 			Email    string `json:"email"`
 			Password string `json:"password"`
 		}
-		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body)
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
+			if writeMaxBytesError(w, err) {
+				return
+			}
+		}
 		username = strings.TrimSpace(body.Username)
 		if username == "" {
 			username = strings.TrimSpace(body.Email)
@@ -1045,6 +1049,9 @@ func (s *Server) komgaPatchMyPassword(w http.ResponseWriter, r *http.Request) {
 		Password        string `json:"password"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		if writeMaxBytesError(w, err) {
+			return
+		}
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
@@ -1124,6 +1131,9 @@ func (s *Server) komgaCreateMyAPIKey(w http.ResponseWriter, r *http.Request) {
 		Comment string `json:"comment"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		if writeMaxBytesError(w, err) {
+			return
+		}
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}

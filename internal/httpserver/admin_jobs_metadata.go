@@ -950,6 +950,9 @@ func (s *Server) postBookEPUBMode(w http.ResponseWriter, r *http.Request) {
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&req); err != nil {
+		if writeMaxBytesError(w, err) {
+			return
+		}
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", "Invalid request body.")
 		return
 	}
@@ -1215,7 +1218,11 @@ func (s *Server) startBangumiArchiveUpdate(w http.ResponseWriter, r *http.Reques
 		AllowCellular bool `json:"allowCellular"`
 	}
 	if r != nil && r.Body != nil {
-		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req)
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			if writeMaxBytesError(w, err) {
+				return
+			}
+		}
 	}
 	st, err := s.bangumi.StartArchiveDownload(offlineDownloadContext(r, req.AllowCellular), req.Force)
 	if errors.Is(err, netguard.ErrCellularConfirmRequired) {

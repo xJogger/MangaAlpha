@@ -142,6 +142,9 @@ func (r *pdfRenderer) document(reader *pdfReader, use func(pdfium.Pdfium, refere
 		if errors.Is(err, pdfiumerrors.ErrPassword) {
 			return ErrEncryptedPDF
 		}
+		if err := reader.ctx.Err(); err != nil {
+			return err
+		}
 		if err := r.ctx.Err(); err != nil {
 			return err
 		}
@@ -151,6 +154,14 @@ func (r *pdfRenderer) document(reader *pdfReader, use func(pdfium.Pdfium, refere
 	err = use(instance, doc.Document)
 	if reader.err != nil {
 		return reader.err
+	}
+	if err != nil {
+		if ctxErr := reader.ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if ctxErr := r.ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 	}
 	return err
 }

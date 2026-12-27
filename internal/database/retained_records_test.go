@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -1102,6 +1103,683 @@ func TestRetainedRecordsDeleteNotFound(t *testing.T) {
 		t.Fatalf("RestoreRetainedRecord(missing) = %v, want ErrRetainedRecordNotFound", err)
 	}
 	if _, err := store.SeriesByID(ctx, "missing"); err != sql.ErrNoRows {
-		t.Fatalf("sanity check SeriesByID(missing) = %v", err)
+		t.Fatalf("sanity check SeriesByID(missing) = %v, want sql.ErrNoRows", err)
+	}
+}
+
+func TestRetainedRestoreCH21SmartCustomTitlePreservation(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := openR1AStore(t)
+
+	// 0. Helper unit boundary assertions: known archive extensions vs meaningful dots.
+	if got := stripKnownArchiveStem("  Dr. Stone  "); got != "Dr. Stone" {
+		t.Fatalf("stripKnownArchiveStem(Dr. Stone) = %q, want %q", got, "Dr. Stone")
+	}
+	if got := stripKnownArchiveStem("Book 01.kepub.epub"); got != "Book 01" {
+		t.Fatalf("stripKnownArchiveStem(.kepub.epub) = %q, want %q", got, "Book 01")
+	}
+	if got := stripKnownArchiveStem("Vol.01.cbz"); got != "Vol.01" {
+		t.Fatalf("stripKnownArchiveStem(Vol.01.cbz) = %q, want %q", got, "Vol.01")
+	}
+	if isCustomRetainedTitle("  Vol.01  ", "Vol.01.cbz") {
+		t.Fatal("expected title matching filename stem (ignoring ext/whitespace) NOT to be custom")
+	}
+	if isCustomRetainedTitle("Dr. Stone", "Dr. Stone") {
+		t.Fatal("expected series title matching folder name with dot NOT to be custom")
+	}
+	if !isCustomRetainedTitle("石纪元", "Dr. Stone") {
+		t.Fatal("expected distinct series title to be recognized as custom")
+	}
+	if !isCustomRetainedTitle("第一卷 序章", "Vol.01.cbz") {
+		t.Fatal("expected distinct book title to be recognized as custom")
+	}
+	if isCustomRetainedTitle("", "Vol.01.cbz") {
+		t.Fatal("expected empty title NOT to be custom")
+	}
+
+	if err := store.UpsertLibrary(ctx, Library{ID: "lib-ch21-old", Name: "CH21Old", RootCID: "r-ch21-old", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertLibrary(ctx, Library{ID: "lib-ch21-new", Name: "CH21New", RootCID: "r-ch21-new", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: Unlocked custom title ONLY (no locks, no progress, match_origin='auto')
+	// must be captured via CommitLibraryScan and smart-preserved on restore.
+	seedRetainedTestSeries(t, store, "lib-ch21-old", "s-custom-auto", "RawFolderA", "b-custom-auto", "raw_01.cbz", 1001)
+	r1aExec(t, store, `
+INSERT INTO series_metadata(series_id, title, title_lock, title_sort, title_sort_lock, match_origin, updated_at)
+VALUES('s-custom-auto', '自定义刮削主标题', 0, '自定义刮削主标题', 0, 'auto', '2026-04-01T10:00:00Z')`)
+	r1aExec(t, store, `
+INSERT INTO book_metadata(book_id, title, title_lock, match_origin, updated_at)
+VALUES('b-custom-auto', '第一卷：特别篇', 0, 'auto', '2026-04-01T10:00:00Z')`)
+
+	// Case 1b: Pure default title (old_title == old_filename_stem, unlocked, auto) must NOT create retained records.
+	seedRetainedTestSeries(t, store, "lib-ch21-old", "s-default-auto", "Dr. Stone", "b-default-auto", "Dr. Stone Vol.01.cbz", 1002)
+	r1aExec(t, store, `
+INSERT INTO series_metadata(series_id, title, title_lock, match_origin, updated_at)
+VALUES('s-default-auto', '  Dr. Stone  ', 0, 'auto', '2026-04-01T10:00:00Z')`)
+	r1aExec(t, store, `
+INSERT INTO book_metadata(book_id, title, title_lock, match_origin, updated_at)
+VALUES('b-default-auto', 'Dr. Stone Vol.01', 0, 'auto', '2026-04-01T10:00:00Z')`)
+
+	// Case 2: Unlocked default title (old_title == old_filename_stem) + OTHER locked/manual fields ->
+	// must be captured, and on restore must restore summary WITHOUT overwriting new folder/filename title.
+	seedRetainedTestSeries(t, store, "lib-ch21-old", "s-default-manual", "OldFolderB", "b-default-manual", "OldVol 01.kepub.epub", 1003)
+	r1aExec(t, store, `
+INSERT INTO series_metadata(series_id, title, title_lock, summary, summary_lock, match_origin, updated_at)
+VALUES('s-default-manual', 'OldFolderB', 0, '手工简介B', 1, 'manual', '2026-04-01T10:00:00Z')`)
+	r1aExec(t, store, `
+INSERT INTO book_metadata(book_id, title, title_lock, summary, summary_lock, match_origin, updated_at)
+VALUES('b-default-manual', '  OldVol 01  ', 0, '单册手工简介B', 1, 'manual', '2026-04-01T10:00:00Z')`)
+
+	// Case 3: Locked title even when old_title == old_filename_stem ->
+	// explicit title_lock has highest priority and MUST overwrite renamed live target.
+	seedRetainedTestSeries(t, store, "lib-ch21-old", "s-locked-same", "LockedFolderC", "b-locked-same", "LockedVol01.cbz", 1004)
+	r1aExec(t, store, `
+INSERT INTO series_metadata(series_id, title, title_lock, match_origin, updated_at)
+VALUES('s-locked-same', 'LockedFolderC', 1, 'manual', '2026-04-01T10:00:00Z')`)
+	r1aExec(t, store, `
+INSERT INTO book_metadata(book_id, title, title_lock, match_origin, updated_at)
+VALUES('b-locked-same', 'LockedVol01', 1, 'manual', '2026-04-01T10:00:00Z')`)
+
+	// CommitLibraryScan deletes all four series/books above (keeping only a sentinel series).
+	now := FormatBatchMillis(time.Date(2026, 4, 2, 10, 0, 0, 0, time.UTC))
+	r1aExec(t, store, `INSERT INTO scan_runs(id,library_id,status,trigger_type,created_at,started_at) VALUES('run-ch21','lib-ch21-old','running','manual',?,?)`, now, now)
+	r1aExec(t, store, `INSERT INTO scan_series_staging(run_id,id,library_id,cid,name,relative_path,one_shot,created_at,updated_at) VALUES('run-ch21','s-ch21-keep','lib-ch21-old','cid-ch21-keep','Keep','CH21Old/Keep',0,?,?)`, now, now)
+	r1aExec(t, store, `INSERT INTO scan_books_staging(run_id,id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,number_sort,created_at,updated_at) VALUES('run-ch21','b-ch21-keep','s-ch21-keep','lib-ch21-old','fid-ch21-keep','cid-ch21-keep','Keep.cbz',100,'pc-k','',1,?,?)`, now, now)
+	if err := store.CommitLibraryScan(ctx, "lib-ch21-old", "run-ch21"); err != nil {
+		t.Fatalf("CommitLibraryScan: %v", err)
+	}
+
+	list, err := store.ListRetainedRecords(ctx, "", 0, 50)
+	if err != nil {
+		t.Fatalf("ListRetainedRecords: %v", err)
+	}
+	recByOrig := make(map[string]RetainedRecordSummary, len(list.Items))
+	for _, it := range list.Items {
+		origID := it.Record.OrigSeriesID
+		if it.Record.RecordKind == RetainedKindBook {
+			origID = it.Record.OrigBookID
+		}
+		key := it.Record.RecordKind + ":" + origID
+		recByOrig[key] = it
+	}
+	// Case 1b blank default-title rows must NOT be retained.
+	if _, found := recByOrig["series:s-default-auto"]; found {
+		t.Fatal("default-title unlocked auto series should NOT be retained")
+	}
+	if _, found := recByOrig["book:b-default-auto"]; found {
+		t.Fatal("default-title unlocked auto book should NOT be retained")
+	}
+	for _, wantKey := range []string{
+		"series:s-custom-auto", "book:b-custom-auto",
+		"series:s-default-manual", "book:b-default-manual",
+		"series:s-locked-same", "book:b-locked-same",
+	} {
+		if _, ok := recByOrig[wantKey]; !ok {
+			t.Fatalf("expected retained record %q, got keys=%v", wantKey, recByOrig)
+		}
+	}
+
+	// Seed renamed live targets in lib-ch21-new.
+	seedRetainedTestSeries(t, store, "lib-ch21-new", "s-new-1", "RenamedFolderA", "b-new-1", "renamed_01.cbz", 1001)
+	seedRetainedTestSeries(t, store, "lib-ch21-new", "s-new-2", "RenamedFolderB", "b-new-2", "RenamedVol 01.kepub.epub", 1003)
+	seedRetainedTestSeries(t, store, "lib-ch21-new", "s-new-3", "RenamedFolderC", "b-new-3", "RenamedVol01.cbz", 1004)
+	// Case 4: Live target with explicit title_lock=1 must NOT be overwritten by unlocked retained custom title.
+	seedRetainedTestSeries(t, store, "lib-ch21-new", "s-new-locked-live", "LiveLockedFolder", "b-new-locked-live", "live_locked_01.cbz", 1005)
+	r1aExec(t, store, `
+INSERT INTO series_metadata(series_id, title, title_lock, match_origin, updated_at)
+VALUES('s-new-locked-live', '当前库已锁定系列名', 1, 'manual', '2026-04-02T10:00:00Z')`)
+	r1aExec(t, store, `
+INSERT INTO book_metadata(book_id, title, title_lock, match_origin, updated_at)
+VALUES('b-new-locked-live', '当前库已锁定单册名', 1, 'manual', '2026-04-02T10:00:00Z')`)
+
+	// Restore Case 1 (unlocked custom title -> smart preserved, remains unlocked).
+	if _, err := store.RestoreRetainedRecord(ctx, recByOrig["series:s-custom-auto"].Record.ID, "s-new-1"); err != nil {
+		t.Fatalf("restore s-custom-auto: %v", err)
+	}
+	if _, err := store.RestoreRetainedRecord(ctx, recByOrig["book:b-custom-auto"].Record.ID, "b-new-1"); err != nil {
+		t.Fatalf("restore b-custom-auto: %v", err)
+	}
+	s1, err := store.SeriesByID(ctx, "s-new-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sm1, err := store.SeriesMetadataByID(ctx, s1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sm1.Title != "自定义刮削主标题" || sm1.TitleLock {
+		t.Fatalf("Case 1 series = (%q, lock=%v), want (%q, lock=false)", sm1.Title, sm1.TitleLock, "自定义刮削主标题")
+	}
+	bm1, ok1, err := store.BookMetadataByID(ctx, "b-new-1")
+	if err != nil || !ok1 {
+		t.Fatalf("Case 1 BookMetadataByID: ok=%v err=%v", ok1, err)
+	}
+	if bm1.Title != "第一卷：特别篇" || bm1.TitleLock {
+		t.Fatalf("Case 1 book = (%q, lock=%v), want (%q, lock=false)", bm1.Title, bm1.TitleLock, "第一卷：特别篇")
+	}
+
+	// Restore Case 2 (unlocked default title -> follows new folder/filename; summary still restored).
+	if _, err := store.RestoreRetainedRecord(ctx, recByOrig["series:s-default-manual"].Record.ID, "s-new-2"); err != nil {
+		t.Fatalf("restore s-default-manual: %v", err)
+	}
+	if _, err := store.RestoreRetainedRecord(ctx, recByOrig["book:b-default-manual"].Record.ID, "b-new-2"); err != nil {
+		t.Fatalf("restore b-default-manual: %v", err)
+	}
+	s2, err := store.SeriesByID(ctx, "s-new-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sm2, err := store.SeriesMetadataByID(ctx, s2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sm2.Title != "RenamedFolderB" || sm2.TitleLock || sm2.Summary != "手工简介B" || !sm2.SummaryLock {
+		t.Fatalf("Case 2 series = (title=%q lock=%v summary=%q slock=%v), want title=RenamedFolderB lock=false summary=手工简介B slock=true",
+			sm2.Title, sm2.TitleLock, sm2.Summary, sm2.SummaryLock)
+	}
+	bm2, ok2, err := store.BookMetadataByID(ctx, "b-new-2")
+	if err != nil || !ok2 {
+		t.Fatalf("Case 2 BookMetadataByID: ok=%v err=%v", ok2, err)
+	}
+	if bm2.Title != "" || bm2.TitleLock || bm2.Summary != "单册手工简介B" || !bm2.SummaryLock {
+		t.Fatalf("Case 2 book = (title=%q lock=%v summary=%q slock=%v), want empty title (follows new filename) + summary restored",
+			bm2.Title, bm2.TitleLock, bm2.Summary, bm2.SummaryLock)
+	}
+
+	// Restore Case 3 (locked title even when old_title == old_filename_stem -> highest priority).
+	if _, err := store.RestoreRetainedRecord(ctx, recByOrig["series:s-locked-same"].Record.ID, "s-new-3"); err != nil {
+		t.Fatalf("restore s-locked-same: %v", err)
+	}
+	if _, err := store.RestoreRetainedRecord(ctx, recByOrig["book:b-locked-same"].Record.ID, "b-new-3"); err != nil {
+		t.Fatalf("restore b-locked-same: %v", err)
+	}
+	s3, err := store.SeriesByID(ctx, "s-new-3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sm3, err := store.SeriesMetadataByID(ctx, s3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sm3.Title != "LockedFolderC" || !sm3.TitleLock {
+		t.Fatalf("Case 3 series = (%q, lock=%v), want (%q, lock=true)", sm3.Title, sm3.TitleLock, "LockedFolderC")
+	}
+	bm3, ok3, err := store.BookMetadataByID(ctx, "b-new-3")
+	if err != nil || !ok3 {
+		t.Fatalf("Case 3 BookMetadataByID: ok=%v err=%v", ok3, err)
+	}
+	if bm3.Title != "LockedVol01" || !bm3.TitleLock {
+		t.Fatalf("Case 3 book = (%q, lock=%v), want (%q, lock=true)", bm3.Title, bm3.TitleLock, "LockedVol01")
+	}
+
+	// Restore Case 4: delete a fresh unlocked custom-title pair via DeleteLibrary and restore onto live-locked target.
+	if err := store.UpsertLibrary(ctx, Library{ID: "lib-ch21-del", Name: "CH21Del", RootCID: "r-ch21-del", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	seedRetainedTestSeries(t, store, "lib-ch21-del", "s-del-custom", "DelFolderD", "b-del-custom", "del_01.cbz", 1005)
+	r1aExec(t, store, `
+INSERT INTO series_metadata(series_id, title, title_lock, match_origin, updated_at)
+VALUES('s-del-custom', '被删旧自定义系列名', 0, 'auto', '2026-04-01T10:00:00Z')`)
+	r1aExec(t, store, `
+INSERT INTO book_metadata(book_id, title, title_lock, match_origin, updated_at)
+VALUES('b-del-custom', '被删旧自定义单册名', 0, 'auto', '2026-04-01T10:00:00Z')`)
+	if err := store.DeleteLibrary(ctx, "lib-ch21-del"); err != nil {
+		t.Fatalf("DeleteLibrary(lib-ch21-del): %v", err)
+	}
+	listAfterDel, err := store.ListRetainedRecords(ctx, "", 0, 50)
+	if err != nil {
+		t.Fatalf("ListRetainedRecords(after del): %v", err)
+	}
+	var delSeriesRecID, delBookRecID string
+	for _, it := range listAfterDel.Items {
+		if it.Record.RecordKind == RetainedKindSeries && it.Record.OrigSeriesID == "s-del-custom" {
+			delSeriesRecID = it.Record.ID
+		}
+		if it.Record.RecordKind == RetainedKindBook && it.Record.OrigBookID == "b-del-custom" {
+			delBookRecID = it.Record.ID
+		}
+	}
+	if delSeriesRecID == "" || delBookRecID == "" {
+		t.Fatalf("expected DeleteLibrary to retain unlocked custom titles: series=%q book=%q", delSeriesRecID, delBookRecID)
+	}
+	if _, err := store.RestoreRetainedRecord(ctx, delSeriesRecID, "s-new-locked-live"); err != nil {
+		t.Fatalf("restore onto locked series: %v", err)
+	}
+	if _, err := store.RestoreRetainedRecord(ctx, delBookRecID, "b-new-locked-live"); err != nil {
+		t.Fatalf("restore onto locked book: %v", err)
+	}
+	sLive, err := store.SeriesByID(ctx, "s-new-locked-live")
+	if err != nil {
+		t.Fatal(err)
+	}
+	smLive, err := store.SeriesMetadataByID(ctx, sLive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if smLive.Title != "当前库已锁定系列名" || !smLive.TitleLock {
+		t.Fatalf("Case 4 live locked series overwritten: (%q, lock=%v)", smLive.Title, smLive.TitleLock)
+	}
+	bmLive, okLive, err := store.BookMetadataByID(ctx, "b-new-locked-live")
+	if err != nil || !okLive {
+		t.Fatalf("Case 4 BookMetadataByID: ok=%v err=%v", okLive, err)
+	}
+	if bmLive.Title != "当前库已锁定单册名" || !bmLive.TitleLock {
+		t.Fatalf("Case 4 live locked book overwritten: (%q, lock=%v)", bmLive.Title, bmLive.TitleLock)
+	}
+}
+
+func TestRetainedRestoreR1P2_1_AllDstLocksAndMergedOrigFileName(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := openR1AStore(t)
+
+	// Part 1: Every locked field on live SeriesMetadata & BookMetadata MUST be
+	// strictly protected even when the retained snapshot ALSO has src.*Lock=true
+	// and match_origin='manual'.
+	t.Run("LiveDstLocksNeverOverwrittenEvenByLockedRetainedSnapshot", func(t *testing.T) {
+		ageLive := 15
+		ageRet := 18
+		totalLive := 12
+		totalRet := 99
+		epRet := 120
+		dstSeries := SeriesMetadata{
+			SeriesID:            "s-live",
+			Status:              "ONGOING",
+			StatusLock:          true,
+			Title:               "LiveLockedTitle",
+			TitleLock:           true,
+			TitleSort:           "LiveLockedSort",
+			TitleSortLock:       true,
+			Summary:             "LiveLockedSummary",
+			SummaryLock:         true,
+			ReadingDirection:    "RIGHT_TO_LEFT",
+			ReadingDirLock:      true,
+			Publisher:           "LiveLockedPub",
+			PublisherLock:       true,
+			AgeRating:           &ageLive,
+			AgeRatingLock:       true,
+			Language:            "zh-CN",
+			LanguageLock:        true,
+			TotalBookCount:      &totalLive,
+			TotalBookCountLock:  true,
+			ReleaseDate:         "2020-01-01",
+			ReleaseDateLock:     true,
+			Genres:              []string{"LiveGenre"},
+			GenresLock:          true,
+			Tags:                []string{"LiveTag"},
+			TagsLock:            true,
+			Authors:             []Author{{Name: "LiveAuthor", Role: "writer"}},
+			AuthorsLock:         true,
+			AlternateTitles:     []AlternateTitle{{Label: "live", Title: "LiveAlt"}},
+			AlternateTitlesLock: true,
+			Links:               []WebLink{{Label: "live", URL: "https://example.test/live"}},
+			LinksLock:           true,
+			SharingLabels:       []string{"LiveShare"},
+			SharingLabelsLock:   true,
+			IsNSFW:              false,
+			NSFWLock:            true,
+		}
+		srcSeries := &RetainedSeriesMetaSnapshot{
+			MatchOrigin:         "manual",
+			Status:              "ENDED",
+			StatusLock:          true,
+			Title:               "RetainedTitle",
+			TitleLock:           true,
+			TitleSort:           "RetainedSort",
+			TitleSortLock:       true,
+			Summary:             "RetainedSummary",
+			SummaryLock:         true,
+			ReadingDirection:    "LEFT_TO_RIGHT",
+			ReadingDirLock:      true,
+			Publisher:           "RetainedPub",
+			PublisherLock:       true,
+			AgeRating:           &ageRet,
+			AgeRatingLock:       true,
+			Language:            "ja",
+			LanguageLock:        true,
+			TotalBookCount:      &totalRet,
+			TotalEpisodeCount:   &epRet,
+			TotalBookCountLock:  true,
+			ReleaseDate:         "1999-12-31",
+			ReleaseDateLock:     true,
+			Genres:              []string{"RetGenre"},
+			GenresLock:          true,
+			Tags:                []string{"RetTag"},
+			TagsLock:            true,
+			Authors:             []Author{{Name: "RetAuthor", Role: "writer"}},
+			AuthorsLock:         true,
+			AlternateTitles:     []AlternateTitle{{Label: "ret", Title: "RetAlt"}},
+			AlternateTitlesLock: true,
+			Links:               []WebLink{{Label: "ret", URL: "https://example.test/ret"}},
+			LinksLock:           true,
+			SharingLabels:       []string{"RetShare"},
+			SharingLabelsLock:   true,
+			IsNSFW:              true,
+			NSFWLock:            true,
+		}
+		applyRetainedSeriesMeta(&dstSeries, srcSeries, "LiveSeries", "OldSeries")
+
+		if dstSeries.Status != "ONGOING" || dstSeries.Title != "LiveLockedTitle" || dstSeries.TitleSort != "LiveLockedSort" ||
+			dstSeries.Summary != "LiveLockedSummary" || dstSeries.ReadingDirection != "RIGHT_TO_LEFT" ||
+			dstSeries.Publisher != "LiveLockedPub" || dstSeries.AgeRating == nil || *dstSeries.AgeRating != 15 ||
+			dstSeries.Language != "zh-CN" || dstSeries.TotalBookCount == nil || *dstSeries.TotalBookCount != 12 ||
+			dstSeries.TotalEpisodeCount != nil || dstSeries.ReleaseDate != "2020-01-01" ||
+			len(dstSeries.Genres) != 1 || dstSeries.Genres[0] != "LiveGenre" ||
+			len(dstSeries.Tags) != 1 || dstSeries.Tags[0] != "LiveTag" ||
+			len(dstSeries.Authors) != 1 || dstSeries.Authors[0].Name != "LiveAuthor" ||
+			len(dstSeries.AlternateTitles) != 1 || dstSeries.AlternateTitles[0].Title != "LiveAlt" ||
+			len(dstSeries.Links) != 1 || dstSeries.Links[0].Label != "live" ||
+			len(dstSeries.SharingLabels) != 1 || dstSeries.SharingLabels[0] != "LiveShare" ||
+			dstSeries.IsNSFW {
+			t.Fatalf("live locked series fields were overwritten: %+v", dstSeries)
+		}
+
+		numLive := 2.0
+		numRet := 9.0
+		dstBook := BookMetadata{
+			BookID:          "b-live",
+			Title:           "LiveLockedBook",
+			TitleLock:       true,
+			Summary:         "LiveBookSummary",
+			SummaryLock:     true,
+			Number:          "2",
+			NumberLock:      true,
+			NumberSort:      &numLive,
+			NumberSortLock:  true,
+			ReleaseDate:     "2021-05-01",
+			ReleaseDateLock: true,
+			ISBN:            "9780000000001",
+			ISBNLock:        true,
+			Authors:         []Author{{Name: "LiveBookAuthor", Role: "writer"}},
+			AuthorsLock:     true,
+			Tags:            []string{"LiveBookTag"},
+			TagsLock:        true,
+			Links:           []Link{{Label: "live", URL: "https://example.test/book-live"}},
+			LinksLock:       true,
+		}
+		srcBook := &RetainedBookMetaSnapshot{
+			MatchOrigin:     "manual",
+			Title:           "RetBookTitle",
+			TitleLock:       true,
+			Summary:         "RetBookSummary",
+			SummaryLock:     true,
+			Number:          "9",
+			NumberLock:      true,
+			NumberSort:      &numRet,
+			NumberSortLock:  true,
+			ReleaseDate:     "1998-01-01",
+			ReleaseDateLock: true,
+			ISBN:            "9789999999999",
+			ISBNLock:        true,
+			Authors:         []Author{{Name: "RetBookAuthor", Role: "writer"}},
+			AuthorsLock:     true,
+			Tags:            []string{"RetBookTag"},
+			TagsLock:        true,
+			Links:           []Link{{Label: "ret", URL: "https://example.test/book-ret"}},
+			LinksLock:       true,
+			ExplicitEmpty:   bookTitleOverride | bookSummaryOverride | bookNumberOverride | bookReleaseDateOverride | bookISBNOverride | bookAuthorsOverride | bookTagsOverride | bookLinksOverride,
+		}
+		applyRetainedBookMeta(&dstBook, srcBook, "OldVol.cbz")
+
+		if dstBook.Title != "LiveLockedBook" || dstBook.Summary != "LiveBookSummary" ||
+			dstBook.Number != "2" || dstBook.NumberSort == nil || *dstBook.NumberSort != 2.0 ||
+			dstBook.ReleaseDate != "2021-05-01" || dstBook.ISBN != "9780000000001" ||
+			len(dstBook.Authors) != 1 || dstBook.Authors[0].Name != "LiveBookAuthor" ||
+			len(dstBook.Tags) != 1 || dstBook.Tags[0] != "LiveBookTag" ||
+			len(dstBook.Links) != 1 || dstBook.Links[0].Label != "live" ||
+			dstBook.explicitEmpty != 0 {
+			t.Fatalf("live locked book fields were overwritten: %+v", dstBook)
+		}
+	})
+
+	// Part 2: Merging a second progress-only deletion with a renamed OrigFileName
+	// must NOT cause the first deletion's default title to be misclassified as custom.
+	t.Run("MergedProgressChangesOrigFileNameDoesNotMisclassifyDefaultTitle", func(t *testing.T) {
+		for _, libID := range []string{"lib-merge-1", "lib-merge-2", "lib-merge-live"} {
+			if err := store.UpsertLibrary(ctx, Library{ID: libID, Name: libID, RootCID: "r-" + libID, Enabled: true}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Deletion 1: default title "OrigVol 01" (unlocked) + locked summary + bgm_subject_id=880001.
+		seedRetainedTestSeries(t, store, "lib-merge-1", "s-m1", "MergeSeries", "b-m1", "OrigVol 01.cbz", 2001)
+		r1aExec(t, store, `
+INSERT INTO series_metadata(series_id, title, bgm_subject_id, updated_at)
+VALUES('s-m1', 'MergeSeries', 880000, '2026-04-01T10:00:00Z')`)
+		r1aExec(t, store, `
+INSERT INTO book_metadata(book_id, title, title_lock, summary, summary_lock, bgm_subject_id, match_origin, updated_at)
+VALUES('b-m1', 'OrigVol 01', 0, '保留手工简介', 1, 880001, 'manual', '2026-04-01T10:00:00Z')`)
+		if err := store.DeleteLibrary(ctx, "lib-merge-1"); err != nil {
+			t.Fatalf("DeleteLibrary(lib-merge-1): %v", err)
+		}
+
+		// Deletion 2: same book (same parent bgm_subject_id + book bgm_subject_id=880001) with
+		// RENAMED filename "RenamedCopy 01.cbz" and progress-only (no manual book_metadata).
+		seedRetainedTestSeries(t, store, "lib-merge-2", "s-m2", "MergeSeries", "b-m2", "RenamedCopy 01.cbz", 2002)
+		r1aExec(t, store, `
+INSERT INTO series_metadata(series_id, title, bgm_subject_id, updated_at)
+VALUES('s-m2', 'MergeSeries', 880000, '2026-04-02T10:00:00Z')`)
+		r1aExec(t, store, `
+INSERT INTO book_metadata(book_id, bgm_subject_id, updated_at)
+VALUES('b-m2', 880001, '2026-04-02T10:00:00Z')`)
+		r1aExec(t, store, `
+INSERT INTO book_read_progress(user_id, book_id, series_id, completed, page, updated_at)
+VALUES('admin', 'b-m2', 's-m2', 0, 12, '2026-04-02T10:00:00Z')`)
+		if err := store.DeleteLibrary(ctx, "lib-merge-2"); err != nil {
+			t.Fatalf("DeleteLibrary(lib-merge-2): %v", err)
+		}
+
+		list, err := store.ListRetainedRecords(ctx, "", 0, 50)
+		if err != nil {
+			t.Fatalf("ListRetainedRecords: %v", err)
+		}
+		var mergedBook RetainedRecordSummary
+		foundMerged := false
+		for _, it := range list.Items {
+			if it.Record.RecordKind == RetainedKindBook && it.Record.BgmSubjectID == 880001 {
+				mergedBook = it
+				foundMerged = true
+				break
+			}
+		}
+		if !foundMerged {
+			t.Fatalf("expected merged book retained record for bgm_subject_id=880001, got %+v", list.Items)
+		}
+		if mergedBook.Record.OrigFileName != "RenamedCopy 01.cbz" {
+			t.Fatalf("merged rec.OrigFileName = %q, want RenamedCopy 01.cbz", mergedBook.Record.OrigFileName)
+		}
+		if mergedBook.Payload.BookMeta == nil || mergedBook.Payload.BookMeta.OrigFileName != "OrigVol 01.cbz" {
+			t.Fatalf("BookMeta.OrigFileName = %+v, want OrigVol 01.cbz", mergedBook.Payload.BookMeta)
+		}
+
+		// Restore onto live book with yet another filename "FinalLive 01.cbz".
+		seedRetainedTestSeries(t, store, "lib-merge-live", "s-live-m", "MergeSeries", "b-live-m", "FinalLive 01.cbz", 2003)
+		if _, err := store.RestoreRetainedRecord(ctx, mergedBook.Record.ID, "b-live-m"); err != nil {
+			t.Fatalf("RestoreRetainedRecord(mergedBook): %v", err)
+		}
+		bm, ok, err := store.BookMetadataByID(ctx, "b-live-m")
+		if err != nil || !ok {
+			t.Fatalf("BookMetadataByID(b-live-m): ok=%v err=%v", ok, err)
+		}
+		if bm.Title != "" || bm.TitleLock {
+			t.Fatalf("old default title misclassified as custom after merge: title=%q lock=%v, want empty (follows FinalLive 01.cbz)", bm.Title, bm.TitleLock)
+		}
+		if bm.Summary != "保留手工简介" || !bm.SummaryLock {
+			t.Fatalf("locked summary not restored: summary=%q lock=%v", bm.Summary, bm.SummaryLock)
+		}
+		var page int
+		if err := store.DB().QueryRowContext(ctx, `SELECT page FROM book_read_progress WHERE user_id='admin' AND book_id='b-live-m'`).Scan(&page); err != nil || page != 12 {
+			t.Fatalf("merged progress page = %d err=%v, want 12", page, err)
+		}
+	})
+}
+
+func TestRetainedRestoreAutoScrapedNSFWPreservesFlagOriginAndHidesFromChild(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := openR1AStore(t)
+
+	if err := store.UpsertLibrary(ctx, Library{ID: "lib-r18-old", Name: "R18Old", RootCID: "r-r18-old", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	// Seed an auto-scraped R18 series (match_origin='auto', is_nsfw=1, nsfw_lock=0) whose
+	// scraped title differs from its folder name so CH-21 custom-title capture retains it.
+	seedRetainedTestSeries(t, store, "lib-r18-old", "s-r18-old", "秘密漫畫", "b-r18-old", "秘密漫畫 01.cbz", 4096)
+	r1aExec(t, store, `
+INSERT INTO series_metadata(series_id,bgm_subject_id,title,title_lock,is_nsfw,nsfw_lock,match_origin,scrape_status,scrape_confidence,updated_at)
+VALUES('s-r18-old', 551818, '秘密漫画（完整版）', 0, 1, 0, 'auto', 'matched', 0.95, '2026-04-01T10:00:00Z')`)
+	r1aExec(t, store, `
+INSERT INTO book_metadata(book_id,title,title_lock,bgm_subject_id,bgm_is_nsfw,match_origin,updated_at)
+VALUES('b-r18-old', '秘密漫画 第一卷特别版', 0, 551819, 1, 'auto', '2026-04-01T10:00:00Z')`)
+
+	// Also seed an existing manual target test case to prove auto retained restore never clobbers manual bindings.
+	seedRetainedTestSeries(t, store, "lib-r18-old", "s-auto-clash", "自動刮削衝突", "b-auto-clash", "clash01.cbz", 2048)
+	r1aExec(t, store, `
+INSERT INTO series_metadata(series_id,bgm_subject_id,title,title_lock,is_nsfw,nsfw_lock,match_origin,scrape_status,updated_at)
+VALUES('s-auto-clash', 771818, '自动刮削冲突（刮削名）', 0, 1, 0, 'auto', 'matched', '2026-04-01T10:00:00Z')`)
+
+	// 1. Delete library (retaining user records).
+	if err := store.DeleteLibrary(ctx, "lib-r18-old"); err != nil {
+		t.Fatalf("DeleteLibrary(lib-r18-old): %v", err)
+	}
+
+	// 2. Re-scan into a new library with CJK-renamed folder ("秘密漫畫" -> "秘密漫画").
+	if err := store.UpsertLibrary(ctx, Library{ID: "lib-r18-new", Name: "R18New", RootCID: "r-r18-new", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	seedRetainedTestSeries(t, store, "lib-r18-new", "s-r18-new", "秘密漫画", "b-r18-new", "秘密漫画 01.cbz", 4096)
+	seedRetainedTestSeries(t, store, "lib-r18-new", "s-manual-live", "自动刮削冲突", "b-manual-live", "clash01.cbz", 2048)
+	r1aExec(t, store, `
+INSERT INTO series_metadata(series_id,ext_source_id,ext_entry_id,title,title_lock,is_nsfw,nsfw_lock,match_origin,scrape_status,updated_at)
+VALUES('s-manual-live', 'manual_src', 'manual-entry-1', '手工锁定作品', 1, 0, 1, 'manual', 'matched', '2026-04-02T10:00:00Z')`)
+
+	if err := store.DrainSearchFTSDirty(ctx); err != nil {
+		t.Fatalf("DrainSearchFTSDirty: %v", err)
+	}
+
+	// 3. Batch-restore matched retained records.
+	res, err := store.RestoreMatchedRetainedRecords(ctx)
+	if err != nil {
+		t.Fatalf("RestoreMatchedRetainedRecords: %v", err)
+	}
+	if res.RestoredCount < 2 {
+		t.Fatalf("RestoredCount = %d, want >= 2 (results=%+v)", res.RestoredCount, res.Results)
+	}
+
+	// 4. Restored auto-scraped R18 series MUST keep IsNSFW=true, MatchOrigin="auto", ScrapeStatus=matched.
+	adultCtx := WithUserScope(ctx, UserScope{
+		UserID:       PrimaryAdminUserID,
+		IsAdmin:      true,
+		AllLibraries: true,
+		AllowNSFW:    true,
+		ShowNSFW:     true,
+	})
+	newSeries, err := store.SeriesByID(adultCtx, "s-r18-new")
+	if err != nil {
+		t.Fatalf("SeriesByID(adult, s-r18-new): %v", err)
+	}
+	sm, err := store.SeriesMetadataByID(adultCtx, newSeries)
+	if err != nil {
+		t.Fatalf("SeriesMetadataByID(s-r18-new): %v", err)
+	}
+	if !sm.IsNSFW {
+		t.Fatalf("restored auto-scraped R18 series lost IsNSFW flag: %+v", sm)
+	}
+	if sm.NSFWLock {
+		t.Fatalf("restored unlocked R18 series unexpectedly set NSFWLock=true: %+v", sm)
+	}
+	if sm.BgmSubjectID == nil || *sm.BgmSubjectID != 551818 {
+		t.Fatalf("restored BgmSubjectID = %v, want 551818", sm.BgmSubjectID)
+	}
+	if sm.MatchOrigin != "auto" {
+		t.Fatalf("restored MatchOrigin = %q, want %q", sm.MatchOrigin, "auto")
+	}
+	if sm.ScrapeStatus != ScrapeStatusMatched {
+		t.Fatalf("restored ScrapeStatus = %q, want %q", sm.ScrapeStatus, ScrapeStatusMatched)
+	}
+
+	// 5. Restored R18 series MUST be invisible to UserScope{AllowNSFW: false}, visible to AllowNSFW+ShowNSFW=true.
+	childCtx := WithUserScope(ctx, UserScope{
+		UserID:       "u-child",
+		AllLibraries: true,
+		AllowNSFW:    false,
+		ShowNSFW:     false,
+	})
+	if _, childByIDErr := store.SeriesByID(childCtx, "s-r18-new"); !errors.Is(childByIDErr, sql.ErrNoRows) {
+		t.Fatalf("SeriesByID(child, s-r18-new) err = %v, want sql.ErrNoRows", childByIDErr)
+	}
+	childSeries, childTotal, err := store.SeriesPage(childCtx, SeriesQuery{
+		LibraryIDs: []string{"lib-r18-new"},
+		Size:       50,
+	})
+	if err != nil {
+		t.Fatalf("SeriesPage(child): %v", err)
+	}
+	for _, s := range childSeries {
+		if s.ID == "s-r18-new" {
+			t.Fatalf("R18 series %q leaked to UserScope{AllowNSFW: false} (total=%d)", s.ID, childTotal)
+		}
+	}
+	adultSeries, _, err := store.SeriesPage(adultCtx, SeriesQuery{
+		LibraryIDs: []string{"lib-r18-new"},
+		Size:       50,
+	})
+	if err != nil {
+		t.Fatalf("SeriesPage(adult): %v", err)
+	}
+	foundForAdult := false
+	for _, s := range adultSeries {
+		if s.ID == "s-r18-new" {
+			foundForAdult = true
+		}
+	}
+	if !foundForAdult {
+		t.Fatalf("restored R18 series missing for adult UserScope")
+	}
+
+	// 6. Automatic re-scrape MUST succeed (must NOT fail with ErrMetadataChanged due to empty match_origin).
+	if _, err := store.UpsertSeriesScrapedMetadata(WithAutomaticMetadata(ctx), newSeries, ScrapedMetadata{
+		SubjectID:   551818,
+		Title:       "秘密漫画（自动重刮刷新）",
+		IsNSFW:      true,
+		MatchOrigin: "auto",
+	}); err != nil {
+		t.Fatalf("automatic re-scrape after retained restore failed (wedged match_origin): %v", err)
+	}
+
+	// 7. Sibling book check: auto-scraped book metadata restored onto blank target keeps MatchOrigin="auto"
+	//    so UpsertBookScrapedMetadata(WithAutomaticMetadata) succeeds without ErrMetadataChanged.
+	bm, foundBM, err := store.BookMetadataByID(ctx, "b-r18-new")
+	if err != nil || !foundBM {
+		t.Fatalf("BookMetadataByID(b-r18-new): found=%v err=%v", foundBM, err)
+	}
+	if bm.MatchOrigin != "auto" || !bm.BgmIsNSFW || bm.BgmSubjectID != 551819 {
+		t.Fatalf("restored auto book metadata mismatch: %+v", bm)
+	}
+	if err := store.UpsertBookScrapedMetadata(WithAutomaticMetadata(ctx), "b-r18-new", BookScrapedMetadata{
+		BgmSubjectID: 551819,
+		BgmIsNSFW:    true,
+		Summary:      "自动重刮单册简介",
+		MatchOrigin:  "auto",
+	}); err != nil {
+		t.Fatalf("automatic book re-scrape after retained restore failed: %v", err)
+	}
+
+	// 8. Existing manual binding on a live target MUST NOT be overwritten by an auto-scraped retained record.
+	manualSeries, err := store.SeriesByID(ctx, "s-manual-live")
+	if err != nil {
+		t.Fatalf("SeriesByID(s-manual-live): %v", err)
+	}
+	smManual, err := store.SeriesMetadataByID(ctx, manualSeries)
+	if err != nil {
+		t.Fatalf("SeriesMetadataByID(s-manual-live): %v", err)
+	}
+	if smManual.MatchOrigin != "manual" || smManual.ExtEntryID != "manual-entry-1" ||
+		(smManual.BgmSubjectID != nil && *smManual.BgmSubjectID != 0) || smManual.IsNSFW || !smManual.NSFWLock {
+		t.Fatalf("auto retained restore clobbered existing manual binding: %+v", smManual)
 	}
 }

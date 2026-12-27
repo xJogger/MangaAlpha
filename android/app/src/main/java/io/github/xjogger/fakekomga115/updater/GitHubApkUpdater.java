@@ -24,8 +24,12 @@ import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -72,6 +76,31 @@ public final class GitHubApkUpdater {
     private static volatile String testSignedMirrorBaseUrl;
     private static volatile Map<String, String> testTrustedReleaseKeys;
     private static volatile boolean allowLoopbackDiscoveryForTest;
+    private static volatile FileOps testFileOps;
+    private static final Set<File> PENDING_ORPHAN_TEMPS = new LinkedHashSet<>();
+
+    interface FileOps {
+        File createTempFile(String prefix, String suffix, File dir) throws IOException;
+        boolean renameTo(File src, File dst);
+        boolean delete(File file);
+    }
+
+    private static final FileOps DEFAULT_FILE_OPS = new FileOps() {
+        @Override
+        public File createTempFile(String prefix, String suffix, File dir) throws IOException {
+            return File.createTempFile(prefix, suffix, dir);
+        }
+
+        @Override
+        public boolean renameTo(File src, File dst) {
+            return src.renameTo(dst);
+        }
+
+        @Override
+        public boolean delete(File file) {
+            return file.delete();
+        }
+    };
 
     static final class HttpStatusException extends IOException {
         final int statusCode;
@@ -108,6 +137,16 @@ public final class GitHubApkUpdater {
         }
 
         ChecksumValidationException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    static final class LocalStorageException extends IOException {
+        LocalStorageException(String message) {
+            super(message);
+        }
+
+        LocalStorageException(String message, Throwable cause) {
             super(message, cause);
         }
     }
@@ -168,6 +207,16 @@ public final class GitHubApkUpdater {
         allowLoopbackDiscoveryForTest = allow;
     }
 
+    static void setFileOpsForTest(FileOps ops) {
+        testFileOps = ops;
+    }
+
+    static int pendingOrphanTempCountForTest() {
+        synchronized (PENDING_ORPHAN_TEMPS) {
+            return PENDING_ORPHAN_TEMPS.size();
+        }
+    }
+
     static void resetTestHooks() {
         testClient = null;
         testMirrorLatestUrl = null;
@@ -177,6 +226,47 @@ public final class GitHubApkUpdater {
         testSignedMirrorBaseUrl = null;
         testTrustedReleaseKeys = null;
         allowLoopbackDiscoveryForTest = false;
+        testFileOps = null;
+        synchronized (PENDING_ORPHAN_TEMPS) {
+            PENDING_ORPHAN_TEMPS.clear();
+        }
+    }
+
+    private static FileOps fileOps() {
+        FileOps override = testFileOps;
+        return override != null ? override : DEFAULT_FILE_OPS;
+    }
+
+    private static void safeDeleteTempFile(File file) {
+        if (file == null) return;
+        boolean deleted = false;
+        try {
+            if (!file.exists()) {
+                deleted = true;
+            } else {
+                deleted = fileOps().delete(file) || !file.exists();
+            }
+        } catch (Throwable ignored) {
+            deleted = false;
+        }
+        synchronized (PENDING_ORPHAN_TEMPS) {
+            if (deleted) {
+                PENDING_ORPHAN_TEMPS.remove(file);
+            } else {
+                PENDING_ORPHAN_TEMPS.add(file);
+            }
+        }
+    }
+
+    private static void drainPendingOrphanTemps() {
+        List<File> snapshot;
+        synchronized (PENDING_ORPHAN_TEMPS) {
+            if (PENDING_ORPHAN_TEMPS.isEmpty()) return;
+            snapshot = new ArrayList<>(PENDING_ORPHAN_TEMPS);
+        }
+        for (File orphan : snapshot) {
+            safeDeleteTempFile(orphan);
+        }
     }
 
     /**
@@ -385,7 +475,8 @@ public final class GitHubApkUpdater {
         if (e instanceof UntrustedUpdateUrlException
                 || e instanceof AuthoritativeReleaseRejectionException
                 || e instanceof Ed25519Verifier.VerificationException
-                || e instanceof ChecksumValidationException) {
+                || e instanceof ChecksumValidationException
+                || e instanceof LocalStorageException) {
             return false;
         }
         if (e instanceof HttpStatusException) {
@@ -656,7 +747,9 @@ public final class GitHubApkUpdater {
         if (targetApk == null) {
             targetApk = new File(dir, "mangaalpha-update.apk");
         }
-        // Only sweep stale unrelated APKs older than 6h while preserving targetApk and any active install APK.
+        // Best-effort sweep of previously undeletable temp files and stale unrelated APKs older than 6h
+        // while preserving targetApk and any active install APK.
+        drainPendingOrphanTemps();
         UpdateInstaller.cleanupStaleApks(context, targetApk, UpdateInstaller.DEFAULT_STALE_APK_MAX_AGE_MS);
 
         try {
@@ -812,7 +905,14 @@ public final class GitHubApkUpdater {
             File targetApk,
             Progress progress
     ) throws Exception {
-        File tmp = File.createTempFile("mangaalpha-update-", ".part", dir);
+        FileOps ops = fileOps();
+        File tmp;
+        try {
+            tmp = ops.createTempFile("mangaalpha-update-", ".part", dir);
+        } catch (IOException e) {
+            throw new LocalStorageException("无法创建更新临时文件", e);
+        }
+        File fallbackApk = null;
         boolean moved = false;
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
@@ -821,7 +921,7 @@ public final class GitHubApkUpdater {
             long total = body.contentLength();
             if (total <= 0) total = hintSize;
             if (total > maxBytes) throw new IOException("安装包超过大小上限");
-            try (InputStream in = body.byteStream(); FileOutputStream out = new FileOutputStream(tmp)) {
+            try (InputStream in = body.byteStream(); FileOutputStream out = openTempOutputStream(tmp)) {
                 long downloaded = 0;
                 long lastReport = 0;
                 byte[] buffer = new byte[64 * 1024];
@@ -833,7 +933,11 @@ public final class GitHubApkUpdater {
                     downloaded += read;
                     if (downloaded > maxBytes) throw new IOException("安装包超过大小上限");
                     digest.update(buffer, 0, read);
-                    out.write(buffer, 0, read);
+                    try {
+                        out.write(buffer, 0, read);
+                    } catch (IOException e) {
+                        throw new LocalStorageException("写入更新临时文件失败", e);
+                    }
                     long now = android.os.SystemClock.elapsedRealtime();
                     if (progress != null && (now - lastReport >= 120 || downloaded == total)) {
                         lastReport = now;
@@ -850,18 +954,33 @@ public final class GitHubApkUpdater {
                     hash.toString().getBytes(StandardCharsets.US_ASCII))) {
                 throw new ChecksumValidationException("安装包 SHA-256 校验失败");
             }
-            if (tmp.renameTo(targetApk)) {
+            if (ops.renameTo(tmp, targetApk)) {
                 moved = true;
                 return targetApk;
             }
-            File fallbackApk = File.createTempFile("mangaalpha-update-", ".apk", dir);
-            if (fallbackApk.delete() && tmp.renameTo(fallbackApk)) {
+            try {
+                fallbackApk = ops.createTempFile("mangaalpha-update-", ".apk", dir);
+            } catch (IOException e) {
+                throw new LocalStorageException("无法落盘已校验的安装包", e);
+            }
+            if (ops.delete(fallbackApk) && ops.renameTo(tmp, fallbackApk)) {
                 moved = true;
                 return fallbackApk;
             }
-            throw new IOException("无法落盘已校验的安装包");
+            throw new LocalStorageException("无法落盘已校验的安装包");
         } finally {
-            if (!moved) tmp.delete();
+            if (!moved) {
+                safeDeleteTempFile(tmp);
+                safeDeleteTempFile(fallbackApk);
+            }
+        }
+    }
+
+    private static FileOutputStream openTempOutputStream(File tmp) throws LocalStorageException {
+        try {
+            return new FileOutputStream(tmp);
+        } catch (IOException e) {
+            throw new LocalStorageException("无法写入更新临时文件", e);
         }
     }
 

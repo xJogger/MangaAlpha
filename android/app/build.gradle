@@ -58,6 +58,9 @@ android {
         debug {
         }
         release {
+            def enableR8Shrink = (findProperty('mangaalpha.r8Shrink') ?: 'false').toString().toBoolean()
+            minifyEnabled enableR8Shrink
+            shrinkResources enableR8Shrink
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }

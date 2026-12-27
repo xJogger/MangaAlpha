@@ -1344,6 +1344,9 @@
       "（用户名由管理员统一维护，不可自助修改）": " (managed by administrator)",
       "（第 {page} 页）": " (p. {page})",
       "；": "; ",
+      "未找到精确匹配，已自动放宽尾词搜索：「{query}」": "No exact match; broadened tail terms to: \"{query}\"",
+      "未找到精确匹配，已自动放宽尾词搜索": "No exact match; broadened tail terms automatically",
+      "关闭提示": "Dismiss notice",
     };
   }
 
@@ -1484,6 +1487,8 @@
       "INVALID_PDF": "The PDF file is corrupted or cannot be parsed.",
       "INVALID_POLL_TOKEN": "Invalid or expired polling token.",
       "INVALID_PORT": "Invalid port number. Port must be between 1024 and 65535.",
+      "INVALID_PPROF_DEBUG": "Invalid pprof debug parameter (only 0 or 1 is allowed, and debug=1 is only supported for goroutine profiles).",
+      "INVALID_PPROF_PROFILE": "Unsupported pprof profile type. Only heap or goroutine is supported.",
       "INVALID_PROGRESS": "Invalid reading progress payload, ordering header, or timestamp.",
       "INVALID_PROVIDER": "Unsupported library storage provider type.",
       "INVALID_PROXY_URL": "Invalid proxy URL format. Use a valid http, https, or socks5 URL.",
@@ -1559,6 +1564,9 @@
       "PORT_MANAGED": "The listening port is managed by the container or host environment and cannot be changed here.",
       "PORT_SWITCH_FAILED": "Failed to switch the listening port; previous listener remains active.",
       "PORT_SWITCH_UNAVAILABLE": "Live port switching is unavailable in this runtime mode.",
+      "PPROF_CAPTURE_FAILED": "Failed to capture or sanitize the performance snapshot. Please try again later.",
+      "PPROF_CAPTURE_IN_PROGRESS": "Another performance snapshot capture is already in progress. Please try again shortly.",
+      "PPROF_UNAVAILABLE": "The requested runtime profile is unavailable in this environment.",
       "QUEUE_FULL": "The processing queue is full. Please try again shortly.",
       "RANGE_ERROR": "Remote HTTP Range read failed.",
       "RANGE_NOT_SUPPORTED": "The upstream storage server does not support HTTP Range requests required for streaming reads.",

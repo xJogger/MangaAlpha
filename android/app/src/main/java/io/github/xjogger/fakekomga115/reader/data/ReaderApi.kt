@@ -80,6 +80,11 @@ internal class ReaderHttpError(
         }
 }
 
+internal data class ProgressWriteAck(
+    val stale: Boolean = false,
+    val serverUpdatedAt: String? = null,
+)
+
 internal data class ReaderBook(
     val id: String,
     val seriesId: String,
@@ -91,6 +96,7 @@ internal data class ReaderBook(
     val epubLayout: String = "",
     val readingDirectionHint: ReadingMode? = null,
     val fileDownloadPath: String? = null,
+    val remoteProgress: RemoteReadProgress? = null,
 ) {
     constructor(
         value: JSONObject,
@@ -111,6 +117,7 @@ internal data class ReaderBook(
         value.optString("epubLayout").trim().lowercase(Locale.ROOT),
         parseReadingDirectionHint(value.optString("readingDirectionHint")) ?: headerDirectionHint,
         resolveBookDownloadPath(origin, value.optString("fileDownloadUrl")),
+        parseRemoteReadProgress(value.optJSONObject("readProgress")),
     )
 }
 
@@ -242,16 +249,42 @@ internal class ReaderApi(
         json("/admin/api/books/${Uri.encode(id)}/unlock", "POST", JSONObject().put("password", password))
     }
 
+    suspend fun readProgress(id: String): RemoteReadProgress? = try {
+        request(bookPath(id) + "/read-progress", background = true) { response ->
+            if (response.code == 204) return@request null
+            val raw = readText(response, 16 * 1024).trim()
+            if (raw.isEmpty() || raw.equals("null", ignoreCase = true)) return@request null
+            val payload = runCatching { JSONObject(raw) }.getOrNull() ?: return@request null
+            parseRemoteReadProgress(payload)
+        }
+    } catch (error: ReaderHttpError) {
+        if (error.status == 404) null else throw error
+    }
+
     suspend fun progress(
         id: String,
         page: Int,
         total: Int,
         completed: Boolean = page >= total,
         progressOrder: String? = null,
-    ) {
+        clientUpdatedAt: String? = null,
+        baselineUpdatedAt: String? = null,
+    ): ProgressWriteAck {
         val body = JSONObject().put("page", page).put("completed", completed)
-        val headers = if (progressOrder != null) mapOf(PROGRESS_ORDER_HEADER to progressOrder) else emptyMap()
-        json(bookPath(id) + "/read-progress", "PATCH", body, extraHeaders = headers)
+        val headers = linkedMapOf<String, String>()
+        if (progressOrder != null) headers[PROGRESS_ORDER_HEADER] = progressOrder
+        if (!clientUpdatedAt.isNullOrBlank()) headers[PROGRESS_CLIENT_UPDATED_AT_HEADER] = clientUpdatedAt
+        if (!baselineUpdatedAt.isNullOrBlank()) headers[PROGRESS_BASELINE_UPDATED_AT_HEADER] = baselineUpdatedAt
+        return request(
+            path = bookPath(id) + "/read-progress",
+            method = "PATCH",
+            body = body.toString().toRequestBody(jsonType),
+            extraHeaders = headers,
+        ) { response ->
+            val stale = response.header(PROGRESS_STALE_HEADER)?.trim() == "1"
+            val updatedAt = if (stale) null else response.header(PROGRESS_UPDATED_AT_HEADER)?.trim()?.takeIf { it.isNotEmpty() }
+            ProgressWriteAck(stale = stale, serverUpdatedAt = updatedAt)
+        }
     }
 
     private fun parseLowBandwidthState(payload: JSONObject?): LowBandwidthState? {
@@ -302,6 +335,20 @@ internal class ReaderApi(
     suspend fun changeSettings(key: String, changes: JSONObject) {
         val update = JSONObject().put("allowUnauthenticated", false).put("changes", changes)
         json(SETTINGS, "PATCH", JSONObject().put(key, update))
+    }
+
+    suspend fun deleteSettings(keys: List<String>) {
+        if (keys.isEmpty()) return
+        val payload = JSONArray()
+        for (key in keys) {
+            if (key.isNotBlank()) payload.put(key)
+        }
+        if (payload.length() == 0) return
+        request(
+            path = SETTINGS,
+            method = "DELETE",
+            body = payload.toString().toRequestBody(jsonType),
+        ) { }
     }
 
     suspend fun uploadBookCover(
@@ -483,6 +530,10 @@ internal class ReaderApi(
             if (einkMode) "android.reader.eink.series.$id" else "android.reader.series.$id"
         const val READING_DIRECTION_HEADER = "X-FK115-Reading-Direction"
         const val PROGRESS_ORDER_HEADER = "X-FK115-Progress-Order"
+        const val PROGRESS_CLIENT_UPDATED_AT_HEADER = "X-FK115-Progress-Client-Updated-At"
+        const val PROGRESS_BASELINE_UPDATED_AT_HEADER = "X-FK115-Progress-Baseline-Updated-At"
+        const val PROGRESS_UPDATED_AT_HEADER = "X-FK115-Progress-Updated-At"
+        const val PROGRESS_STALE_HEADER = "X-FK115-Progress-Stale"
         private const val PAGE_ACCEPT = "image/*, application/octet-stream"
         private const val EPUB_ACCEPT = "application/epub+zip, application/octet-stream"
         private const val ACCOUNT = "/admin/api/me"

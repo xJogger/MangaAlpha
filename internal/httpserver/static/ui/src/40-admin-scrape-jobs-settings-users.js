@@ -5,8 +5,8 @@
   // <shard-imports>
   const { state } = MA;
   const {
-    CHUNKED_UPLOAD_THRESHOLD, api, closeModal, confirmModal, esc, fmtBytes, fmtTime,
-    isPhysicalArchiveProvider, openModal, pipelineStageLabel, providerLabel, schedulePoll,
+    CHUNKED_UPLOAD_THRESHOLD, api, closeModal, confirmModal, esc, fetchAuthenticatedBlob, fmtBytes, fmtTime,
+    isAbortError, isPhysicalArchiveProvider, openModal, pipelineStageLabel, providerLabel, schedulePoll,
     startOfflineDownload, stopPolling, toast, uploadFileInChunks, xhrUploadFormData,
   } = MA.core;
   const {
@@ -632,15 +632,27 @@
     const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     if (setBusy) setBusy(true);
     try {
-      const uid = (typeof currentUserId === 'function' ? currentUserId() : '') || (typeof state === 'object' && state && state.auth && state.auth.userId) || '';
-      const headers = { 'Content-Type': 'application/json', 'X-FK115-UI': '1', ...(uid ? { 'X-FK115-User-Id': uid } : {}) };
-      const resp = await fetch(url, { method: 'POST', credentials: 'same-origin', headers, body: JSON.stringify(payload) });
-      if (!resp.ok) { let msg = _t('导出失败 ({status})', { status: resp.status }); try { const j = await resp.json(); if (j && j.message) msg = j.message; } catch (_) {} throw new Error(msg); }
+      let blob;
+      let resp;
+      if (typeof fetchAuthenticatedBlob === 'function') {
+        const res = await fetchAuthenticatedBlob(url, { method: 'POST', body: payload });
+        blob = res.blob;
+        resp = res.resp;
+      } else {
+        const uid = (typeof currentUserId === 'function' ? currentUserId() : '') || (typeof state === 'object' && state && state.auth && state.auth.userId) || '';
+        const headers = { 'Content-Type': 'application/json', 'X-FK115-UI': '1', ...(uid ? { 'X-FK115-User-Id': uid } : {}) };
+        resp = await fetch(url, { method: 'POST', credentials: 'same-origin', headers, body: JSON.stringify(payload) });
+        if (!resp.ok) { let msg = _t('导出失败 ({status})', { status: resp.status }); try { const j = await resp.json(); if (j && j.message) msg = j.message; } catch (_) {} throw new Error(msg); }
+        blob = await resp.blob();
+      }
       const cd = resp.headers && typeof resp.headers.get === 'function' ? (resp.headers.get('Content-Disposition') || '') : '';
       const m = cd.match(/filename="([^"]+)"/i);
-      if (!extTriggerBlobDownload(m ? m[1] : fallback, await resp.blob())) throw new Error(_t('当前环境不支持浏览器 Blob 下载'));
+      if (!extTriggerBlobDownload(m ? m[1] : fallback, blob)) throw new Error(_t('当前环境不支持浏览器 Blob 下载'));
       toast(okMsg);
-    } catch (err) { toast((err && err.message) || _t('导出失败'), 'error'); } finally { if (setBusy) setBusy(false); }
+    } catch (err) {
+      if ((typeof isAbortError === 'function' && isAbortError(err)) || (err && err.name === 'AbortError') || (err && err.recovered)) return;
+      toast((err && err.message) || _t('导出失败'), 'error');
+    } finally { if (setBusy) setBusy(false); }
   }
 
   function renderLibrarySourceExportCardHTML(libs) {
@@ -1085,23 +1097,34 @@
               toast(_t('已导出 {count} 条脱敏映射 (.ndjson)', { count }));
               return;
             }
-            const uid = (typeof state === 'object' && state && state.auth && state.auth.userId) || '';
-            const headers = { 'Content-Type': 'application/json', 'X-FK115-UI': '1' };
-            if (uid) headers['X-FK115-User-Id'] = uid;
-            const resp = await fetch('/admin/api/metadata/mappings/export', {
-              method: 'POST',
-              credentials: 'same-origin',
-              headers,
-              body: JSON.stringify(Object.assign({}, exportPayload, { preview: false })),
-            });
-            if (!resp.ok) throw new Error(_t('导出下载失败 ({status})', { status: resp.status }));
-            const blob = await resp.blob();
+            let blob;
+            if (typeof fetchAuthenticatedBlob === 'function') {
+              const res = await fetchAuthenticatedBlob('/admin/api/metadata/mappings/export', {
+                method: 'POST',
+                body: Object.assign({}, exportPayload, { preview: false }),
+              });
+              blob = res.blob;
+            } else {
+              const uid = (typeof state === 'object' && state && state.auth && state.auth.userId) || '';
+              const headers = { 'Content-Type': 'application/json', 'X-FK115-UI': '1' };
+              if (uid) headers['X-FK115-User-Id'] = uid;
+              const resp = await fetch('/admin/api/metadata/mappings/export', {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers,
+                body: JSON.stringify(Object.assign({}, exportPayload, { preview: false })),
+              });
+              if (!resp.ok) throw new Error(_t('导出下载失败 ({status})', { status: resp.status }));
+              blob = await resp.blob();
+            }
             if (!extTriggerBlobDownload('mangaalpha-mappings.ndjson', blob)) {
               throw new Error(_t('当前环境不支持浏览器 Blob 下载'));
             }
             toast(_t('脱敏映射包已开始下载'));
           } catch (err) {
-            toast(err.message, 'error');
+            if (!((typeof isAbortError === 'function' && isAbortError(err)) || (err && err.name === 'AbortError') || (err && err.recovered))) {
+              toast(err.message, 'error');
+            }
           } finally {
             if (dlBtn.isConnected) dlBtn.disabled = false;
           }

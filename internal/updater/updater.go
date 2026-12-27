@@ -1848,7 +1848,7 @@ func (s *Service) setSelfUpdateProgress(state, msg string, done, total int64) {
 }
 
 func (s *Service) failSelfUpdate(err error) {
-	clean := err.Error()
+	clean := sanitizeApplyFailureError(err)
 	s.mu.Lock()
 	s.applyActive = false
 	s.selfUpdateState = SelfUpdateStateFailed
@@ -1864,8 +1864,120 @@ func (s *Service) failSelfUpdate(err error) {
 		Action:    "failed",
 		Code:      diagnostics.ClassifyError(err),
 		Detail:    clean,
-		Meta:      map[string]any{"targetVersion": targetVer},
+		Meta: map[string]any{
+			"targetVersion":  targetVer,
+			"rollbackFailed": errors.Is(err, ErrRollbackFailed),
+		},
 	})
+}
+
+// FormatApplyFailure formats an apply/restart/rollback error into a concise,
+// path-sanitized user-facing summary string.
+func FormatApplyFailure(err error) string {
+	return sanitizeApplyFailureError(err)
+}
+
+func sanitizeApplyFailureError(err error) string {
+	if err == nil {
+		return "应用更新失败"
+	}
+	var parts []string
+	seen := make(map[string]struct{})
+	var collect func(error)
+	collect = func(e error) {
+		if e == nil {
+			return
+		}
+		if ue, ok := e.(*updateError); ok {
+			msg := diagnostics.SanitizeText(ue.Error())
+			if _, dup := seen[msg]; !dup {
+				seen[msg] = struct{}{}
+				parts = append(parts, msg)
+			}
+			return
+		}
+		if se, ok := e.(*staticApplyPrecheckError); ok {
+			msg := diagnostics.SanitizeText(se.Error())
+			if _, dup := seen[msg]; !dup {
+				seen[msg] = struct{}{}
+				parts = append(parts, msg)
+			}
+			return
+		}
+		if multi, ok := e.(interface{ Unwrap() []error }); ok {
+			for _, sub := range multi.Unwrap() {
+				collect(sub)
+			}
+			return
+		}
+		if inner := errors.Unwrap(e); inner != nil {
+			collect(inner)
+		}
+	}
+	collect(err)
+	if len(parts) > 0 {
+		return strings.Join(parts, "；")
+	}
+	return diagnostics.SanitizeText(UpdateError("应用更新失败", err).Error())
+}
+
+// RecordApplyFailure transitions the self-update state machine out of installing/restarting
+// into a terminal failed state with a sanitized error message so secondary swap or rollback
+// faults never leave the updater wedged or leak filesystem paths.
+func (s *Service) RecordApplyFailure(err error) {
+	if s == nil {
+		return
+	}
+	if err == nil {
+		err = errors.New("应用更新未完成")
+	}
+	s.failSelfUpdate(err)
+}
+
+// ExecutePlanWithRollback applies a staged SelfUpdatePlan, invokes activateFn to launch or
+// verify the replacement binary, and automatically rolls back on activation failure. If
+// rollback itself fails, it returns a joined error matching ErrRollbackFailed with manual
+// recovery guidance and transitions the Service state machine cleanly to SelfUpdateStateFailed.
+func (s *Service) ExecutePlanWithRollback(
+	plan SelfUpdatePlan,
+	applyFn func(SelfUpdatePlan) (rollback func() error, target string, err error),
+	activateFn func(target string) error,
+) error {
+	if applyFn == nil {
+		err := UpdateError("应用更新失败", errors.New("missing apply function"))
+		s.RecordApplyFailure(err)
+		plan.CleanupStaging()
+		return err
+	}
+	rollback, target, err := applyFn(plan)
+	if err != nil {
+		s.RecordApplyFailure(err)
+		return err
+	}
+	if activateFn == nil {
+		return nil
+	}
+	actErr := activateFn(target)
+	if actErr == nil {
+		return nil
+	}
+	primaryErr := UpdateError("启动新版本失败", actErr)
+	var rbErr error
+	if rollback == nil {
+		rbErr = errors.Join(ErrRollbackFailed, UpdateError(errMsgRollbackManualRecovery, ErrRollbackFailed))
+	} else {
+		rbErr = rollback()
+	}
+	if rbErr != nil {
+		if !errors.Is(rbErr, ErrRollbackFailed) {
+			rbErr = errors.Join(ErrRollbackFailed, UpdateError(errMsgRollbackManualRecovery, rbErr))
+		}
+		combined := errors.Join(primaryErr, rbErr)
+		s.RecordApplyFailure(combined)
+		return combined
+	}
+	s.RecordApplyFailure(primaryErr)
+	return primaryErr
 }
 
 func (s *Service) runSelfUpdate(
@@ -2010,6 +2122,7 @@ func (s *Service) runSelfUpdate(
 	if notifyDelay > 0 {
 		select {
 		case <-s.ctx.Done():
+			failWithCleanup(context.Canceled)
 			return
 		case <-time.After(notifyDelay):
 		}
@@ -2020,6 +2133,7 @@ func (s *Service) runSelfUpdate(
 	case s.restartCh <- plan:
 	case <-s.ctx.Done():
 		_ = os.RemoveAll(stagingDir)
+		s.failSelfUpdate(context.Canceled)
 	}
 }
 

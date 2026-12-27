@@ -497,6 +497,32 @@
 
   // --- Libraries Browse View ---
 
+  function normalizeSearchFallback(res, currentQuery = '') {
+    const sf = res && typeof res === 'object' ? res.searchFallback : null;
+    if (!sf || typeof sf !== 'object') return null;
+    const applied = sf.applied === true || sf.fallbackApplied === true;
+    if (!applied) return null;
+    const originalQuery = String(sf.originalQuery || currentQuery || '').trim();
+    const fallbackQuery = String(sf.fallbackQuery || '').trim();
+    const rawSteps = Number(sf.strippedSteps);
+    const strippedSteps = Number.isFinite(rawSteps) && rawSteps > 0 ? Math.floor(rawSteps) : 0;
+    return { applied: true, originalQuery, fallbackQuery, strippedSteps };
+  }
+
+  function renderSearchFallbackBannerHTML(fallback) {
+    if (!fallback || !fallback.applied) return '';
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
+    const fallbackQuery = String(fallback.fallbackQuery || '').trim();
+    const hintText = fallbackQuery
+      ? _t('未找到精确匹配，已自动放宽尾词搜索：「{query}」', { query: fallbackQuery })
+      : _t('未找到精确匹配，已自动放宽尾词搜索');
+    return `
+      <div class="search-fallback-banner" id="shelf-search-fallback-banner" role="status" aria-live="polite" data-search-fallback-applied="1">
+        <span class="search-fallback-text">${esc(hintText)}</span>
+        <button type="button" class="btn btn-sm search-fallback-close" id="shelf-search-fallback-dismiss" aria-label="${esc(_t('关闭提示'))}">${esc(_t('关闭'))}</button>
+      </div>`;
+  }
+
   async function renderLibraries(libraryID, { silent = false, scrollTop = false, shelfAnchor = null, resize = false, throwOnAccessError = false, throwOnError = false, signal = null } = {}) {
     const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const seq = (typeof state === 'object' && state ? state.routeSeq : 0);
@@ -800,7 +826,10 @@
         : (activeLib ? _t('当前书库内的全部作品') : _t('全部已启用书库'));
       const browseSubText = _t('{scope} · 每页 {size} 部 · {mode}', { scope: browseScopeLabel, size, mode: modeLabel });
       const shelfCountHTML = (count) => esc(_t('共 {n} 部作品', { n: '__N__' })).replace('__N__', `<strong>${count.toLocaleString()}</strong>`);
+      const searchFallback = typeof normalizeSearchFallback === 'function' ? normalizeSearchFallback(res, q) : null;
+      const searchFallbackHTML = typeof renderSearchFallbackBannerHTML === 'function' ? renderSearchFallbackBannerHTML(searchFallback) : '';
       const resultsHTML = `
+        ${searchFallbackHTML}
         <div class="shelf-toolbar">
           <span class="browse-count" id="shelf-count">${shelfCountHTML(totalElements)}</span>
           ${showPager ? shelfPagerHTML(page, totalPages, true) : ''}
@@ -1260,6 +1289,16 @@
         if (resetBtn) {
           resetBtn.onclick = () => navigate(libraryID ? `/libraries/${encodeURIComponent(libraryID)}` : '/libraries');
         }
+      }
+      const searchFallbackDismiss = document.getElementById('shelf-search-fallback-dismiss');
+      if (searchFallbackDismiss) {
+        searchFallbackDismiss.onclick = () => {
+          const banner = document.getElementById('shelf-search-fallback-banner');
+          if (banner) {
+            banner.hidden = true;
+            if (typeof banner.remove === 'function') banner.remove();
+          }
+        };
       }
       const emptyReset = document.getElementById('empty-reset');
       if (emptyReset) {
@@ -2152,6 +2191,7 @@
   Object.assign(MA.shelf, {
     renderHome, renderHomeContinueHTML, homeContinueFetchSize, alignedGridPageSize,
     pageGridColumns, alignHomeGridElement, teardownHomeGridObserver, syncHomeSlotGrid,
+    normalizeSearchFallback, renderSearchFallbackBannerHTML,
     renderLibraries, recordShelfAnchor,
   });
   // </shard-exports>

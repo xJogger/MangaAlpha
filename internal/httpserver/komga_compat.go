@@ -356,6 +356,9 @@ func (s *Server) patchKomgaClientSettings(w http.ResponseWriter, r *http.Request
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&request); err != nil {
+		if writeMaxBytesError(w, err) {
+			return
+		}
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
@@ -655,25 +658,27 @@ func (s *Server) komgaSeriesList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	firstSort, sorts := querySorts(r)
+	var fallback database.SearchFallbackInfo
 	items, total, err := s.store.SeriesPage(r.Context(), database.SeriesQuery{
-		Search:        filters.Search,
-		LibraryIDs:    filters.LibraryIDs,
-		CollectionIDs: filters.CollectionIDs,
-		ReadStatus:    filters.ReadStatuses,
-		Statuses:      filters.Statuses,
-		Genres:        filters.Genres,
-		Tags:          filters.Tags,
-		Publishers:    filters.Publishers,
-		Authors:       filters.Authors,
-		Languages:     filters.Languages,
-		OneShot:       filters.OneShot,
-		Filter:        filters.Filter,
-		Empty:         filters.Empty,
-		Page:          page,
-		Size:          size,
-		Unpaged:       unpaged,
-		Sort:          firstSort,
-		Sorts:         sorts,
+		Search:         filters.Search,
+		LibraryIDs:     filters.LibraryIDs,
+		CollectionIDs:  filters.CollectionIDs,
+		ReadStatus:     filters.ReadStatuses,
+		Statuses:       filters.Statuses,
+		Genres:         filters.Genres,
+		Tags:           filters.Tags,
+		Publishers:     filters.Publishers,
+		Authors:        filters.Authors,
+		Languages:      filters.Languages,
+		OneShot:        filters.OneShot,
+		Filter:         filters.Filter,
+		Empty:          filters.Empty,
+		Page:           page,
+		Size:           size,
+		Unpaged:        unpaged,
+		Sort:           firstSort,
+		Sorts:          sorts,
+		SearchFallback: &fallback,
 	})
 	if err != nil {
 		s.writeDBError(w, r, err)
@@ -684,7 +689,9 @@ func (s *Server) komgaSeriesList(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, makePage(out, page, size, total, unpaged))
+	resp := makePage(out, page, size, total, unpaged)
+	applySearchFallbackResponse(w, &resp, fallback)
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) komgaBooksList(w http.ResponseWriter, r *http.Request) {
@@ -696,6 +703,7 @@ func (s *Server) komgaBooksList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	firstSort, sorts := querySorts(r)
+	var fallback database.SearchFallbackInfo
 	items, total, err := s.store.BooksPage(r.Context(), database.BookQuery{
 		Search:             filters.Search,
 		LibraryIDs:         filters.LibraryIDs,
@@ -713,6 +721,7 @@ func (s *Server) komgaBooksList(w http.ResponseWriter, r *http.Request) {
 		Unpaged:            unpaged,
 		Sort:               firstSort,
 		Sorts:              sorts,
+		SearchFallback:     &fallback,
 	})
 	if err != nil {
 		s.writeDBError(w, r, err)
@@ -723,7 +732,9 @@ func (s *Server) komgaBooksList(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, makePage(out, page, size, total, unpaged))
+	resp := makePage(out, page, size, total, unpaged)
+	applySearchFallbackResponse(w, &resp, fallback)
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) readKomgaSearchRequest(
@@ -734,6 +745,9 @@ func (s *Server) readKomgaSearchRequest(
 	var request komgaSearchRequest
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	if err := decoder.Decode(&request); err != nil && !errors.Is(err, io.EOF) {
+		if writeMaxBytesError(w, err) {
+			return komgaSearchFilters{}, false
+		}
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return komgaSearchFilters{}, false
 	}

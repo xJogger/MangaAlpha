@@ -66,7 +66,9 @@ func beginDBTx(ctx context.Context, db *sql.DB) (*managedTx, error) {
 		ctx = context.Background()
 	}
 	txCtx := txguard.MarkMainDBTx(ctx)
+	connStart := time.Now()
 	conn, err := db.Conn(ctx)
+	observeDBConnAcquire(db, time.Since(connStart), err)
 	if err != nil {
 		return nil, err
 	}

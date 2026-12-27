@@ -589,7 +589,7 @@ func (s *Server) storeCachedEinkEnvelope(ctx context.Context, key string, meta e
 		maxBytes = s.store.Int64Setting(ctx, "page_cache_max_bytes", 1<<30)
 	}
 	optCtx := database.WithOptionalCacheWrites(ctx, s.logger)
-	putCtx, cancel := context.WithTimeout(optCtx, 250*time.Millisecond)
+	putCtx, cancel := context.WithTimeout(optCtx, pageCachePutTimeout)
 	defer cancel()
 	if err := s.cache.Put(putCtx, cache.TypePage, key, envRaw, maxBytes); err != nil {
 		_ = database.OptionalCacheWriteError(optCtx, "upsert eink offload page cache entry", err)

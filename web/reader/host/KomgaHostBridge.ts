@@ -20,9 +20,11 @@ import {
 } from './ReaderProgressAndStorageSync.ts';
 import {
     ReaderPageUrlPolicy,
+    komgaFetch,
     type LowBandwidthPreferences,
     type ReaderPageURLOptions,
 } from './ReaderPageUrlPolicy.ts';
+import type { RemoteBookProgressSnapshot } from './ReaderProgressConflict.ts';
 import {
     KomgaGraphqlShim,
     type ArchivePasswordPromptHandler,
@@ -277,6 +279,14 @@ class KomgaBridgeImpl {
         return this.progressSync.bookServerBaselines;
     }
 
+    public get localBookSnapshots() {
+        return this.progressSync.localBookSnapshots;
+    }
+
+    public getLocalBookSnapshot(bookId: string) {
+        return this.progressSync.getLocalBookSnapshot(bookId);
+    }
+
     // --- Delegated page URL & low-bandwidth policy ---
 
     public subscribeLowBandwidth = (listener: () => void): (() => void) =>
@@ -374,6 +384,54 @@ class KomgaBridgeImpl {
 
     public trySendProgressBeacon(bookId: string, entry: ProgressEntry): boolean {
         return this.progressSync.trySendProgressBeacon(bookId, entry);
+    }
+
+    public isIncognito(): boolean {
+        return this.progressSync.incognito;
+    }
+
+    public getBookProgressTimestamp(bookId: string): string | number | null {
+        return this.progressSync.getBookProgressTimestamp(bookId);
+    }
+
+    public syncProgressClock(
+        remoteUpdatedAt: string,
+        bookId?: string,
+        snapshot?: { page?: number; completed?: boolean },
+    ): void {
+        this.progressSync.syncProgressClock(remoteUpdatedAt, bookId, snapshot);
+    }
+
+    public async probeRemoteBookProgress(
+        bookId: string,
+        signal?: AbortSignal,
+    ): Promise<RemoteBookProgressSnapshot | null> {
+        if (!bookId || this.progressSync.incognito || this.progressSync.identityMismatch) return null;
+        const uid = await this.progressSync.ensureUserContext();
+        if (!uid || this.progressSync.identityMismatch) return null;
+        const canonicalBookId = this.graphqlShim.canonicalizeBookId(bookId);
+        const dto = await komgaFetch<{
+            readProgress?: {
+                page?: number | null;
+                completed?: boolean;
+                readDate?: string | null;
+                lastModified?: string | null;
+            } | null;
+        }>(
+            `/api/v1/books/${encodeURIComponent(canonicalBookId)}`,
+            { cache: 'no-store', headers: this.progressSync.userBoundHeaders(), signal },
+            undefined,
+            (resp) => this.progressSync.observeResponseClock(resp),
+        );
+        const rp = dto?.readProgress;
+        if (!rp || !(Number(rp.page) > 0)) return null;
+        const updatedAt = String(rp.lastModified || rp.readDate || '').trim();
+        if (!updatedAt) return null;
+        return {
+            page: Math.floor(Number(rp.page)),
+            completed: Boolean(rp.completed),
+            updatedAt,
+        };
     }
 
     // --- Delegated GraphQL / Komga REST shim ---

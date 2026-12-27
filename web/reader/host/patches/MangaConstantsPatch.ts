@@ -7,13 +7,24 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-import { MangaType } from '@/features/manga/Manga.types.ts';
+import type { MangaType as UpstreamMangaType } from '@/features/manga/Manga.types.ts';
+
+// Local enum value mirror typed against upstream `MangaType` so this canonical
+// tag table can be shared by both upstream reader code and runtime host shims
+// without introducing a runtime dependency on `@/features/manga/Manga.types.ts`.
+const MangaType = {
+    MANGA: 0 as UpstreamMangaType.MANGA,
+    COMIC: 1 as UpstreamMangaType.COMIC,
+    WEBTOON: 2 as UpstreamMangaType.WEBTOON,
+    MANHWA: 3 as UpstreamMangaType.MANHWA,
+    MANHUA: 4 as UpstreamMangaType.MANHUA,
+} as const;
 
 /**
  * Narrowed tag table so generic Manhwa/Manhua/韩漫/国漫/만화/漫画 tags do not
  * force paged comics into continuous webtoon mode.
  */
-export const MANGA_TAGS_BY_MANGA_TYPE: Record<MangaType, string[]> = {
+export const MANGA_TAGS_BY_MANGA_TYPE: Record<UpstreamMangaType, string[]> = {
     [MangaType.MANGA]: ['Manga', 'מנגה', '만화', '漫画', 'مانجا', 'مانگا', 'Mangá', 'Манга', 'மங்கா-', 'Truyện Nhật'],
     [MangaType.COMIC]: ['Còmic', 'Comic', 'BD', 'קומיקס', 'Komik', '코믹', 'Quadrinho', '美漫'],
     [MangaType.WEBTOON]: [
@@ -68,3 +79,27 @@ export const MANGA_TAGS_BY_MANGA_TYPE: Record<MangaType, string[]> = {
         '條漫',
     ],
 };
+
+const LONG_STRIP_TAGS_LOWER: readonly string[] = Object.freeze(
+    Array.from(
+        new Set([
+            ...MANGA_TAGS_BY_MANGA_TYPE[MangaType.WEBTOON],
+            ...MANGA_TAGS_BY_MANGA_TYPE[MangaType.MANHWA],
+            ...MANGA_TAGS_BY_MANGA_TYPE[MangaType.MANHUA],
+        ].map((tag) => tag.toLowerCase())),
+    ),
+);
+
+/**
+ * Matches `Mangas.isLongStripType` against series genres/tags using the single
+ * canonical `MANGA_TAGS_BY_MANGA_TYPE` table.
+ */
+export function isLongStripSeriesGenres(genres: ReadonlyArray<string> | null | undefined): boolean {
+    if (!Array.isArray(genres) || genres.length === 0) return false;
+    return genres.some((raw) => {
+        if (typeof raw !== 'string') return false;
+        const lower = raw.trim().toLowerCase();
+        if (!lower) return false;
+        return LONG_STRIP_TAGS_LOWER.some((tag) => lower.includes(tag));
+    });
+}

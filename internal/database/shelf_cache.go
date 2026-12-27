@@ -634,9 +634,12 @@ func (s *Store) groupedShelfPage(ctx context.Context, q SeriesQuery, library str
 }
 
 func (s *Store) SeriesPage(ctx context.Context, q SeriesQuery) ([]Series, int64, error) {
+	if q.SearchFallback != nil {
+		*q.SearchFallback = SearchFallbackInfo{}
+	}
 	sorts := normalizeCatalogSorts(q.Sort, q.Sorts)
 	if !isLegacySingleSeriesSort(sorts) {
-		return s.querySeriesPage(ctx, q)
+		return s.querySeriesPageWithFallback(ctx, q)
 	}
 	if len(sorts) > 0 {
 		q.Sort = sorts[0]
@@ -661,7 +664,7 @@ func (s *Store) SeriesPage(ctx context.Context, q SeriesQuery) ([]Series, int64,
 		sort == "bgmrank,asc" || sort == "metadata.titlesort,asc" || sort == "metadata.titlesort,desc"
 	commonSize := q.Size >= 6 && q.Size <= 80
 	if !common || q.GroupBangumi || !commonSort || q.Page != 0 || !commonSize {
-		return s.querySeriesPage(ctx, q)
+		return s.querySeriesPageWithFallback(ctx, q)
 	}
 	key, _ := json.Marshal([]any{sort, library, q.Size})
 	r, err := shelfCached(ctx, s, "series:"+string(key), false, func(ctx context.Context) (seriesPageResult, error) {
@@ -672,9 +675,12 @@ func (s *Store) SeriesPage(ctx context.Context, q SeriesQuery) ([]Series, int64,
 }
 
 func (s *Store) BooksPage(ctx context.Context, q BookQuery) ([]Book, int64, error) {
+	if q.SearchFallback != nil {
+		*q.SearchFallback = SearchFallbackInfo{}
+	}
 	sorts := normalizeCatalogSorts(q.Sort, q.Sorts)
 	if !isLegacySingleBookSort(sorts) {
-		return s.queryBooksPage(ctx, q)
+		return s.queryBooksPageWithFallback(ctx, q)
 	}
 	if len(sorts) > 0 {
 		q.Sort = sorts[0]
@@ -684,7 +690,7 @@ func (s *Store) BooksPage(ctx context.Context, q BookQuery) ([]Book, int64, erro
 	q.Sorts = nil
 	if !isRecentProgressQuery(q) || q.Size != 8 || q.Page != 0 || q.Unpaged || q.Filter != nil ||
 		q.Search != "" || q.SeriesID != "" || len(q.LibraryIDs)+len(q.ReadListIDs)+len(q.Tags)+len(q.Authors) != 0 || q.OneShot != nil || q.Empty {
-		return s.queryBooksPage(ctx, q)
+		return s.queryBooksPageWithFallback(ctx, q)
 	}
 	r, err := shelfCached(ctx, s, "continue-reading", true, func(ctx context.Context) (bookPageResult, error) {
 		items, total, err := s.queryBooksPage(ctx, q)

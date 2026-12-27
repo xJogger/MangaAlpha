@@ -245,6 +245,9 @@ func (r *RemoteReaderAt) ReadAt(p []byte, off int64) (int, error) {
 			func(ctx context.Context) ([]byte, error) { return r.fetchBlock(ctx, blockIndex) },
 		)
 		if err != nil {
+			if !isTransportOrContextError(err) {
+				err = wrapRemoteIOError(err)
+			}
 			return written, err
 		}
 		if blockOffset >= int64(len(block)) {
@@ -329,10 +332,12 @@ func (r *RemoteReaderAt) fetchBlock(ctx context.Context, index int64) ([]byte, e
 		if int64(len(data)) != expected {
 			return nil, wrapRemoteIOError(fmt.Errorf("range request returned %d bytes, expected %d", len(data), expected))
 		}
-		if err := r.store.RecordBookDownload(ctx, r.book, expected, time.Since(started)); err != nil {
+		if err := r.store.RecordBookDownload(ctx, r.book, expected, time.Since(started)); err != nil && r.logger != nil {
 			r.logger.Warn("record range download stats", "book", r.book.ID, "error", err)
 		}
-		r.logger.Debug("range read", "file", r.book.FileID, "offset", start, "length", expected)
+		if r.logger != nil {
+			r.logger.Debug("range read", "file", r.book.FileID, "offset", start, "length", expected)
+		}
 		return data, nil
 	}
 	return nil, wrapRemoteIOError(errors.New("download URL remained invalid after refresh"))

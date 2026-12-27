@@ -59,6 +59,7 @@ var nonPublicIPv4Prefixes = []netip.Prefix{
 	netip.MustParsePrefix("100.64.0.0/10"),   // CGNAT / Shared Address Space (RFC 6598)
 	netip.MustParsePrefix("192.0.0.0/24"),    // IETF Protocol Assignments
 	netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1
+	netip.MustParsePrefix("192.88.99.0/24"),  // Deprecated 6to4 Relay Anycast (RFC 7526)
 	netip.MustParsePrefix("198.18.0.0/15"),   // Benchmarking
 	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
 	netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3
@@ -66,12 +67,20 @@ var nonPublicIPv4Prefixes = []netip.Prefix{
 }
 
 var nonPublicIPv6Prefixes = []netip.Prefix{
-	netip.MustParsePrefix("64:ff9b::/96"),   // NAT64 well-known prefix
-	netip.MustParsePrefix("64:ff9b:1::/48"), // NAT64 local-use prefix
-	netip.MustParsePrefix("100::/64"),       // Discard-only prefix
-	netip.MustParsePrefix("2001:2::/48"),    // Benchmarking
-	netip.MustParsePrefix("2001:db8::/32"),  // Documentation
-	netip.MustParsePrefix("fec0::/10"),      // Deprecated site-local
+	netip.MustParsePrefix("::/96"),           // Deprecated IPv4-compatible IPv6 (RFC 4291 §2.5.5.1; ::1 handled earlier by IsLoopback)
+	netip.MustParsePrefix("::ffff:0:0:0/96"), // IPv4-translated prefix (RFC 2765 / SIIT)
+	netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 well-known prefix (RFC 6052)
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // NAT64 local-use prefix (RFC 8215)
+	netip.MustParsePrefix("100::/64"),        // Discard-only prefix (RFC 6666)
+	netip.MustParsePrefix("2001::/32"),       // Teredo tunneling (RFC 4380)
+	netip.MustParsePrefix("2001:2::/48"),     // Benchmarking (RFC 5180)
+	netip.MustParsePrefix("2001:10::/28"),    // Deprecated ORCHID (RFC 4843)
+	netip.MustParsePrefix("2001:20::/28"),    // ORCHIDv2 (RFC 7343)
+	netip.MustParsePrefix("2001:db8::/32"),   // Documentation (RFC 3849)
+	netip.MustParsePrefix("2002::/16"),       // 6to4 tunneling (RFC 3056)
+	netip.MustParsePrefix("3fff::/20"),       // Documentation (RFC 9637)
+	netip.MustParsePrefix("5f00::/16"),       // SRv6 SIDs (RFC 9602)
+	netip.MustParsePrefix("fec0::/10"),       // Deprecated site-local
 }
 
 var transparentProxyFakeIPPrefixes = [...]netip.Prefix{
@@ -381,9 +390,18 @@ func validateTargetURL(u *url.URL, allowLoopback bool) error {
 	if u.Hostname() == "" {
 		return ErrInvalidURL
 	}
+	if strings.Contains(u.Host, "%") {
+		return fmt.Errorf("%w: IPv6 zone identifier or percent-encoded host is not allowed", ErrSSRFBlocked)
+	}
 	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 	if host == "" {
 		return ErrInvalidURL
+	}
+	if strings.Contains(host, "%") {
+		return fmt.Errorf("%w: IPv6 zone identifier is not allowed", ErrSSRFBlocked)
+	}
+	if strings.HasSuffix(host, ".") {
+		return fmt.Errorf("%w: malformed trailing dot host %q", ErrSSRFBlocked, host)
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
 		if !IsPublicAddr(addr, allowLoopback) {
@@ -526,6 +544,12 @@ func makeSafeDialContext(
 		if host == "" {
 			return nil, fmt.Errorf("%w: empty host", ErrSSRFBlocked)
 		}
+		if strings.Contains(host, "%") {
+			return nil, fmt.Errorf("%w: scoped IPv6 address with zone identifier is not allowed", ErrSSRFBlocked)
+		}
+		if strings.HasSuffix(host, ".") {
+			return nil, fmt.Errorf("%w: malformed trailing dot host %q", ErrSSRFBlocked, host)
+		}
 
 		// Fast path for literal IP addresses (avoids unnecessary DNS calls).
 		if parsed, parseErr := netip.ParseAddr(host); parseErr == nil {
@@ -560,10 +584,7 @@ func makeSafeDialContext(
 				return nil, fmt.Errorf("%w: invalid resolved IP for %q", ErrSSRFBlocked, host)
 			}
 			if ipAddr.Zone != "" {
-				if !allowLoopback {
-					return nil, fmt.Errorf("%w: scoped IPv6 address", ErrSSRFBlocked)
-				}
-				a = a.WithZone(ipAddr.Zone)
+				return nil, fmt.Errorf("%w: scoped IPv6 address", ErrSSRFBlocked)
 			}
 			a = a.Unmap()
 			if a.IsUnspecified() {
@@ -772,13 +793,16 @@ func dialSingleWithBoundedTimeout(
 }
 
 // IsPublicAddr reports whether addr is a globally routable public IP address
-// (optionally permitting canonical loopback addresses for local tests).
+// (optionally permitting canonical loopback addresses 127.0.0.0/8 and ::1 for
+// local tests). Scoped IPv6 addresses with zone identifiers, IPv4-mapped IPv6
+// loopback literals, tunneling/translation prefixes (6to4, NAT64, Teredo,
+// IPv4-compatible, IPv4-translated), CGNAT, and documentation/reserved ranges
+// are always rejected.
 func IsPublicAddr(addr netip.Addr, allowLoopback bool) bool {
-	if !addr.IsValid() {
+	if !addr.IsValid() || addr.Zone() != "" {
 		return false
 	}
-	// Reject scoped non-global IPv6 addresses with zones unless loopback test mode allows them.
-	if addr.Zone() != "" && !allowLoopback {
+	if addr.Is4In6() && addr.Unmap().IsLoopback() {
 		return false
 	}
 	addr = addr.Unmap()

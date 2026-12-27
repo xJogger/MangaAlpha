@@ -44,7 +44,7 @@ func (s *Store) withReadOnlyTempFileConn(ctx context.Context, fn func(conn *sql.
 		"mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(%d)&_pragma=temp_store(FILE)&_pragma=cache_size(-16384)",
 		heavySQLiteBusyTimeoutMS,
 	))
-	tempDB, err := openDatabaseSQLite(dsn)
+	tempDB, err := openDatabaseSQLiteWithConfig(dsn, s.slowQueryCfg)
 	if err != nil {
 		return fmt.Errorf("open read-only temp-file sqlite: %w", err)
 	}

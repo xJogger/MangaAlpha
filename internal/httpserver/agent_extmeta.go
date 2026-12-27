@@ -4,9 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
@@ -491,33 +489,11 @@ func sanitizeAgentSafeURL(raw string) string {
 	if raw == "" {
 		return ""
 	}
+	if err := extmeta.ValidateExternalURL(raw); err != nil {
+		return ""
+	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return ""
-	}
-	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
-	if scheme != "http" && scheme != "https" {
-		return ""
-	}
-	if u.User != nil {
-		return ""
-	}
-	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
-	if host == "" || host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") || strings.HasSuffix(host, ".lan") {
-		return ""
-	}
-	if ip, err := netip.ParseAddr(host); err == nil {
-		ip = ip.Unmap()
-		if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
-			return ""
-		}
-		if ip.Is4() {
-			b := ip.As4()
-			if b[0] == 0 || (b[0] == 100 && b[1] >= 64 && b[1] <= 127) || (b[0] == 198 && (b[1] == 18 || b[1] == 19)) || b[0] >= 240 {
-				return ""
-			}
-		}
-	} else if net.ParseIP(host) != nil {
 		return ""
 	}
 	if agentGalleryTokenPathRe.MatchString(u.Path) {

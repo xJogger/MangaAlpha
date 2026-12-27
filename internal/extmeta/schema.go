@@ -10,12 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
 	_ "modernc.org/sqlite"
@@ -120,15 +122,19 @@ type Entry struct {
 }
 
 var (
-	extmetaSQLiteDriverMu   sync.RWMutex
-	extmetaSQLiteDriverName = "sqlite"
+	extmetaSQLiteDriverMu     sync.RWMutex
+	extmetaSQLiteDriverName   = "sqlite"
+	extmetaSlowQueryThreshold time.Duration
+	extmetaSlowQueryLogger    *slog.Logger
 )
 
 func openExtmetaSQLite(dsn string) (*sql.DB, error) {
 	extmetaSQLiteDriverMu.RLock()
 	driverName := extmetaSQLiteDriverName
+	threshold := extmetaSlowQueryThreshold
+	logger := extmetaSlowQueryLogger
 	extmetaSQLiteDriverMu.RUnlock()
-	return sql.Open(driverName, dsn)
+	return database.OpenSQLiteWithSlowQuery(driverName, dsn, threshold, logger)
 }
 
 // SetTestSQLiteDriver overrides the SQLite driver name used by extmeta SQLite

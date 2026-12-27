@@ -33,6 +33,7 @@ func (s *Server) komgaRoutes(r chi.Router) {
 	r.Post("/login/set-cookie", s.komgaSetCookie)
 
 	r.Get("/oauth2/providers", s.emptyList)
+	r.Get("/server/info", s.komgaServerInfo)
 	r.Get("/server/capabilities", s.komgaCapabilities)
 	r.Get("/bangumi/lookup", s.komgaBangumiLookup)
 	r.Get("/sse/v1/events", s.komgaSSEEvents)
@@ -225,6 +226,7 @@ func (s *Server) serveSeriesList(w http.ResponseWriter, r *http.Request, group b
 		return
 	}
 	firstSort, sorts := querySorts(r)
+	var fallback database.SearchFallbackInfo
 	items, total, err := s.store.SeriesPage(r.Context(), database.SeriesQuery{
 		Search:           filters.Search,
 		LibraryIDs:       filters.LibraryIDs,
@@ -251,6 +253,7 @@ func (s *Server) serveSeriesList(w http.ResponseWriter, r *http.Request, group b
 		Unpaged:          unpaged,
 		Sort:             firstSort,
 		Sorts:            sorts,
+		SearchFallback:   &fallback,
 	})
 	if err != nil {
 		s.writeDBError(w, r, err)
@@ -261,7 +264,9 @@ func (s *Server) serveSeriesList(w http.ResponseWriter, r *http.Request, group b
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, 200, makePage(out, page, size, total, unpaged))
+	resp := makePage(out, page, size, total, unpaged)
+	applySearchFallbackResponse(w, &resp, fallback)
+	writeJSON(w, 200, resp)
 }
 
 func (s *Server) komgaSeriesNew(w http.ResponseWriter, r *http.Request) {
@@ -384,6 +389,9 @@ func (s *Server) patchKomgaSeriesMetadata(w http.ResponseWriter, r *http.Request
 		err = json.Unmarshal(patch.ReadingDirection, patch.SeriesMetadataPatch.ReadingDirection)
 	}
 	if err != nil {
+		if writeMaxBytesError(w, err) {
+			return
+		}
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
@@ -605,6 +613,7 @@ func (s *Server) komgaBookPage(w http.ResponseWriter, r *http.Request, seriesID 
 		return
 	}
 	firstSort, sorts := querySorts(r)
+	var fallback database.SearchFallbackInfo
 	items, total, err := s.store.BooksPage(r.Context(), database.BookQuery{
 		Search:             filters.Search,
 		LibraryIDs:         filters.LibraryIDs,
@@ -622,6 +631,7 @@ func (s *Server) komgaBookPage(w http.ResponseWriter, r *http.Request, seriesID 
 		Unpaged:            unpaged,
 		Sort:               firstSort,
 		Sorts:              sorts,
+		SearchFallback:     &fallback,
 	})
 	if err != nil {
 		s.writeDBError(w, r, err)
@@ -632,7 +642,9 @@ func (s *Server) komgaBookPage(w http.ResponseWriter, r *http.Request, seriesID 
 		s.writeDBError(w, r, err)
 		return
 	}
-	writeJSON(w, 200, makePage(out, page, size, total, unpaged))
+	resp := makePage(out, page, size, total, unpaged)
+	applySearchFallbackResponse(w, &resp, fallback)
+	writeJSON(w, 200, resp)
 }
 
 func (s *Server) komgaBookByID(w http.ResponseWriter, r *http.Request) {
@@ -871,6 +883,9 @@ func (s *Server) patchKomgaBookReadProgress(w http.ResponseWriter, r *http.Reque
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&request); err != nil {
+		if writeMaxBytesError(w, err) {
+			return
+		}
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
@@ -1303,6 +1318,9 @@ func (s *Server) patchKomgaBookMetadata(w http.ResponseWriter, r *http.Request) 
 	}
 	var patch database.BookMetadataPatch
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&patch); err != nil {
+		if writeMaxBytesError(w, err) {
+			return
+		}
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
@@ -1439,6 +1457,9 @@ func (s *Server) putSeriesProgress(w http.ResponseWriter, r *http.Request) {
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&request); err != nil {
+		if writeMaxBytesError(w, err) {
+			return
+		}
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
@@ -1463,26 +1484,22 @@ func (s *Server) putSeriesProgress(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) publishBookChangedForBook(ctx context.Context, book database.Book) {
-	if s == nil || s.sse == nil || book.ID == "" {
+	if s == nil || s.sse == nil || s.store == nil || book.ID == "" || strings.TrimSpace(book.LibraryID) == "" {
+		return
+	}
+	enabled, libProvider, isUnionMember, found, err := s.store.LibrarySSEAccessInfo(ctx, book.LibraryID)
+	if err != nil || !found || !enabled || isUnionMember {
 		return
 	}
 	var isNSFW bool
-	var libProvider string
-	if s.store != nil {
-		var seriesNSFW, bookNSFW int
-		if err := s.store.DB().QueryRowContext(ctx, `
+	var seriesNSFW, bookNSFW int
+	if err := s.store.DB().QueryRowContext(ctx, `
 SELECT coalesce(sm.is_nsfw, 0), coalesce(bm.bgm_is_nsfw, 0)
 FROM books b
 LEFT JOIN series_metadata sm ON sm.series_id = b.series_id
 LEFT JOIN book_metadata bm ON bm.book_id = b.id
 WHERE b.id = ?`, book.ID).Scan(&seriesNSFW, &bookNSFW); err == nil {
-			isNSFW = seriesNSFW != 0 || bookNSFW != 0
-		}
-		if book.LibraryID != "" {
-			if lib, err := s.store.LibraryBasic(ctx, book.LibraryID); err == nil {
-				libProvider = lib.ProviderType
-			}
-		}
+		isNSFW = seriesNSFW != 0 || bookNSFW != 0
 	}
 	payload := map[string]any{
 		"bookId":    book.PublicID(),
@@ -1492,9 +1509,7 @@ WHERE b.id = ?`, book.ID).Scan(&seriesNSFW, &bookNSFW); err == nil {
 	if isNSFW {
 		payload["isNsfw"] = true
 	}
-	s.sse.PublishMatchingSubscriber("BookChanged", payload, func(sub sseSubscriber) bool {
-		return s.allowCatalogSSEEvent(ctx, sub, book.LibraryID, libProvider, isNSFW)
-	})
+	s.publishCatalogSSEEvent(ctx, "BookChanged", payload, book.LibraryID, libProvider, isNSFW)
 }
 
 func (s *Server) notifyBangumiTracker(ctx context.Context, seriesID string) {
@@ -1802,8 +1817,8 @@ func bookReadProgressDTO(progress database.BookReadProgress) map[string]any {
 	if progress.ReadDate != nil {
 		ts = progress.ReadDate.UTC()
 	}
-	readDateStr := ts.Format(time.RFC3339)
-	lastModStr := progress.UpdatedAt.UTC().Format(time.RFC3339)
+	readDateStr := ts.Format(time.RFC3339Nano)
+	lastModStr := progress.UpdatedAt.UTC().Format(time.RFC3339Nano)
 	return map[string]any{
 		"completed":    progress.Completed,
 		"page":         page,

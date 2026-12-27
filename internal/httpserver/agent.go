@@ -334,20 +334,22 @@ func (s *Server) agentListSeries(w http.ResponseWriter, r *http.Request) {
 		sc.ShowNSFW = true
 		queryCtx = database.WithUserScope(queryCtx, sc)
 	}
+	var fallback database.SearchFallbackInfo
 	items, total, err := s.store.SeriesPage(queryCtx, database.SeriesQuery{
-		LibraryIDs:    libIDs,
-		Search:        searchTerm,
-		Publishers:    listQuery(r, "publisher"),
-		Genres:        listQuery(r, "genre"),
-		Tags:          listQuery(r, "tag"),
-		Authors:       listQuery(r, "author"),
-		Statuses:      listQuery(r, "status"),
-		ScrapeStatus:  q.Get("scrape_status"),
-		IncludeHidden: includeHidden,
-		NSFWMode:      nsfwMode,
-		Page:          page,
-		Size:          size,
-		Sort:          q.Get("sort"),
+		LibraryIDs:     libIDs,
+		Search:         searchTerm,
+		Publishers:     listQuery(r, "publisher"),
+		Genres:         listQuery(r, "genre"),
+		Tags:           listQuery(r, "tag"),
+		Authors:        listQuery(r, "author"),
+		Statuses:       listQuery(r, "status"),
+		ScrapeStatus:   q.Get("scrape_status"),
+		IncludeHidden:  includeHidden,
+		NSFWMode:       nsfwMode,
+		Page:           page,
+		Size:           size,
+		Sort:           q.Get("sort"),
+		SearchFallback: &fallback,
 	})
 	if err != nil {
 		s.writeDBError(w, r, err)
@@ -399,13 +401,18 @@ func (s *Server) agentListSeries(w http.ResponseWriter, r *http.Request) {
 	if total > 0 {
 		totalPages = int((total + int64(size) - 1) / int64(size))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"items":         compact,
 		"page":          page,
 		"size":          size,
 		"totalElements": total,
 		"totalPages":    totalPages,
-	})
+	}
+	if fallback.FallbackApplied {
+		applySearchFallbackHeaders(w, fallback)
+		resp["searchFallback"] = newSearchFallbackDTO(fallback)
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) agentGetSeries(w http.ResponseWriter, r *http.Request) {

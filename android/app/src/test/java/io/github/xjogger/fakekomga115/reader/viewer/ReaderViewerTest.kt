@@ -1203,6 +1203,50 @@ class ReaderViewerTest {
         }
     }
 
+    @Test
+    fun pagerViewerPinsVisibleDoubleSpreadPagesAndUnpinsSymmetricallyOnTurnAndRecycle() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val activity = controller.get()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val pages = (1..4).map { ReaderPage(it, PageSize(400, 800)) }
+        val store = ReaderPageStore(temporary.newFolder(), { true }) { _, _, _ -> awaitCancellation() }
+        val spec = ViewerSpec(
+            ReadingMode.LEFT_TO_RIGHT, ScaleType.FIT_SCREEN, ZoomStart.AUTOMATIC, false, false, false,
+            dualPageSplit = false, dualPageInvert = false, dualPageRotateToFit = false, dualPageRotateToFitInvert = false,
+            doublePages = true, shiftDoublePages = false, webtoonSidePadding = 0, webtoonDoubleTapZoom = false,
+            webtoonDisableZoomOut = false, pageTransitions = false, alwaysShowChapterTransition = true, autoBackground = false,
+        )
+        val events = TestEvents(ReadingMode.LEFT_TO_RIGHT)
+        val book = ReaderBook("book-pin", "series", "Volume", "1", 1)
+        val viewer = PagerViewer(activity, scope, store, book, pages, spec, events, 1)
+        events.viewer = viewer
+        try {
+            activity.setContentView(FrameLayout(activity).apply {
+                addView(viewer.view, FrameLayout.LayoutParams(800, 600))
+            })
+            layout(viewer.view)
+            assertEquals(1, store.pinnedRefCount(book.id, 1))
+            assertEquals(1, store.pinnedRefCount(book.id, 2))
+            assertEquals(0, store.pinnedRefCount(book.id, 3))
+            assertEquals(0, store.pinnedRefCount(book.id, 4))
+
+            viewer.move(true)
+            layout(viewer.view)
+            assertEquals(0, store.pinnedRefCount(book.id, 1))
+            assertEquals(0, store.pinnedRefCount(book.id, 2))
+            assertEquals(1, store.pinnedRefCount(book.id, 3))
+            assertEquals(1, store.pinnedRefCount(book.id, 4))
+
+            viewer.recycle()
+            assertEquals(0, store.pinnedRefCount(book.id, 3))
+            assertEquals(0, store.pinnedRefCount(book.id, 4))
+        } finally {
+            scope.cancel()
+            store.close()
+            controller.destroy()
+        }
+    }
+
     private fun withViewer(
         mode: ReadingMode,
         scale: ScaleType = ScaleType.FIT_SCREEN,

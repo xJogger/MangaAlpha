@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -661,5 +662,98 @@ func TestPutSameSizeOverwritePreservesDiskFileOnSQLiteBusyTimeout(t *testing.T) 
 	}
 	if len(stats) != 2 || stats[1].Type != TypePage || stats[1].Files != 1 || stats[1].Bytes != 128 {
 		t.Fatalf("cache_stats_rollup = %+v, want page(1, 128) matching real disk", stats)
+	}
+}
+
+type stubCodedSQLiteErr struct {
+	code int
+	msg  string
+}
+
+func (e stubCodedSQLiteErr) Error() string { return e.msg }
+func (e stubCodedSQLiteErr) Code() int     { return e.code }
+
+func TestIsOptionalDiskSpaceErrorAndSQLiteFullGracefulDegradation(t *testing.T) {
+	// 1. Unit matrix: ENOSPC, EDQUOT, SQLITE_FULL (primary & extended), and Windows 112/39.
+	if !isOptionalDiskSpaceError(&os.PathError{Op: "write", Path: "x", Err: syscall.ENOSPC}) {
+		t.Fatal("expected wrapped ENOSPC to be recognized")
+	}
+	if !isOptionalDiskSpaceError(&os.PathError{Op: "write", Path: "x", Err: syscall.EDQUOT}) {
+		t.Fatal("expected wrapped EDQUOT to be recognized")
+	}
+	if !isOptionalDiskSpaceError(fmt.Errorf("upsert: %w", stubCodedSQLiteErr{code: 13, msg: "sqlite error 13"})) {
+		t.Fatal("expected SQLITE_FULL primary code 13 to be recognized")
+	}
+	if !isOptionalDiskSpaceError(fmt.Errorf("upsert: %w", stubCodedSQLiteErr{code: 13 | (1 << 8), msg: "sqlite ext error"})) {
+		t.Fatal("expected SQLITE_FULL extended code (code&0xff == 13) to be recognized")
+	}
+	if isOptionalDiskSpaceError(stubCodedSQLiteErr{code: 19, msg: "constraint failed"}) {
+		t.Fatal("SQLITE_CONSTRAINT (19) must not be treated as disk-full")
+	}
+	if isOptionalDiskSpaceError(&os.PathError{Op: "write", Path: "x", Err: os.ErrPermission}) {
+		t.Fatal("os.ErrPermission must not be treated as disk-full")
+	}
+
+	winFull112 := &os.PathError{Op: "write", Path: "C:\\cache\\x", Err: syscall.Errno(112)}
+	winFull39 := &os.PathError{Op: "write", Path: "C:\\cache\\x", Err: syscall.Errno(39)}
+	if !isOptionalDiskSpaceErrorForOS(winFull112, "windows") {
+		t.Fatal("expected Windows ERROR_DISK_FULL (112) to be recognized on windows")
+	}
+	if !isOptionalDiskSpaceErrorForOS(winFull39, "windows") {
+		t.Fatal("expected Windows ERROR_HANDLE_DISK_FULL (39) to be recognized on windows")
+	}
+	if isOptionalDiskSpaceErrorForOS(winFull112, "linux") || isOptionalDiskSpaceErrorForOS(winFull39, "linux") {
+		t.Fatal("Windows errno 112/39 must not falsely match Linux EHOSTDOWN/ENOTEMPTY")
+	}
+
+	// 2. End-to-end real modernc.org/sqlite SQLITE_FULL (code 13) via PRAGMA max_page_count:
+	//    Optional cache writes in GetOrLoad MUST degrade gracefully and return payload with nil error.
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "sqlite-full.db")
+	store, err := database.OpenTestStore(t, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	mgr, err := New(store, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	var curPages int
+	if err := store.DB().QueryRowContext(ctx, `PRAGMA page_count`).Scan(&curPages); err != nil {
+		t.Fatalf("PRAGMA page_count: %v", err)
+	}
+	// Cap max_page_count at current page_count so inserting a multi-page row triggers genuine SQLITE_FULL (13).
+	if _, err := store.DB().ExecContext(ctx, fmt.Sprintf(`PRAGMA max_page_count = %d`, curPages)); err != nil {
+		t.Fatalf("PRAGMA max_page_count: %v", err)
+	}
+
+	// Verify direct Put hits real modernc.org/sqlite SQLITE_FULL (code 13) and is recognized.
+	bigKey := "range:" + strings.Repeat("k", 16384)
+	payload := []byte("valid-comic-range-bytes")
+	putErr := mgr.Put(ctx, TypeRange, bigKey, payload, 1<<20)
+	if putErr == nil {
+		t.Fatal("expected Put to fail with real SQLITE_FULL under capped max_page_count")
+	}
+	if code := database.SQLiteErrorCode(putErr) & 0xff; code != 13 {
+		t.Fatalf("Put SQLiteErrorCode = %d (err=%v), want 13 (SQLITE_FULL)", code, putErr)
+	}
+	if !isOptionalDiskSpaceError(putErr) {
+		t.Fatalf("isOptionalDiskSpaceError(%v) = false, want true", putErr)
+	}
+
+	// Under WithOptionalCacheWrites, GetOrLoad MUST degrade cleanly and return payload with err == nil.
+	optCtx := database.WithOptionalCacheWrites(ctx, slog.New(slog.DiscardHandler))
+	got, hit, err := mgr.GetOrLoad(optCtx, TypeRange, bigKey+"-opt", 1<<20, func(context.Context) ([]byte, error) {
+		return payload, nil
+	})
+	if err != nil {
+		t.Fatalf("GetOrLoad with OptionalCacheWrites under SQLITE_FULL failed: %v", err)
+	}
+	if hit || !bytes.Equal(got, payload) {
+		t.Fatalf("GetOrLoad returned (hit=%v, len=%d), want (false, %d)", hit, len(got), len(payload))
 	}
 }

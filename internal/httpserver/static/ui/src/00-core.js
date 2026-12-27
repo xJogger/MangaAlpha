@@ -1122,7 +1122,45 @@
       if (hdrRev != null && hdrRev !== '') syncCatalogRevision(hdrRev);
       if (data && typeof data === 'object' && !Array.isArray(data)) syncCatalogRevision(data);
     }
+    const fbAppliedHdr = resp.headers && typeof resp.headers.get === 'function'
+      ? resp.headers.get('X-MA-Search-Fallback-Applied')
+      : null;
+    if ((fbAppliedHdr === '1' || fbAppliedHdr === 'true') && data && typeof data === 'object' && !Array.isArray(data) && !data.searchFallback) {
+      const rawHdr = resp.headers.get('X-MA-Search-Fallback-Query') || '';
+      let fbQuery = rawHdr;
+      try { fbQuery = decodeURIComponent(rawHdr.replace(/\+/g, ' ')); } catch (_) {}
+      data.searchFallback = { applied: true, fallbackQuery: fbQuery };
+    }
     return data;
+  }
+
+  /** @param {string} url @param {any} [opts] @returns {Promise<{ blob: Blob, resp: Response }>} */
+  async function fetchAuthenticatedBlob(url, opts = {}) {
+    const uid = currentUserId(), headers = Object.assign({ 'X-FK115-UI': '1' }, opts.headers || {});
+    if (uid && headers['X-FK115-User-Id'] == null) headers['X-FK115-User-Id'] = uid;
+    const expectedUid = headers['X-FK115-User-Id'] || uid;
+    const assertCurrent = () => {
+      if (opts.signal?.aborted || (opts.isCurrent && !opts.isCurrent()) || currentUserId() !== expectedUid) { const e = new Error('Aborted'); e.name = 'AbortError'; throw e; }
+    };
+    assertCurrent();
+    /** @type {RequestInit} */
+    const fetchOpts = { method: (opts.method || 'GET').toUpperCase(), credentials: 'same-origin', headers };
+    if (opts.body !== undefined) { headers['Content-Type'] = 'application/json'; fetchOpts.body = typeof opts.body === 'string' ? opts.body : JSON.stringify(opts.body); }
+    if (opts.signal) fetchOpts.signal = opts.signal;
+    const resp = await fetch(url, fetchOpts);
+    assertCurrent();
+    if (!resp || !resp.ok) {
+      let data = /** @type {any} */ ({});
+      const ct = (resp && resp.headers && typeof resp.headers.get === 'function' && resp.headers.get('content-type')) || '';
+      if (resp && typeof resp.json === 'function' && (ct.includes('application/json') || resp.status === 401 || resp.status === 409)) { try { data = (await resp.json()) || {}; } catch (_) {} }
+      assertCurrent();
+      if (resp && resp.status === 409 && (data.error === 'USER_CONTEXT_MISMATCH' || data.code === 'USER_CONTEXT_MISMATCH')) throw recoverUserContext();
+      if (resp && resp.status === 401 && !opts.allow401) throw recoverUnauthorized(data);
+      const st = (resp && Number(resp.status)) || 0, raw = String((data && (data.message || data.error)) || '').trim(), code = String((data && (data.code || data.error)) || '').trim();
+      const err = /** @type {any} */ (new Error((typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.translateApiError === 'function') ? MA.i18n.translateApiError(code, raw, st) : (raw || `请求失败 (${st})`)));
+      err.status = st; err.code = code; throw err;
+    }
+    const blob = await resp.blob(); assertCurrent(); return { blob, resp };
   }
 
   async function startOfflineDownload(url, body) {
@@ -2947,7 +2985,7 @@
     fmtBgmCollectionType, renderSeriesTrackerBadge, isRemoteMountProvider,
     isPhysicalArchiveProvider, providerLabel, libraryByID, librarySourceText,
     ensureLibrariesLoaded, formatScheduleSummary, pipelineStageLabel, toast,
-    stopPolling, schedulePoll, api, startOfflineDownload, recoverUserContext,
+    stopPolling, schedulePoll, api, fetchAuthenticatedBlob, startOfflineDownload, recoverUserContext,
     recoverUnauthorized, closeModal, openModal, closeConfirmModal, confirmModal,
     xhrUploadFormData, uploadFileInChunks, renderActionMenu, actionMenuItem,
     closeActionMenu, navigate, renderShell, seriesVersionURL, seriesCardHTML,

@@ -1896,7 +1896,7 @@ LIMIT ?`
 		clauses = append(clauses, `NOT EXISTS (SELECT 1 FROM series_metadata sm WHERE sm.series_id=s.id AND sm.is_nsfw=1)`)
 	}
 	folded := cjk.SearchKey(search)
-	phrase := cjk.FTSQueryPhrase(search)
+	phrase := safeFTSQueryPhrase(search)
 	if folded == "" || phrase == "" {
 		return []Author{}, nil
 	}
@@ -1997,7 +1997,7 @@ func (s *Store) AuthorsPage(ctx context.Context, q AuthorQuery) ([]Author, int64
 	usedFTS := false
 	if search != "" {
 		folded := cjk.SearchKey(search)
-		phrase := cjk.FTSQueryPhrase(search)
+		phrase := safeFTSQueryPhrase(search)
 		if folded == "" || phrase == "" {
 			return []Author{}, 0, nil
 		}

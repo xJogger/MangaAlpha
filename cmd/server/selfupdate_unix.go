@@ -79,7 +79,7 @@ func restartPreviousUnix(exe string, args, environ []string, cause error) error 
 	if exe == "" {
 		return cause
 	}
-	_, _ = fmt.Fprintln(os.Stderr, cause, "正在重新启动旧版本。")
+	_, _ = fmt.Fprintln(os.Stderr, updater.FormatApplyFailure(cause), "正在重新启动旧版本。")
 	return errors.Join(cause, updater.UpdateError("重新启动旧版本失败", syscall.Exec(exe, args, environ)))
 }
 
@@ -94,7 +94,7 @@ func execWithRollback(target string, args, environ []string, rollback func() err
 	if err := rollback(); err != nil {
 		return errors.Join(execErr, updater.UpdateError("恢复旧版本失败", err))
 	}
-	_, _ = fmt.Fprintln(os.Stderr, execErr, "已恢复旧版本文件，正在重启。")
+	_, _ = fmt.Fprintln(os.Stderr, updater.FormatApplyFailure(execErr), "已恢复旧版本文件，正在重启。")
 	// Restoring the executable or current link makes target resolve to the old binary.
 	if err := exec(target, args, environ); err != nil {
 		return errors.Join(execErr, updater.UpdateError("重新启动旧版本失败", err))

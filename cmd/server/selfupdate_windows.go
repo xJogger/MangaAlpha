@@ -50,7 +50,7 @@ func applySelfUpdateAndRestart(plan updater.SelfUpdatePlan, origArgs, _ []string
 	rollback, targetPath, err := updater.ApplyWindowsSwap(plan)
 	if err != nil {
 		if trayMode {
-			showMessageBox("MangaAlpha 更新失败", err.Error(), mbOK|mbIconError)
+			showMessageBox("MangaAlpha 更新失败", updater.FormatApplyFailure(err), mbOK|mbIconError)
 		}
 		return err
 	}
@@ -75,7 +75,7 @@ func applySelfUpdateAndRestart(plan updater.SelfUpdatePlan, origArgs, _ []string
 	if err := cmd.Start(); err != nil {
 		err = errors.Join(updater.UpdateError("启动新版本失败", err), rollback())
 		if trayMode {
-			showMessageBox("MangaAlpha 重启失败", err.Error(), mbOK|mbIconError)
+			showMessageBox("MangaAlpha 重启失败", updater.FormatApplyFailure(err), mbOK|mbIconError)
 		}
 		return err
 	}

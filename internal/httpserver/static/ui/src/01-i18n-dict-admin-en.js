@@ -1244,6 +1244,11 @@
       '反馈已提交（{id}）': 'Feedback submitted ({id})',
       '提交反馈失败': 'Failed to submit feedback',
       '官方反馈服务暂时不可达': 'Official feedback service is temporarily unreachable',
+      '导出堆内存快照 (Heap pprof)': 'Export Heap Snapshot (Heap pprof)',
+      '导出协程快照 (Goroutine pprof)': 'Export Goroutine Snapshot (Goroutine pprof)',
+      '正在采集快照…': 'Capturing snapshot…',
+      '已开始下载 {name}': 'Started downloading {name}',
+      '导出性能快照失败': 'Failed to export pprof snapshot',
     };
   }
 

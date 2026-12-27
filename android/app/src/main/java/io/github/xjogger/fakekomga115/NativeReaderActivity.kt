@@ -74,11 +74,13 @@ import io.github.xjogger.fakekomga115.reader.controller.ReaderEpubFallbackContro
 import io.github.xjogger.fakekomga115.reader.controller.ReaderEpubFallbackHost
 import io.github.xjogger.fakekomga115.reader.controller.ReaderMagnifierHost
 import io.github.xjogger.fakekomga115.reader.controller.ReaderMagnifierSessionController
+import io.github.xjogger.fakekomga115.reader.controller.ReaderProgressConflictController
 import io.github.xjogger.fakekomga115.reader.controller.ReaderSettingsAndFilterController
 import io.github.xjogger.fakekomga115.reader.controller.ReaderSettingsHost
 import io.github.xjogger.fakekomga115.reader.data.EpubUnsupportedCode
 import io.github.xjogger.fakekomga115.reader.data.LowBandwidthState
 import io.github.xjogger.fakekomga115.reader.data.PageHalf
+import io.github.xjogger.fakekomga115.reader.data.PrefetchWindowTarget
 import io.github.xjogger.fakekomga115.reader.data.ProgressUpdate
 import io.github.xjogger.fakekomga115.reader.data.ReaderApi
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
@@ -86,6 +88,8 @@ import io.github.xjogger.fakekomga115.reader.data.ReaderHttpError
 import io.github.xjogger.fakekomga115.reader.data.ReaderPage
 import io.github.xjogger.fakekomga115.reader.data.ReaderPageStore
 import io.github.xjogger.fakekomga115.reader.data.ReaderProgress
+import io.github.xjogger.fakekomga115.reader.data.RemoteProgressConflictState
+import io.github.xjogger.fakekomga115.reader.data.selectSlidingPrefetchPages
 import io.github.xjogger.fakekomga115.reader.data.loadProgressDisplay
 import io.github.xjogger.fakekomga115.reader.data.pollLoadStatus
 import io.github.xjogger.fakekomga115.reader.data.shouldOfferOneShotLowBandwidth
@@ -125,6 +129,7 @@ import io.github.xjogger.fakekomga115.reader.ui.ReaderPageAction
 import io.github.xjogger.fakekomga115.reader.ui.ReaderPageActionsSheet
 import io.github.xjogger.fakekomga115.reader.ui.ReaderPageIndicator
 import io.github.xjogger.fakekomga115.reader.ui.ReaderPageJumpOverlay
+import io.github.xjogger.fakekomga115.reader.ui.ReaderProgressConflictBanner
 import io.github.xjogger.fakekomga115.reader.ui.ReaderQuickSetting
 import io.github.xjogger.fakekomga115.reader.ui.ReaderQuickSettingsSheet
 import io.github.xjogger.fakekomga115.reader.ui.ReaderRgbaFilterCanvas
@@ -223,8 +228,18 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private var sessionLowBandwidth = false
     private var dismissedForBook = false
     private var inspecting: Job? = null
-    private var prefetch: Job? = null
     private var selectedPage: Int? = null
+    private val progressConflictController = ReaderProgressConflictController(
+        scope = readerScope,
+        isIncognito = { incognito },
+        isActive = { !closing && !isDestroyed && status == null },
+        activeBookId = { book?.id },
+        currentPage = { page },
+        currentPageFinished = { pageFinished },
+        totalPages = { pages.size },
+        apiProvider = { api },
+        progressProvider = { progress },
+    )
     private var inspectedWebtoon = false
     private var neighbors: Job? = null
     private var changingVolume: Job? = null
@@ -280,7 +295,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             override val book: ReaderBook? get() = this@NativeReaderActivity.book
             override val page: Int get() = this@NativeReaderActivity.page
             override val selectedPage: Int? get() = this@NativeReaderActivity.selectedPage
-            override val hasPrefetchJob: Boolean get() = prefetch != null
+            override val hasPrefetchJob: Boolean get() = ::store.isInitialized && store.hasActivePrefetchWindow
             override val effectiveMode: ReadingMode get() = this@NativeReaderActivity.effectiveMode
             override val readingDirection: SeriesReadingDirection get() = this@NativeReaderActivity.readingDirection
             override val bookReadingDirectionHint: ReadingMode? get() = this@NativeReaderActivity.bookReadingDirectionHint
@@ -736,6 +751,19 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                     null
                 },
             )
+            val conflictBanner = progressConflictController.state as? RemoteProgressConflictState.ConflictBanner
+            if (conflictBanner != null && status == null && activeUnlock == null && sheet == null &&
+                !pageJumpOpen && pageActionsTarget == null && !incognito
+            ) {
+                ReaderProgressConflictBanner(
+                    state = conflictBanner,
+                    onJump = { book?.let { current -> progressConflictController.acceptConflict(current, ::seek) } },
+                    onDismiss = { book?.let(progressConflictController::dismissConflict) },
+                    modifier = Modifier.align(Alignment.TopCenter)
+                        .windowInsetsPadding(chromeInsets.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                        .padding(top = if (visible) 68.dp else 12.dp),
+                )
+            }
             ReaderChromeVisibility(
                 visible = visible && total > 0,
                 modifier = Modifier.align(Alignment.BottomCenter),
@@ -914,6 +942,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         pageActionsTarget = null
         pageJumpOpen = false
         opening?.cancel()
+        progressConflictController.reset()
         epubController.reset()
         removeViewer()
         if (openingBookId != id) {
@@ -1017,9 +1046,9 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                 book = loadedBook
                 pages = loadedPages
                 bookReadingDirectionHint = pagesResponse.readingDirectionHint ?: loadedBook.readingDirectionHint
-                page = (if (requestedPage <= 0) loadedBook.resumePage else requestedPage).coerceIn(1, loadedPages.size)
                 pageHalf = requestedHalf
                 pageFinished = requestedHalf == PageHalf.FULL
+                page = progressConflictController.prepareForOpen(loadedBook, requestedPage, pageFinished, loadedPages.size)
                 if (firstVolume && !incognito && settingsController.settings?.webDefault() == true) {
                     switchToWeb()
                     return@launch
@@ -1034,6 +1063,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                 status = null
                 viewport.visibility = View.VISIBLE
                 renderViewer()
+                progressConflictController.probeOnce(loadedBook, loadedPages.size)
                 loadNeighbors(loadedBook)
                 applyAppearance()
             } catch (cancel: CancellationException) {
@@ -1312,12 +1342,12 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     override fun selected(page: Int?) {
         if (selectedPage == page) return
         selectedPage = page
-        cancelPageBackground()
+        inspecting?.cancel()
+        inspecting = null
     }
 
     private fun cancelPageBackground() {
-        prefetch?.cancel()
-        prefetch = null
+        if (::store.isInitialized) store.cancelPrefetchWindow()
         inspecting?.cancel()
         inspecting = null
     }
@@ -1327,19 +1357,20 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         if (closing || status != null || page !in 1..pages.size) return
         selected(page)
         if (ready && this.page == page && this.pageFinished == pageFinished && pageHalf == half) {
-            if (resumed && prefetch == null) {
+            if (resumed && !store.hasActivePrefetchWindow) {
                 inspectWebtoon()
                 prefetchNext()
             }
             return
         }
-        val shouldPrefetch = !ready || this.page != page || prefetch == null
+        val shouldPrefetch = !ready || this.page != page || !store.hasActivePrefetchWindow
         val turned = ready && this.page != page
         this.page = page
         pageHalf = half
         this.pageFinished = pageFinished
         ready = true
         if (turned) {
+            progressConflictController.onUserTurnedPage()
             magnifierController.dismissFreeLoupe(releaseCache = true)
             magnifierController.dismissBubblePopup(pageChanged = true)
         }
@@ -1348,7 +1379,9 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             val instantPager = !effectiveMode.isWebtoonType &&
                 viewerSpec?.instantPageTurns(EinkWaterRipple.process.isSupported) == true
             if (turned && !einkMode && !instantPager && shouldRefreshOnPageTurn()) refreshAfterPageTurn()
-            progress?.viewed(current, page, pages.size, pageFinished)
+            if (!progressConflictController.shouldDeferInitialOverwrite(current, page, pages.size, turned)) {
+                progress?.viewed(current, page, pages.size, pageFinished)
+            }
             if (shouldPrefetch) {
                 inspectWebtoon()
                 prefetchNext()
@@ -1359,45 +1392,34 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private fun prefetchNext() {
         val current = book ?: return
         val activeViewer = viewer
-        prefetch?.cancel()
         if (settingsController.isOffloadCapabilitiesPending) {
-            prefetch = null
+            store.cancelPrefetchWindow(current.id)
             return
         }
-        val upcoming = selectPrefetchPages(pages, page, activeViewer?.adjacentPreloadedPages.orEmpty())
-        if (upcoming.isEmpty()) {
-            prefetch = null
-            return
+        val skipPages = activeViewer?.adjacentPreloadedPages.orEmpty() + page
+        val upcoming = selectSlidingPrefetchPages(pages, page, skipPages)
+        val activeWindow = buildSet {
+            add(page)
+            addAll(skipPages)
+            for (entry in upcoming) add(entry.number)
         }
-        prefetch = readerScope.launch {
-            for (entry in upcoming) {
-                try {
-                    val offloadReqs = if (einkMode) {
-                        activeViewer?.offloadRequestsForPrefetch(entry).orEmpty()
-                    } else {
-                        emptyList()
-                    }
-                    if (offloadReqs.isNotEmpty()) {
-                        for (req in offloadReqs) {
-                            store.prefetchWithOffload(current, entry, req)
-                        }
-                    } else {
-                        store.prefetch(current, entry)
-                    }
-                } catch (cancel: CancellationException) {
-                    throw cancel
-                } catch (_: Exception) {
-                    break
-                }
+        val targets = upcoming.map { entry ->
+            val offloadReqs = if (einkMode) {
+                activeViewer?.offloadRequestsForPrefetch(entry).orEmpty()
+            } else {
+                emptyList()
             }
+            PrefetchWindowTarget(entry, offloadReqs)
         }
+        store.updatePrefetchWindow(current, targets, activeWindowPages = activeWindow)
     }
 
     private fun seek(target: Int) {
         if (!closing && status == null && target in 1..pages.size) {
             magnifierController.dismissFreeLoupe(releaseCache = true)
             magnifierController.dismissBubblePopup(pageChanged = true)
-            cancelPageBackground()
+            inspecting?.cancel()
+            inspecting = null
             viewer?.seek(target)
         }
     }
@@ -1927,7 +1949,9 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         }
         val current = book
         if (ready && current != null && status == null && selectedPage == page) {
-            progress?.viewed(current, page, pages.size, pageFinished)
+            if (!progressConflictController.shouldDeferInitialOverwrite(current, page, pages.size, turned = false)) {
+                progress?.viewed(current, page, pages.size, pageFinished)
+            }
             inspectWebtoon()
             prefetchNext()
         }
@@ -1989,6 +2013,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         pageActionsTarget = null
         pageJumpOpen = false
         opening?.cancel()
+        progressConflictController.cancel()
         settingsController.cancelJobs()
         cancelPageBackground()
         neighbors?.cancel()
@@ -2049,6 +2074,9 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE && ::store.isInitialized) {
+            store.trimMemory(aggressive = einkMode || level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+        }
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             magnifierController.releaseFreeLoupeHdBitmap()
             BubbleDetectorNative.releaseMicroUNetArena()
@@ -2058,6 +2086,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     // Release retained fallback bubble bitmaps and the MicroUNet native arena on teardown.
     override fun onDestroy() {
         pendingGallerySave = null
+        progressConflictController.cancel()
         epubController.cancel()
         settingsController.cancelJobs()
         magnifierController.destroy()

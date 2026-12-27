@@ -688,3 +688,292 @@ func TestPersistentSchemaContainsZeroRuntimeCustomSQLiteFunctions(t *testing.T) 
 		t.Fatalf("expected > 10 persistent sqlite_master schema objects, got %d", checked)
 	}
 }
+
+func TestSearchCH16SpecialSymbolsAndOperatorsZeroSyntaxError(t *testing.T) {
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "search-ch16-symbols.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ctx := t.Context()
+	if err := store.UpsertLibrary(ctx, Library{ID: "lib1", Name: "Main", RootCID: "r1", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	seriesSeeds := []struct {
+		id   string
+		name string
+	}{
+		{"s_rezero", "Re:Zero - 从零开始的异世界生活"},
+		{"s_fate", "Fate/stay night [Heaven's Feel]"},
+		{"s_cpp", "C++ Primer 漫画版"},
+		{"s_star", "A*B 冒险记"},
+		{"s_brackets", "[无修正] 【汉化】 测试漫画"},
+		{"s_quote_paren", `带"引号"与(括号)的作品`},
+		{"s_ops", "Do NOT OR NEAR Story"},
+		{"s_title_foo", "Title Foo 示例作品"},
+	}
+	for i, seed := range seriesSeeds {
+		ts := time.Date(2025, 1, i+1, 0, 0, 0, 0, time.UTC).Format(time.RFC3339)
+		insertCatalogSeries(t, store, "lib1", seed.id, seed.name, []catalogBookTime{{created: ts, modified: ts}})
+	}
+	if err := store.WaitSearchIndexReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	mustHit := []struct {
+		query  string
+		wantID string
+	}{
+		{"Re:Zero", "s_rezero"},
+		{"Re:Zero - 从零开始的异世界生活", "s_rezero"},
+		{"Fate/stay night", "s_fate"},
+		{"Fate / stay night", "s_fate"},
+		{"C++", "s_cpp"},
+		{"A*B", "s_star"},
+		{"A * B", "s_star"},
+		{"[无修正]", "s_brackets"},
+		{"【汉化】", "s_brackets"},
+		{`"引号"`, "s_quote_paren"},
+		{"(括号)", "s_quote_paren"},
+		{"NOT", "s_ops"},
+		{"OR", "s_ops"},
+		{"NEAR", "s_ops"},
+		{"title:foo", "s_title_foo"},
+	}
+	for _, tc := range mustHit {
+		sItems, sTotal, err := store.SeriesPage(ctx, SeriesQuery{Search: tc.query, Size: 20})
+		if err != nil {
+			t.Fatalf("SeriesPage(%q) returned syntax/query error: %v", tc.query, err)
+		}
+		foundSeries := false
+		for _, it := range sItems {
+			if it.ID == tc.wantID {
+				foundSeries = true
+				break
+			}
+		}
+		if sTotal == 0 || !foundSeries {
+			t.Fatalf("SeriesPage(%q) total=%d items=%v, expected to contain %s", tc.query, sTotal, sItems, tc.wantID)
+		}
+
+		bItems, bTotal, err := store.BooksPage(ctx, BookQuery{Search: tc.query, Size: 20})
+		if err != nil {
+			t.Fatalf("BooksPage(%q) returned syntax/query error: %v", tc.query, err)
+		}
+		foundBook := false
+		for _, it := range bItems {
+			if it.SeriesID == tc.wantID {
+				foundBook = true
+				break
+			}
+		}
+		if bTotal == 0 || !foundBook {
+			t.Fatalf("BooksPage(%q) total=%d, expected book from series %s", tc.query, bTotal, tc.wantID)
+		}
+	}
+
+	// Arbitrary punctuation, operators, unbalanced parens/quotes, NUL, and modifier letters
+	// must NEVER return an FTS5 syntax error across SeriesPage, BooksPage, or AuthorsPage.
+	zeroErrorQueries := []string{
+		"-连字符",
+		`"-连字符"`,
+		"★☆♥♪~!?@#$%^&",
+		"+++ *** /// [] 【】",
+		"AND",
+		"NOT OR",
+		"NEAR/5",
+		"title:()",
+		"title:OR",
+		"tag:★☆",
+		"((Re:Zero",
+		"Re:Zero))",
+		"Re:Zero ) 异世界",
+		"Re:Zero () 异世界",
+		"foo^bar",
+		"series_search_fts:bar",
+		"ゝ",
+		"ゞ",
+		"ʰ",
+		"ʼ",
+		"ː",
+		"Re:Zero\x00test",
+	}
+	for _, q := range zeroErrorQueries {
+		if _, _, err := store.SeriesPage(ctx, SeriesQuery{Search: q, Size: 20}); err != nil {
+			t.Fatalf("SeriesPage(%q) unexpected error: %v", q, err)
+		}
+		if _, _, err := store.BooksPage(ctx, BookQuery{Search: q, Size: 20}); err != nil {
+			t.Fatalf("BooksPage(%q) unexpected error: %v", q, err)
+		}
+		if _, _, err := store.AuthorsPage(ctx, AuthorQuery{Search: q, Size: 20}); err != nil {
+			t.Fatalf("AuthorsPage(%q) unexpected error: %v", q, err)
+		}
+	}
+
+	// Pure decorative symbols must return 0 (never fail open to the whole catalog).
+	if _, total, err := store.SeriesPage(ctx, SeriesQuery{Search: "★☆♥♪~!?@#$%^&", Size: 20}); err != nil || total != 0 {
+		t.Fatalf("pure symbol query must return 0 without error, got total=%d err=%v", total, err)
+	}
+}
+
+func TestSearchCH16CJKSuffixFallbackStrictBoundaries(t *testing.T) {
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "search-ch16-fallback.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ctx := t.Context()
+	if err := store.UpsertLibrary(ctx, Library{ID: "lib1", Name: "Main", RootCID: "r1", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	seeds := []struct {
+		id   string
+		name string
+	}{
+		{"s_aria", "水星领航员"},
+		{"s_aria_sp", "水星领航员 特别篇"},
+		{"s_op", "海贼王 和之国"},
+		{"s_single", "进击"},
+		{"s_eng", "Dragon Ball"},
+		{"s_fma", "钢之炼金术师"},
+	}
+	for i, seed := range seeds {
+		ts := time.Date(2025, 2, i+1, 0, 0, 0, 0, time.UTC).Format(time.RFC3339)
+		insertCatalogSeries(t, store, "lib1", seed.id, seed.name, []catalogBookTime{{created: ts, modified: ts}})
+	}
+	if err := store.WaitSearchIndexReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Exact hit MUST NOT trigger fallback and MUST NOT dilute precise results.
+	exactRes, err := store.SeriesPageWithMeta(ctx, SeriesQuery{Search: "水星领航员 特别篇", Size: 20})
+	if err != nil {
+		t.Fatalf("exact SeriesPageWithMeta: %v", err)
+	}
+	if exactRes.Total != 1 || len(exactRes.Items) != 1 || exactRes.Items[0].ID != "s_aria_sp" {
+		t.Fatalf("exact search diluted/wrong: total=%d items=%+v", exactRes.Total, exactRes.Items)
+	}
+	if exactRes.Fallback.FallbackApplied || exactRes.Fallback.FallbackQuery != "" {
+		t.Fatalf("exact hit must never apply fallback: %+v", exactRes.Fallback)
+	}
+
+	// 2. Multi-word 0-hit triggers CJK suffix stripping up to 3 steps and exposes structured metadata.
+	fb3, err := store.SeriesPageWithMeta(ctx, SeriesQuery{Search: "海贼王 和之国 鬼岛 最终 典藏版", Size: 20})
+	if err != nil {
+		t.Fatalf("3-step multi-word fallback: %v", err)
+	}
+	if fb3.Total != 1 || len(fb3.Items) != 1 || fb3.Items[0].ID != "s_op" {
+		t.Fatalf("3-step fallback got total=%d items=%+v, want s_op", fb3.Total, fb3.Items)
+	}
+	if !fb3.Fallback.FallbackApplied || fb3.Fallback.OriginalQuery != "海贼王 和之国 鬼岛 最终 典藏版" ||
+		fb3.Fallback.FallbackQuery != "海贼王 和之国" || fb3.Fallback.StrippedSteps != 3 {
+		t.Fatalf("unexpected 3-step fallback meta: %+v", fb3.Fallback)
+	}
+
+	// BooksPageWithMeta mirrors the exact same fallback behavior.
+	bookFB, err := store.BooksPageWithMeta(ctx, BookQuery{Search: "海贼王 和之国 鬼岛 最终 典藏版", Size: 20})
+	if err != nil {
+		t.Fatalf("BooksPageWithMeta fallback: %v", err)
+	}
+	if bookFB.Total != 1 || len(bookFB.Items) != 1 || bookFB.Items[0].SeriesID != "s_op" ||
+		!bookFB.Fallback.FallbackApplied || bookFB.Fallback.FallbackQuery != "海贼王 和之国" || bookFB.Fallback.StrippedSteps != 3 {
+		t.Fatalf("BooksPageWithMeta fallback mismatch: total=%d meta=%+v", bookFB.Total, bookFB.Fallback)
+	}
+
+	// Exceeding 3 steps (4 CJK suffix words) MUST stop at step 3 and stay 0 hits.
+	fb4, err := store.SeriesPageWithMeta(ctx, SeriesQuery{Search: "海贼王 和之国 鬼岛 最终 典藏版 豪华版", Size: 20})
+	if err != nil {
+		t.Fatalf("4-step overflow search: %v", err)
+	}
+	if fb4.Total != 0 || fb4.Fallback.FallbackApplied {
+		t.Fatalf("4-step query must not exceed 3-step cap: total=%d meta=%+v", fb4.Total, fb4.Fallback)
+	}
+
+	// 3. Single continuous CJK word without spaces strips up to 3 trailing CJK runes.
+	contFB, err := store.SeriesPageWithMeta(ctx, SeriesQuery{Search: "水星领航员外传", Size: 20})
+	if err != nil {
+		t.Fatalf("continuous CJK fallback: %v", err)
+	}
+	if contFB.Total != 2 || !contFB.Fallback.FallbackApplied ||
+		contFB.Fallback.FallbackQuery != "水星领航员" || contFB.Fallback.StrippedSteps != 2 {
+		t.Fatalf("continuous CJK fallback mismatch: total=%d meta=%+v", contFB.Total, contFB.Fallback)
+	}
+	contOverflow, err := store.SeriesPageWithMeta(ctx, SeriesQuery{Search: "钢之炼金术师完全典藏", Size: 20})
+	if err != nil {
+		t.Fatalf("continuous CJK >3-step search: %v", err)
+	}
+	if contOverflow.Total != 0 || contOverflow.Fallback.FallbackApplied {
+		t.Fatalf("continuous CJK >3-step must stop at 3 steps: total=%d meta=%+v", contOverflow.Total, contOverflow.Fallback)
+	}
+
+	// 4. >= 2 tokens floor MUST be strictly preserved (never strip down to 1 word or < 4 continuous CJK runes).
+	for _, floorQ := range []string{
+		"进击 未知1 未知2", // step 1 leaves "进击 未知1" (2 words); must NOT strip to 1 word "进击"
+		"进击 未知",      // already 2 words; must NOT strip to 1 word "进击"
+		"钢假",         // 2 CJK chars; must NOT strip to 1 char "钢"
+		"水星领假",       // 4 continuous CJK chars (2 CJK words floor); must NOT strip to 3 chars "水星领"
+		"水星领假字",      // 5 continuous CJK chars: step 1 tries "水星领假" (0 hits), must NOT strip to 3 chars "水星领"
+	} {
+		res, err := store.SeriesPageWithMeta(ctx, SeriesQuery{Search: floorQ, Size: 20})
+		if err != nil {
+			t.Fatalf("floor query %q err=%v", floorQ, err)
+		}
+		if res.Total != 0 || res.Fallback.FallbackApplied {
+			t.Fatalf("floor query %q violated >=2 token floor: total=%d meta=%+v", floorQ, res.Total, res.Fallback)
+		}
+	}
+
+	// 5. Latin and digit tokens MUST NEVER be stripped.
+	for _, protectedQ := range []string{
+		"海贼王 和之国 Vol.2",
+		"海贼王 和之国 Part 3",
+		"海贼王 和之国 2025",
+		"海贼王 和之国 Season 2",
+		"海贼王 和之国 第2卷",
+		"Dragon Ball Super",
+		"水星领航员2",
+		"水星领航员SP",
+	} {
+		res, err := store.SeriesPageWithMeta(ctx, SeriesQuery{Search: protectedQ, Size: 20})
+		if err != nil {
+			t.Fatalf("protected Latin/digit query %q err=%v", protectedQ, err)
+		}
+		if res.Total != 0 || res.Fallback.FallbackApplied {
+			t.Fatalf("Latin/digit query %q must never strip tail token: total=%d meta=%+v", protectedQ, res.Total, res.Fallback)
+		}
+	}
+
+	// 6. Structured boolean / field / quoted queries MUST NOT be rewritten by fallback.
+	for _, structQ := range []string{
+		`tag:海贼王`,
+		`"水星领航员外传"`,
+		`海贼王 和之国 NOT 特别`,
+	} {
+		res, err := store.SeriesPageWithMeta(ctx, SeriesQuery{Search: structQ, Size: 20})
+		if err != nil {
+			t.Fatalf("structured query %q err=%v", structQ, err)
+		}
+		if res.Fallback.FallbackApplied {
+			t.Fatalf("structured query %q must not trigger fallback: %+v", structQ, res.Fallback)
+		}
+	}
+
+	// 7. Sibling sweep: CollectionSeriesPage & ReadListBooksPage support optional SearchFallback sink.
+	col, err := store.CreateCollection(ctx, "FallbackCol", false, []string{"s_op"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var colFB SearchFallbackInfo
+	colItems, colTotal, err := store.CollectionSeriesPage(ctx, col.ID, SeriesQuery{
+		Search:         "海贼王 和之国 特别篇",
+		Size:           20,
+		SearchFallback: &colFB,
+	}, false)
+	if err != nil || colTotal != 1 || len(colItems) != 1 || !colFB.FallbackApplied || colFB.FallbackQuery != "海贼王 和之国" {
+		t.Fatalf("CollectionSeriesPage fallback mismatch: total=%d items=%d meta=%+v err=%v", colTotal, len(colItems), colFB, err)
+	}
+}

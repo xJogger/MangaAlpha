@@ -10,11 +10,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
@@ -41,9 +44,28 @@ type accessTouchKey struct {
 	cacheType, key string
 }
 
+// TempFileForTest models the staged temp-file methods needed by deterministic disk fault tests.
+type TempFileForTest interface {
+	Name() string
+	Chmod(os.FileMode) error
+	Write([]byte) (int, error)
+	Sync() error
+	Close() error
+}
+
+// DiskOpsForTest injects deterministic filesystem faults for cache write testing.
+// In production, Manager.diskOps is always nil so put() runs direct *os.File calls
+// with zero interface boxing, zero locks, and zero atomic checks.
+type DiskOpsForTest struct {
+	CreateTemp func(dir, pattern string) (TempFileForTest, error)
+	Rename     func(oldpath, newpath string) error
+	Remove     func(name string) error
+}
+
 type Manager struct {
-	store *database.Store
-	root  string
+	store   *database.Store
+	root    string
+	diskOps *DiskOpsForTest
 
 	pageWrites   sync.Mutex
 	rangeWrites  *semaphore.Weighted
@@ -83,6 +105,16 @@ type flight struct {
 }
 
 func New(store *database.Store, root string) (*Manager, error) {
+	return newManager(store, root, nil)
+}
+
+// NewWithDiskOpsForTest constructs a cache Manager with immutable disk-operation hooks
+// for deterministic disk fault injection tests.
+func NewWithDiskOpsForTest(store *database.Store, root string, ops *DiskOpsForTest) (*Manager, error) {
+	return newManager(store, root, ops)
+}
+
+func newManager(store *database.Store, root string, ops *DiskOpsForTest) (*Manager, error) {
 	for _, cacheType := range []string{TypeRange, TypePage, TypePDFPage} {
 		if err := os.MkdirAll(filepath.Join(root, cacheType), 0o700); err != nil {
 			return nil, err
@@ -92,6 +124,7 @@ func New(store *database.Store, root string) (*Manager, error) {
 	return &Manager{
 		store:           store,
 		root:            root,
+		diskOps:         ops,
 		rangeWrites:     semaphore.NewWeighted(1),
 		inflight:        make(map[flightKey]*flight),
 		closeCtx:        closeCtx,
@@ -218,8 +251,9 @@ func (m *Manager) getOrLoad(
 					defer cancel()
 				}
 				err = m.put(writeCtx, cacheType, key, data, maxBytes, true)
-				if cacheType == TypeRange && database.OptionalCacheWrites(runCtx) && errors.Is(err, context.DeadlineExceeded) {
-					err = nil // The downloaded block can still be used by an active caller.
+				if database.OptionalCacheWrites(runCtx) &&
+					((cacheType == TypeRange && errors.Is(err, context.DeadlineExceeded)) || isOptionalDiskSpaceError(err)) {
+					err = nil // The downloaded block/page can still be used by an active caller.
 				}
 			}
 		}
@@ -451,6 +485,80 @@ UPDATE cache_entries SET last_access_at=? WHERE cache_key=? AND cache_type=?`)
 	committed = true
 }
 
+const (
+	sqliteErrFull        = 13  // SQLITE_FULL
+	winErrHandleDiskFull = 39  // Windows ERROR_HANDLE_DISK_FULL
+	winErrDiskFull       = 112 // Windows ERROR_DISK_FULL
+)
+
+func isOptionalDiskSpaceError(err error) bool {
+	return isOptionalDiskSpaceErrorForOS(err, runtime.GOOS)
+}
+
+func isOptionalDiskSpaceErrorForOS(err error, goos string) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) || database.IsDiskFullError(err) {
+		return true
+	}
+	var coded interface{ Code() int }
+	if errors.As(err, &coded) && coded.Code()&0xff == sqliteErrFull {
+		return true
+	}
+	if goos == "windows" {
+		if errors.Is(err, syscall.Errno(winErrDiskFull)) || errors.Is(err, syscall.Errno(winErrHandleDiskFull)) {
+			return true
+		}
+	}
+	return false
+}
+
+func writeAndCloseTempFile[F TempFileForTest](temp F, data []byte, remove func(string) error) (string, error) {
+	tempName := temp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = remove(tempName)
+		}
+	}()
+	if err := temp.Chmod(0o600); err != nil {
+		_ = temp.Close()
+		return "", err
+	}
+	if n, err := temp.Write(data); err != nil {
+		_ = temp.Close()
+		return "", err
+	} else if n != len(data) {
+		_ = temp.Close()
+		return "", io.ErrShortWrite
+	}
+	if err := temp.Sync(); err != nil {
+		_ = temp.Close()
+		return "", err
+	}
+	if err := temp.Close(); err != nil {
+		return "", err
+	}
+	cleanup = false
+	return tempName, nil
+}
+
+func (m *Manager) stageTempFile(dir string, data []byte, remove func(string) error) (string, error) {
+	if m.diskOps != nil && m.diskOps.CreateTemp != nil {
+		temp, err := m.diskOps.CreateTemp(dir, ".cache-*")
+		if err != nil {
+			return "", err
+		}
+		return writeAndCloseTempFile(temp, data, remove)
+	}
+	temp, err := os.CreateTemp(dir, ".cache-*")
+	if err != nil {
+		return "", err
+	}
+	return writeAndCloseTempFile(temp, data, os.Remove)
+}
+
 func (m *Manager) Put(ctx context.Context, cacheType, key string, data []byte, maxBytes int64) error {
 	return m.put(ctx, cacheType, key, data, maxBytes, false)
 }
@@ -461,30 +569,30 @@ func (m *Manager) put(ctx context.Context, cacheType, key string, data []byte, m
 		defer m.pageWrites.Unlock()
 	}
 	path := m.path(cacheType, key)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	temp, err := os.CreateTemp(filepath.Dir(path), ".cache-*")
+	removeFn := os.Remove
+	renameFn := os.Rename
+	if m.diskOps != nil {
+		if m.diskOps.Remove != nil {
+			removeFn = m.diskOps.Remove
+		}
+		if m.diskOps.Rename != nil {
+			renameFn = m.diskOps.Rename
+		}
+	}
+	tempName, err := m.stageTempFile(dir, data, removeFn)
 	if err != nil {
 		return err
 	}
-	tempName := temp.Name()
-	defer os.Remove(tempName)
-	if err := temp.Chmod(0o600); err != nil {
-		temp.Close()
-		return err
-	}
-	if _, err := temp.Write(data); err != nil {
-		temp.Close()
-		return err
-	}
-	if err := temp.Sync(); err != nil {
-		temp.Close()
-		return err
-	}
-	if err := temp.Close(); err != nil {
-		return err
-	}
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = removeFn(tempName)
+		}
+	}()
 	if cacheType == TypeRange {
 		if err := m.rangeWrites.Acquire(ctx, 1); err != nil {
 			return err
@@ -516,9 +624,10 @@ func (m *Manager) put(ctx context.Context, cacheType, key string, data []byte, m
 	}
 	prevInfo, prevErr := os.Stat(path)
 	existedSameSize := prevErr == nil && prevInfo.Size() == int64(len(data))
-	if err := os.Rename(tempName, path); err != nil {
+	if err := renameFn(tempName, path); err != nil {
 		return err
 	}
+	renamed = true
 	nowTime := time.Now().UTC()
 	now := nowTime.Format(time.RFC3339Nano)
 	_, err = db.ExecContext(ctx, `

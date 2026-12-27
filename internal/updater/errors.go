@@ -6,17 +6,47 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
 	"syscall"
 
+	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"github.com/xJogger/fake-komga-115/internal/releasesig"
 )
 
 const (
-	errReasonGitHubRateLimited = "GitHub 接口匿名限流，请稍后重试或更换代理节点"
-	errReasonUpstreamGateway   = "代理或远端网关返回错误"
+	errReasonGitHubRateLimited   = "GitHub 接口匿名限流，请稍后重试或更换代理节点"
+	errReasonUpstreamGateway     = "代理或远端网关返回错误"
+	errMsgRollbackManualRecovery = "恢复旧程序失败，请手动从备份文件或官方发布页重新下载恢复"
 )
+
+var (
+	// ErrRollbackFailed indicates automatic rollback after a failed swap or restart also failed.
+	ErrRollbackFailed = errors.New("rollback to previous version failed")
+	// ErrRollbackBackupMissing indicates the retained backup executable or release directory is missing during rollback.
+	ErrRollbackBackupMissing = errors.New("rollback backup executable is missing")
+	// ErrRollbackBackupCorrupted indicates the retained backup executable failed integrity verification during rollback.
+	ErrRollbackBackupCorrupted = errors.New("rollback backup executable integrity check failed")
+
+	// Path-free static Chinese apply pre-check errors preserved verbatim by FormatApplyFailure.
+	errApplyExistingOldBackup        = newStaticApplyPrecheckError("上一次升级的旧程序文件仍然存在")
+	errApplyUnsupportedUnixLayout    = newStaticApplyPrecheckError("不支持当前 Unix 自升级布局")
+	errApplyCurrentDirChanged        = newStaticApplyPrecheckError("当前版本目录已被其他进程更改")
+	errApplyInvalidReleaseTargetName = newStaticApplyPrecheckError("版本目录或程序文件名无效")
+	errApplyTargetVersionDirExists   = newStaticApplyPrecheckError("目标版本目录已存在")
+	errApplyCurrentLinkChanged       = newStaticApplyPrecheckError("当前版本链接已被其他进程更改")
+)
+
+type staticApplyPrecheckError struct {
+	msg string
+}
+
+func (e *staticApplyPrecheckError) Error() string { return e.msg }
+
+func newStaticApplyPrecheckError(msg string) error {
+	return &staticApplyPrecheckError{msg: msg}
+}
 
 type githubHTTPStatusError struct {
 	statusCode  int
@@ -96,6 +126,10 @@ func (e *updateError) Error() string {
 func (e *updateError) Unwrap() error { return e.cause }
 
 func updateErrorReason(err error) string {
+	var staticPrecheck *staticApplyPrecheckError
+	if errors.As(err, &staticPrecheck) {
+		return staticPrecheck.msg
+	}
 	switch {
 	case errors.Is(err, os.ErrPermission):
 		return "权限不足"
@@ -103,8 +137,18 @@ func updateErrorReason(err error) string {
 		return "文件或目录不存在"
 	case errors.Is(err, os.ErrExist):
 		return "文件或目录已存在"
-	case errors.Is(err, syscall.ENOSPC):
+	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT),
+		errors.Is(err, ErrInsufficientDiskSpace), database.IsDiskFullError(err),
+		(runtime.GOOS == "windows" && (errors.Is(err, syscall.Errno(112)) || errors.Is(err, syscall.Errno(39)))):
 		return "磁盘空间不足"
+	case errors.Is(err, syscall.EIO):
+		return "磁盘 I/O 错误"
+	case errors.Is(err, ErrRollbackBackupMissing):
+		return "旧版本备份文件缺失，请手动重新下载官方正式版恢复"
+	case errors.Is(err, ErrRollbackBackupCorrupted):
+		return "旧版本备份文件已损坏，请手动重新下载官方正式版恢复"
+	case errors.Is(err, ErrRollbackFailed):
+		return "自动回滚失败，请手动恢复旧版本或重新下载官方正式版"
 	case errors.Is(err, context.Canceled):
 		return "操作已取消"
 	case errors.Is(err, errUpdateChecksumMismatch):

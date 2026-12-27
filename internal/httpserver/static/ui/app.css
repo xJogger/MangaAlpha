@@ -1492,6 +1492,34 @@ img.cover-empty {
   margin: 0 0 12px;
 }
 
+.search-fallback-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--accent-40-border);
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.45;
+  min-width: 0;
+}
+
+.search-fallback-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+
+.search-fallback-close {
+  flex-shrink: 0;
+}
+
 .shelf-pager-top {
   gap: 6px;
 }

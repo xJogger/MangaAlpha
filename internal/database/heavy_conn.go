@@ -165,6 +165,8 @@ type heavyTaskConnOptions struct {
 	CacheSizeKB int
 	// Logger receives structured INFO logs of the dynamic heavy cache configuration when non-nil.
 	Logger *slog.Logger
+	// SlowQueryCfg propagates the store's slow-query logging threshold and logger.
+	SlowQueryCfg *slowQueryConfig
 	// onTempDB is an internal test observer invoked with the ephemeral *sql.DB.
 	onTempDB func(*sql.DB)
 }
@@ -218,7 +220,7 @@ func withHeavyTaskConn(ctx context.Context, dbPath string, opts heavyTaskConnOpt
 		heavySQLiteBusyTimeoutMS, fkVal, syncMode,
 	))
 
-	tempDB, err := openDatabaseSQLite(dsn)
+	tempDB, err := openDatabaseSQLiteWithConfig(dsn, opts.SlowQueryCfg)
 	if err != nil {
 		return fmt.Errorf("open heavy task sqlite: %w", err)
 	}
@@ -286,7 +288,7 @@ func withHeavyTaskDB(ctx context.Context, dbPath string, opts heavyTaskConnOptio
 		heavySQLiteBusyTimeoutMS, fkVal, syncMode, cacheKB, heavySQLiteWALAutocheckpoint,
 	))
 
-	tempDB, err := openDatabaseSQLite(dsn)
+	tempDB, err := openDatabaseSQLiteWithConfig(dsn, opts.SlowQueryCfg)
 	if err != nil {
 		return fmt.Errorf("open heavy task sqlite db: %w", err)
 	}
@@ -337,6 +339,9 @@ func (s *Store) withHeavyTaskConn(ctx context.Context, opts heavyTaskConnOptions
 	}
 	if opts.Logger == nil {
 		opts.Logger = s.logger
+	}
+	if opts.SlowQueryCfg == nil {
+		opts.SlowQueryCfg = s.slowQueryCfg
 	}
 	heavyTaskConnExecCount.Add(1)
 	return withHeavyTaskConn(ctx, s.path, opts, fn)

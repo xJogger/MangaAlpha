@@ -235,7 +235,7 @@ func main() {
 		restartDataDir = ""
 	}
 	if err := applySelfUpdateAndRestart(*pendingPlan, os.Args, os.Environ(), restartDataDir, trayMode); err != nil {
-		_, _ = fmt.Fprintln(os.Stderr, diagnostics.SanitizeText(err.Error()))
+		_, _ = fmt.Fprintln(os.Stderr, updater.FormatApplyFailure(err))
 		os.Exit(1)
 	}
 }

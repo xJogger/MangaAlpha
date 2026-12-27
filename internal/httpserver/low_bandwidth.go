@@ -38,6 +38,7 @@ const (
 
 var (
 	lowBandwidthWorkers = make(chan struct{}, defaultTranscodeWorkerSlots())
+	pageCachePutTimeout = 750 * time.Millisecond
 	errJPEGTooLarge     = errors.New("resampled JPEG is not smaller")
 )
 
@@ -119,7 +120,7 @@ func (s *Server) lowBandwidthPage(r *http.Request, bookID string, pageNumber int
 	if data != nil && s.cache != nil && ctx.Err() == nil {
 		maxBytes := s.store.Int64Setting(ctx, "page_cache_max_bytes", 1<<30)
 		optCtx := database.WithOptionalCacheWrites(ctx, s.logger)
-		putCtx, cancel := context.WithTimeout(optCtx, 250*time.Millisecond)
+		putCtx, cancel := context.WithTimeout(optCtx, pageCachePutTimeout)
 		defer cancel()
 		if err := s.cache.Put(putCtx, cache.TypePage, key, data, maxBytes); err != nil {
 			_ = database.OptionalCacheWriteError(optCtx, "upsert low_bandwidth page cache entry", err)

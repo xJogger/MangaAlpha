@@ -1047,7 +1047,8 @@ func (s *Server) mountExportLibraryEvents(w http.ResponseWriter, r *http.Request
 	lastSentCatalogRev, _ := s.store.CatalogRevision(r.Context())
 
 	// Subscribe before writing the initial SSE prelude so immediately published events are never lost.
-	ch, unsubscribe, ok := s.sse.subscribeMount(userID, lib.ID)
+	rawLastID, hasLastID := extractRawLastEventID(r)
+	ch, unsubscribe, replay, ok := s.sse.subscribeWithReplay(userID, sseChannelMount, lib.ID, rawLastID, hasLastID)
 	if !ok {
 		writeError(w, http.StatusServiceUnavailable, "SSE_CAPACITY_EXCEEDED", "Event streams are unavailable or at capacity.")
 		return
@@ -1070,6 +1071,7 @@ func (s *Server) mountExportLibraryEvents(w http.ResponseWriter, r *http.Request
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	var lastDeliveredSeq uint64
 	sendEvent := func(evt sseEvent) (wrote bool, alive bool) {
 		freshLib, freshScope, stillAllowed := s.revalidateMountStreamAccess(r.Context(), userID, lib.ID)
 		if !stillAllowed {
@@ -1083,11 +1085,40 @@ func (s *Server) mountExportLibraryEvents(w http.ResponseWriter, r *http.Request
 		if rev > lastSentCatalogRev {
 			lastSentCatalogRev = rev
 		}
-		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", evt.Event, data); err != nil {
+		if err := writeSSEFrame(w, sseEvent{ID: evt.ID, RawID: evt.RawID, Event: evt.Event, Data: data}); err != nil {
 			return false, false
 		}
 		flusher.Flush()
+		if evt.ID > lastDeliveredSeq {
+			lastDeliveredSeq = evt.ID
+		}
 		return true, true
+	}
+
+	switch replay.decision {
+	case sseReplayResyncWindow, sseReplayResyncReset, sseReplayResyncInvalid:
+		if err := writeSSEResync(w, replay.decision, replay.bootEpoch, replay.currentSeq); err != nil {
+			return
+		}
+		flusher.Flush()
+		lastDeliveredSeq = replay.currentSeq
+	case sseReplayEvents:
+		sub := sseSubscriber{userID: normalizeSSEUserID(userID), kind: sseChannelMount, libraryID: lib.ID}
+		var authCache sseReplayAuthCache
+		for _, rec := range replay.events {
+			if r.Context().Err() != nil {
+				return
+			}
+			if !s.allowReplayedSSEEvent(r.Context(), sub, rec.meta, &authCache) {
+				continue
+			}
+			if _, alive := sendEvent(rec.mountEvt); !alive {
+				return
+			}
+		}
+		if replay.currentSeq > lastDeliveredSeq {
+			lastDeliveredSeq = replay.currentSeq
+		}
 	}
 
 	for {
@@ -1097,6 +1128,9 @@ func (s *Server) mountExportLibraryEvents(w http.ResponseWriter, r *http.Request
 		case evt, open := <-ch:
 			if !open {
 				return
+			}
+			if evt.ID > 0 && evt.ID <= lastDeliveredSeq {
+				continue
 			}
 			if _, alive := sendEvent(evt); !alive {
 				return
@@ -1113,6 +1147,9 @@ func (s *Server) mountExportLibraryEvents(w http.ResponseWriter, r *http.Request
 			case evt, open := <-ch:
 				if !open {
 					return
+				}
+				if evt.ID > 0 && evt.ID <= lastDeliveredSeq {
+					continue
 				}
 				wrote, alive := sendEvent(evt)
 				if !alive {
@@ -1286,46 +1323,25 @@ WHERE b.id = ?`, resolved).Scan(&seriesNSFW, &bookNSFW)
 //   - mount channel (/api/v1/mount/.../events): enforces target library match, CanMountLibrary,
 //     and AllowNSFW (decoupled from upstream personal UI ShowNSFW).
 func (s *Server) allowCatalogSSEEvent(ctx context.Context, sub sseSubscriber, libraryID, providerType string, isNSFW bool) bool {
-	if s == nil || s.store == nil {
+	if s == nil || s.store == nil || strings.TrimSpace(libraryID) == "" {
 		return false
 	}
 	u, err := s.store.UserByID(ctx, sub.userID)
 	if err != nil || !u.Enabled {
 		return false
 	}
-	scope := u.Scope()
-	if !scope.AllowsLibraryWithProvider(libraryID, providerType) {
-		return false
-	}
-	if sub.kind == sseChannelMount {
-		if sub.libraryID != "" && sub.libraryID != libraryID {
-			return false
-		}
-		if !scope.CanMountLibrary(libraryID) {
-			return false
-		}
-		if isNSFW && !scope.AllowNSFW {
-			return false
-		}
-		return true
-	}
-	if isNSFW && !scope.EffectiveShowNSFW() {
-		return false
-	}
-	return true
+	return s.allowSSECatalogEventForUser(ctx, sub, u, libraryID, providerType, isNSFW, nil)
 }
 
 func (s *Server) publishMetadataChangedEvent(ctx context.Context, libraryID, seriesID, bookID string, isNSFW bool) {
-	if s == nil || s.sse == nil || libraryID == "" {
+	if s == nil || s.sse == nil || s.store == nil || strings.TrimSpace(libraryID) == "" {
+		return
+	}
+	enabled, libProvider, isUnionMember, found, err := s.store.LibrarySSEAccessInfo(ctx, libraryID)
+	if err != nil || !found || !enabled || isUnionMember {
 		return
 	}
 	rev, _ := s.store.CatalogRevision(ctx)
-	libProvider := ""
-	if s.store != nil {
-		if lib, err := s.store.LibraryBasic(ctx, libraryID); err == nil {
-			libProvider = lib.ProviderType
-		}
-	}
 	payload := map[string]any{
 		"libraryId":       s.publicLibraryID(ctx, libraryID),
 		"catalogRevision": rev,
@@ -1339,7 +1355,5 @@ func (s *Server) publishMetadataChangedEvent(ctx context.Context, libraryID, ser
 	if isNSFW {
 		payload["isNsfw"] = true
 	}
-	s.sse.PublishMatchingSubscriber("MetadataChanged", payload, func(sub sseSubscriber) bool {
-		return s.allowCatalogSSEEvent(ctx, sub, libraryID, libProvider, isNSFW)
-	})
+	s.publishCatalogSSEEvent(ctx, "MetadataChanged", payload, libraryID, libProvider, isNSFW)
 }
