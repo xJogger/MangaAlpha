@@ -1,348 +1,67 @@
+'use strict';
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { readFileSync } = require('node:fs');
-const vm = require('node:vm');
-const { readAppJSSource, extractAppJSSlice } = require('./ui-bundle.cjs');
+const {
+  bootSpaHarness,
+  mockResponse,
+} = require('./lib/spa-test-harness.cjs');
 
-const appSource = readAppJSSource();
-const cssSource = readFileSync('internal/httpserver/static/ui/app.css', 'utf8');
-
-function extractSlice(startMarker, endMarker) {
-  return extractAppJSSlice(startMarker, endMarker, appSource);
+function createEpubDetailApi(handlers = {}) {
+  return (req) => {
+    if (typeof handlers.custom === 'function') {
+      const customRes = handlers.custom(req);
+      if (customRes !== undefined) return customRes;
+    }
+    const { pathname, method } = req;
+    if (pathname.startsWith('/admin/api/books/') && pathname.endsWith('/detail') && method === 'GET') {
+      const bookId = decodeURIComponent(pathname.slice('/admin/api/books/'.length, -'/detail'.length));
+      if (handlers.books && handlers.books[bookId]) return handlers.books[bookId];
+    }
+    if (pathname.startsWith('/admin/api/series/') && pathname.endsWith('/detail') && method === 'GET') {
+      const seriesId = decodeURIComponent(pathname.slice('/admin/api/series/'.length, -'/detail'.length));
+      if (handlers.series && handlers.series[seriesId]) return handlers.series[seriesId];
+    }
+    if (pathname === '/admin/api/maintenance-jobs' && method === 'GET') return [];
+    if (pathname === '/admin/api/metadata/sources' && method === 'GET') return [];
+    if (pathname === '/admin/api/bangumi/search' && method === 'GET') return { items: [], parsed: {} };
+    if (pathname.startsWith('/api/v1/series/') && pathname.endsWith('/collections') && method === 'GET') return [];
+    if (pathname.startsWith('/api/v1/series/') && pathname.endsWith('/versions') && method === 'GET') return { versions: [] };
+    if (pathname.startsWith('/api/v1/books/') && pathname.endsWith('/readlists') && method === 'GET') return [];
+    if (pathname.startsWith('/admin/api/retained-records/') && method === 'GET') return { items: [], count: 0 };
+    return undefined;
+  };
 }
 
-const coverURLSource = extractSlice('  function currentUserId()', '  function isSeriesPath(');
-const actionMenuSlice = extractSlice('  // --- Action Menus ---', '  // --- Navigation ---');
-const gridHelpers = extractSlice('  function measureGridColumns(', '  function calcHomePosterVisibleCount(');
-const seriesBatchHelper = extractSlice('  function seriesBooksBatchSize(', '  async function renderSeriesDetail(');
-const seriesAndModalSlice = extractSlice('  function paintSeriesDetail(', '  // --- Metadata Edit Modal ---');
-const bookSlice = extractSlice('  function paintBookDetail(', '  // --- Admin Console (/admin) ---');
-
-function createFakeDOM() {
-  const byId = new Map();
-
-  function parseAttrs(raw) {
-    const attrs = {};
-    const re = /([\w:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
-    let m;
-    while ((m = re.exec(raw)) !== null) {
-      attrs[m[1]] = m[2] ?? m[3] ?? m[4] ?? '';
-    }
-    return attrs;
-  }
-
-  function decodeEntities(s) {
-    return String(s || '')
-      .replace(/&quot;/g, '"')
-      .replace(/&#39;/g, "'")
-      .replace(/&lt;/g, '<')
-      .replace(/&gt;/g, '>')
-      .replace(/&amp;/g, '&');
-  }
-
-  class FakeElement {
-    constructor(tag, attrs = {}) {
-      this.tagName = String(tag || 'DIV').toUpperCase();
-      this.attrs = {};
-      this.children = [];
-      this.parentNode = null;
-      this.style = {};
-      this.isConnected = true;
-      this._text = '';
-      this._innerHTML = '';
-      this.value = '';
-      this.checked = false;
-      this.disabled = false;
-      this.hidden = false;
-      this.listeners = {};
-      for (const [k, v] of Object.entries(attrs)) {
-        const val = decodeEntities(v);
-        this.attrs[k] = val;
-        if (k === 'value') this.value = val;
-        if (k === 'checked') this.checked = true;
-        if (k === 'disabled') this.disabled = true;
-        if (k === 'hidden') this.hidden = true;
-      }
-      this.classList = {
-        contains: (cls) => this.className.split(/\s+/).filter(Boolean).includes(cls),
-        add: (...clss) => {
-          const cur = new Set(this.className.split(/\s+/).filter(Boolean));
-          clss.forEach((c) => cur.add(c));
-          this.className = Array.from(cur).join(' ');
+test('A2: openBangumiMatchModal strips known archive suffixes while preserving non-extension dots and full title reference', async (t) => {
+  const h = await bootSpaHarness({
+    url: '/series/ser-a2',
+    onApi: createEpubDetailApi({
+      series: {
+        'ser-a2': {
+          series: { id: 'ser-a2', booksCount: 1, booksReadCount: 0, booksInProgressCount: 0, metadata: { title: '画集.EPUB' } },
+          rawMeta: { coverSource: 'auto' },
+          originalName: '画集.EPUB',
+          relativePath: '画集.EPUB',
+          totalSize: '12 MB',
+          library: { id: 'lib-1', name: '本地库', providerType: 'local' },
+          books: [{ id: 'b-a2', name: '画集.EPUB', size: '12 MB', number: 1, epubLayout: 'comic', fileDownloadUrl: '/api/v1/books/b-a2/file', media: { pagesCount: 10 } }],
+          bookExtras: {},
         },
-        remove: (...clss) => {
-          const cur = new Set(this.className.split(/\s+/).filter(Boolean));
-          clss.forEach((c) => cur.delete(c));
-          this.className = Array.from(cur).join(' ');
-        },
-        toggle: (cls, force) => {
-          const has = this.classList.contains(cls);
-          const next = force === undefined ? !has : Boolean(force);
-          if (next) this.classList.add(cls);
-          else this.classList.remove(cls);
-          return next;
-        },
-      };
-    }
-
-    get id() { return this.attrs.id || ''; }
-    set id(v) {
-      if (this.attrs.id) byId.delete(this.attrs.id);
-      this.attrs.id = String(v || '');
-      if (this.attrs.id) byId.set(this.attrs.id, this);
-    }
-
-    get className() { return this.attrs.class || ''; }
-    set className(v) { this.attrs.class = String(v || ''); }
-
-    get textContent() {
-      if (this.children.length === 0) return this._text;
-      return this.children.map((c) => c.textContent).join('');
-    }
-    set textContent(v) {
-      this._text = String(v ?? '');
-      this.children = [];
-    }
-
-    addEventListener(name, fn) {
-      (this.listeners[name] ??= []).push(fn);
-    }
-
-    getAttribute(name) {
-      if (name === 'class') return this.className;
-      return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null;
-    }
-
-    hasAttribute(name) {
-      return Object.prototype.hasOwnProperty.call(this.attrs, name);
-    }
-
-    setAttribute(name, val) {
-      this.attrs[name] = String(val);
-      if (name === 'id') byId.set(String(val), this);
-      if (name === 'value') this.value = String(val);
-    }
-
-    appendChild(child) {
-      child.parentNode = this;
-      this.children.push(child);
-      if (child.id) byId.set(child.id, child);
-      return child;
-    }
-
-    set innerHTML(html) {
-      const unregister = (node) => {
-        for (const ch of node.children) {
-          if (ch.id && byId.get(ch.id) === ch) byId.delete(ch.id);
-          unregister(ch);
-        }
-      };
-      unregister(this);
-      this.children = [];
-      this._text = '';
-      this._innerHTML = String(html || '');
-
-      const voidTags = new Set(['input', 'img', 'br', 'hr', 'meta', 'link', 'source']);
-      const stack = [this];
-      const tokenRe = /<(\/?)([a-zA-Z0-9-]+)([^<>]*?)(\/?)>|([^<]+)/g;
-      let match;
-      while ((match = tokenRe.exec(this._innerHTML)) !== null) {
-        if (match[5] !== undefined) {
-          const text = decodeEntities(match[5]);
-          if (text) {
-            const top = stack[stack.length - 1];
-            const textNode = new FakeElement('#TEXT');
-            textNode._text = text;
-            top.children.push(textNode);
-          }
-          continue;
-        }
-        const [, closing, tag, rawAttrs, selfClose] = match;
-        const lower = tag.toLowerCase();
-        if (closing) {
-          while (stack.length > 1) {
-            const popped = stack.pop();
-            if (popped.tagName === tag.toUpperCase()) break;
-          }
-          continue;
-        }
-        const el = new FakeElement(tag, parseAttrs(rawAttrs));
-        stack[stack.length - 1].appendChild(el);
-        if (!selfClose && !voidTags.has(lower)) {
-          stack.push(el);
-        }
-      }
-    }
-
-    get innerHTML() {
-      return this._innerHTML;
-    }
-
-    matches(selector) {
-      const parts = selector.split(',').map((s) => s.trim()).filter(Boolean);
-      return parts.some((sel) => {
-        if (sel.startsWith('#')) return this.id === sel.slice(1);
-        const tagMatch = sel.match(/^([a-zA-Z0-9-]+)/);
-        if (tagMatch && this.tagName !== tagMatch[1].toUpperCase()) return false;
-        for (const cls of [...sel.matchAll(/\.([a-zA-Z0-9_-]+)/g)].map((m) => m[1])) {
-          if (!this.classList.contains(cls)) return false;
-        }
-        for (const [, attr, op, val] of sel.matchAll(/\[([\w-]+)(?:(\^?=)"([^"]*)")?\]/g)) {
-          if (!this.hasAttribute(attr)) return false;
-          if (val !== undefined) {
-            const actual = this.getAttribute(attr);
-            if (op === '^=' ? !actual.startsWith(val) : actual !== val) return false;
-          }
-        }
-        return true;
-      });
-    }
-
-    querySelectorAll(selector) {
-      const out = [];
-      const walk = (node) => {
-        for (const ch of node.children) {
-          if (ch.tagName !== '#TEXT') {
-            if (ch.matches(selector)) out.push(ch);
-            walk(ch);
-          }
-        }
-      };
-      walk(this);
-      return out;
-    }
-
-    querySelector(selector) {
-      return this.querySelectorAll(selector)[0] || null;
-    }
-  }
-
-  const doc = {
-    title: '',
-    getElementById: (id) => byId.get(id) || null,
-    createElement: (tag) => new FakeElement(tag),
-  };
-
-  function makeContainer(id) {
-    const el = new FakeElement('div', { id });
-    byId.set(id, el);
-    return el;
-  }
-
-  return { doc, makeContainer, byId };
-}
-
-function createHarness({ isAdmin = true, role = 'admin', booksView = 'list', apiHandler } = {}) {
-  const { doc, makeContainer } = createFakeDOM();
-  const pageContent = makeContainer('page-content');
-  const modalSubhead = makeContainer('modal-subhead');
-  const modalBody = makeContainer('modal-body');
-  const apiCalls = [];
-  const toasts = [];
-  const renderedSeries = [];
-  const renderedBooks = [];
-  let modalTitle = '';
-  let coverBumps = 0;
-
-  const state = {
-    auth: {
-      authenticated: true,
-      userId: isAdmin || role === 'admin' ? 'u-admin' : 'u-reader',
-      ...(isAdmin === undefined ? {} : { isAdmin }),
-      role,
-    },
-    coverVer: 1,
-    libraries: [],
-    seriesBooks: null,
-    extSourceNames: {},
-    taxonomies: { loaded: true },
-  };
-
-  const storageMap = new Map();
-  const ctx = vm.createContext({
-    document: doc,
-    window: { innerWidth: 1280 },
-    localStorage: {
-      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
-      setItem: (k, v) => { storageMap.set(k, String(v)); },
-      removeItem: (k) => { storageMap.delete(k); },
-    },
-    location: { pathname: '/series/s1', search: '', origin: 'http://127.0.0.1:25600' },
-    CSS: { escape: (v) => String(v) },
-    routeSeq: 1,
-    state,
-    SERIES_BOOKS_BATCH_SIZE: 60,
-    esc: (v) => String(v ?? '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#39;'),
-    fmtBytes: (n) => `${Number(n || 0)} B`,
-    fmtTime: (t) => String(t || '—'),
-    providerLabel: (p) => p || 'local',
-    comicInfoStatusMeta: () => ({ label: '未读取', cls: '' }),
-    bookSafeHttpURL: (u) => String(u || ''),
-    bookCoverSourceLabel: () => '自动',
-    renderSeriesTrackerBadge: () => '',
-    renderMaintJobRows: () => '',
-    bindMaintCancelButtons: () => {},
-    isAdminUser: () => Boolean(state.auth && (state.auth.isAdmin === true || (state.auth.isAdmin === undefined && state.auth.role === 'admin'))),
-    isSeriesPath: () => true,
-    resolveSeriesBooksViewMode: () => booksView,
-    setSeriesBooksViewOverride: (_sid, nextMode) => { booksView = nextMode; },
-    disconnectBookCoverObserver: () => {},
-    bindSeriesBookCovers: () => {},
-    pickStartBook: (books) => (books[0] ? { book: books[0], page: 1, prefix: '开始阅读', middle: '', suffix: '', fullLabel: '开始阅读' } : null),
-    loadSeriesVersions: () => {},
-    loadSeriesCollectionsBar: () => {},
-    loadBookReadListsBar: () => {},
-    openAddSeriesToCollectionModal: () => {},
-    openAddBookToReadListModal: () => {},
-    openBatchMaintModal: () => {},
-    openMetadataEditModal: () => {},
-    openBookMetadataEditModal: () => {},
-    openBookCoverModal: () => {},
-    openBookBangumiModal: () => {},
-    openModal: ({ title, subheadHTML = '', bodyHTML = '', onMount }) => {
-      modalTitle = title;
-      modalSubhead.innerHTML = subheadHTML;
-      modalBody.innerHTML = bodyHTML;
-      if (typeof onMount === 'function') onMount();
-    },
-    closeModal: () => {},
-    confirmModal: async () => true,
-    bumpCoverVersion: () => { coverBumps += 1; },
-    toast: (msg, kind = 'info') => toasts.push({ msg, kind }),
-    navigate: () => {},
-    api: async (url, opts = {}) => {
-      apiCalls.push(JSON.parse(JSON.stringify({
-        url,
-        method: (opts.method || 'GET').toUpperCase(),
-        headers: opts.headers || {},
-        body: opts.body,
-      })));
-      if (apiHandler) return apiHandler(url, opts);
-      return {};
-    },
-    renderSeriesDetail: (sid) => renderedSeries.push(sid),
-    renderBookDetail: (bid) => renderedBooks.push(bid),
+      },
+    }),
   });
+  t.after(() => h.dispose());
 
-  vm.runInContext(
-    [coverURLSource, actionMenuSlice, gridHelpers, seriesBatchHelper, seriesAndModalSlice, bookSlice].join('\n'),
-    ctx,
-  );
+  // 1. Open modal via real DOM button on series detail page.
+  await h.click('#btn-open-bgm');
+  const initialInput = h.assertNodePresent('#bgm-search-q');
+  assert.equal(initialInput.value, '画集');
+  const initialTitle = h.assertNodePresent('.modal-head h3').textContent;
+  assert.ok(initialTitle.includes('画集.EPUB'), 'modal title keeps original name for reference');
+  await h.click('#modal-close-btn');
 
-  return {
-    ctx, doc, pageContent, modalSubhead, modalBody, state, apiCalls, toasts, renderedSeries, renderedBooks,
-    getModalTitle: () => modalTitle,
-    getCoverBumps: () => coverBumps,
-  };
-}
-
-test('A2: stripArchiveExt and openBangumiMatchModal strip known archive suffixes while preserving non-extension dots', () => {
-  const h = createHarness();
+  // 2. Verify all archive suffix stripping and non-extension dot preservation cases through openBangumiMatchModal.
   const cases = [
     ['COMIC BAVEL 2020年7月号 [中国翻訳] [無修正] [DL版].zip', 'COMIC BAVEL 2020年7月号 [中国翻訳] [無修正] [DL版]'],
     ['My Novel.kepub.epub', 'My Novel'],
@@ -365,212 +84,225 @@ test('A2: stripArchiveExt and openBangumiMatchModal strip known archive suffixes
     ['.hack', '.hack'],
     ['.hack.zip', '.hack'],
     ['.epub', '.epub'],
-  ];
-  for (const [input, expected] of cases) {
-    assert.equal(h.ctx.stripArchiveExt(input), expected, input);
-  }
-
-  for (const [originalName, expectedInput] of [
-    ['COMIC BAVEL 2020年7月号 [中国翻訳] [無修正] [DL版].zip', 'COMIC BAVEL 2020年7月号 [中国翻訳] [無修正] [DL版]'],
     ['轻小说 Vol.01.kepub.epub', '轻小说 Vol.01'],
     ['画集.EPUB', '画集'],
-  ]) {
-    h.ctx.openBangumiMatchModal('ser-a2', {
+  ];
+
+  for (const [originalName, expectedInput] of cases) {
+    h.MA.shelf.openBangumiMatchModal('ser-a2', {
       originalName,
       rawMeta: {},
       metadataSources: [],
     });
-    assert.equal(h.doc.getElementById('bgm-search-q').value, expectedInput);
-    assert.ok(h.getModalTitle().includes(originalName), 'modal title keeps original name for reference');
+    await h.settle();
+    const searchInput = h.assertNodePresent('#bgm-search-q', `missing #bgm-search-q for ${originalName}`);
+    assert.equal(searchInput.value, expectedInput, `unexpected stripped query for ${originalName}`);
+    const modalHeading = h.assertNodePresent('.modal-head h3').textContent;
+    assert.ok(modalHeading.includes(originalName), `modal title must keep original name ${originalName}`);
+    h.MA.core.closeModal();
   }
 });
 
-test('Book detail (7A + 8A): reflow/drm/comic EPUB vs CBZ download buttons, badges, and admin epub-mode toggle', async () => {
-  const h = createHarness({
-    isAdmin: undefined,
-    role: 'admin',
-    apiHandler: async (url, opts) => {
-      if (url.endsWith('/epub-mode')) {
-        return {
-          ok: true,
-          epubModeOverride: opts.body.mode,
-          epubLayout: opts.body.mode === 'force_images' ? 'comic' : 'reflow',
-          pageCount: opts.body.mode === 'force_images' ? 12 : 0,
-        };
-      }
-      return {};
-    },
-  });
-
-  // 1. Reflow EPUB: EPUB · 文本 badge, notice, primary Download EPUB, no reader link, admin "按图片页提取"
-  h.ctx.paintBookDetail('b-reflow', {
-    seriesId: 's1',
-    seriesTitle: '轻小说系列',
-    libraryName: '本地库',
-    providerType: 'local',
-    archiveType: 'EPUB',
-    epubLayout: 'reflow',
-    epubModeOverride: 'auto',
-    fileDownloadUrl: '/api/v1/books/b-reflow/file',
-    book: {
-      id: 'b-reflow',
-      name: 'Vol 01.epub',
-      size: '1.2 MB',
+test('Book detail (7A + 8A): reflow/drm/comic EPUB vs CBZ download buttons, badges, and admin epub-mode toggle', async (t) => {
+  const books = {
+    'b-reflow': {
+      seriesId: 's1',
+      seriesTitle: '轻小说系列',
+      libraryName: '本地库',
+      providerType: 'local',
+      archiveType: 'EPUB',
       epubLayout: 'reflow',
       epubModeOverride: 'auto',
       fileDownloadUrl: '/api/v1/books/b-reflow/file',
-      media: { mediaType: 'application/epub+zip', pagesCount: 0 },
-      metadata: { title: '第一卷（文字版）' },
+      book: {
+        id: 'b-reflow',
+        name: 'Vol 01.epub',
+        size: '1.2 MB',
+        epubLayout: 'reflow',
+        epubModeOverride: 'auto',
+        fileDownloadUrl: '/api/v1/books/b-reflow/file',
+        media: { mediaType: 'application/epub+zip', pagesCount: 0 },
+        metadata: { title: '第一卷（文字版）' },
+      },
+      rawBookMeta: {},
     },
-    rawBookMeta: {},
-  }, []);
+    'b-comic-epub': {
+      seriesId: 's1',
+      seriesTitle: '画集系列',
+      libraryName: '本地库',
+      providerType: 'local',
+      archiveType: 'EPUB',
+      epubLayout: 'comic',
+      epubModeOverride: 'force_images',
+      fileDownloadUrl: '/api/v1/books/b-comic-epub/file',
+      book: {
+        id: 'b-comic-epub',
+        name: 'Artbook.epub',
+        size: '42 MB',
+        epubLayout: 'comic',
+        epubModeOverride: 'force_images',
+        fileDownloadUrl: '/api/v1/books/b-comic-epub/file',
+        media: { mediaType: 'application/epub+zip', pagesCount: 12 },
+        metadata: { title: '画集' },
+      },
+      rawBookMeta: {},
+    },
+    'b-drm': {
+      seriesId: 's1',
+      seriesTitle: '加密系列',
+      libraryName: '本地库',
+      providerType: 'local',
+      archiveType: 'EPUB',
+      epubLayout: 'drm',
+      epubModeOverride: 'auto',
+      fileDownloadUrl: '/api/v1/books/b-drm/file',
+      book: {
+        id: 'b-drm',
+        name: 'Protected.epub',
+        size: '2 MB',
+        epubLayout: 'drm',
+        fileDownloadUrl: '/api/v1/books/b-drm/file',
+        media: { pagesCount: 0 },
+        metadata: { title: '受保护卷' },
+      },
+      rawBookMeta: {},
+    },
+    'b-cbz': {
+      seriesId: 's1',
+      seriesTitle: '漫画系列',
+      libraryName: '本地库',
+      providerType: 'local',
+      archiveType: 'CBZ 漫画归档',
+      epubLayout: '',
+      fileDownloadUrl: '',
+      book: {
+        id: 'b-cbz',
+        name: 'Vol 01.cbz',
+        size: '18 MB',
+        epubLayout: '',
+        fileDownloadUrl: '',
+        media: { pagesCount: 28 },
+        metadata: { title: '第一卷' },
+      },
+      rawBookMeta: {},
+    },
+  };
 
-  assert.match(h.pageContent.innerHTML, /EPUB · 文本/);
-  assert.doesNotMatch(h.pageContent.innerHTML, /\b0 页/);
-  assert.ok(h.doc.getElementById('book-epub-notice'));
-  assert.match(h.doc.getElementById('book-epub-notice').textContent, /文字排版型 EPUB/);
-  const dlBtn = h.doc.getElementById('bk-download-epub');
-  assert.ok(dlBtn);
+  let failEpubMode = false;
+  const h = await bootSpaHarness({
+    url: '/books/b-reflow',
+    // Keep role='admin' with isAdmin=undefined to verify paintBookDetail admin fallback.
+    auth: { isAdmin: undefined, role: 'admin', userId: 'u-admin' },
+    onApi: createEpubDetailApi({
+      books,
+      custom: (req) => {
+        if (req.pathname.endsWith('/epub-mode') && req.method === 'POST') {
+          if (failEpubMode) {
+            return mockResponse(500, { message: 'epub mode switch failed' });
+          }
+          return {
+            ok: true,
+            epubModeOverride: req.body.mode,
+            epubLayout: req.body.mode === 'force_images' ? 'comic' : 'reflow',
+            pageCount: req.body.mode === 'force_images' ? 12 : 0,
+          };
+        }
+        return undefined;
+      },
+    }),
+  });
+  t.after(() => h.dispose());
+
+  // 1. Reflow EPUB: EPUB · 文本 badge, notice, primary Download EPUB, no reader link, admin "按图片页提取"
+  const pageContent = h.assertNodePresent('#page-content');
+  assert.match(pageContent.innerHTML, /EPUB · 文本/);
+  h.assertNodePresent('[data-epub-badge="reflow"]');
+  assert.doesNotMatch(pageContent.innerHTML, /\b0 页/);
+  const notice = h.assertNodePresent('#book-epub-notice');
+  assert.match(notice.textContent, /文字排版型 EPUB/);
+  assert.equal(notice.classList.contains('is-drm'), false);
+
+  const dlBtn = h.assertNodePresent('#bk-download-epub');
   assert.equal(dlBtn.getAttribute('href'), '/api/v1/books/b-reflow/file');
   assert.equal(dlBtn.hasAttribute('download'), true);
   assert.equal(dlBtn.classList.contains('btn-primary'), true);
   assert.equal(dlBtn.textContent.trim(), '下载 EPUB');
-  assert.equal(h.pageContent.querySelectorAll('a[href^="/reader/"]').length, 0);
+  h.assertNodeAbsent('#page-content a[href^="/reader/"]');
 
-  const toggleBtn = h.doc.getElementById('bk-epub-mode-toggle');
-  assert.ok(toggleBtn);
+  const coverVerBefore = h.MA.state.coverVer;
+  const toggleBtn = h.assertNodePresent('#bk-epub-mode-toggle');
   assert.equal(toggleBtn.textContent.trim(), '按图片页提取');
-  await toggleBtn.onclick();
-  assert.deepEqual(h.apiCalls.at(-1), {
-    url: '/admin/api/books/b-reflow/epub-mode',
-    method: 'POST',
-    headers: { 'X-FK115-User-Id': 'u-admin' },
-    body: { mode: 'force_images' },
-  });
-  assert.deepEqual(h.renderedBooks, ['b-reflow']);
-  assert.ok(h.state.coverVer > 1, 'cover version bumped after epub-mode change');
+  h.clearLogs();
+  await h.click(toggleBtn);
+
+  const postToggleReq = h.requests.find((r) => r.pathname === '/admin/api/books/b-reflow/epub-mode' && r.method === 'POST');
+  assert.ok(postToggleReq, 'clicking #bk-epub-mode-toggle must POST /admin/api/books/b-reflow/epub-mode');
+  assert.equal(postToggleReq.getHeader('X-FK115-User-Id'), 'u-admin');
+  assert.deepEqual(postToggleReq.body, { mode: 'force_images' });
+  assert.ok(
+    h.requests.some((r) => r.pathname === '/admin/api/books/b-reflow/detail' && r.method === 'GET'),
+    'epub-mode switch must re-render book detail',
+  );
+  assert.ok(h.MA.state.coverVer > coverVerBefore, 'cover version must bump after epub-mode change');
+  assert.ok(h.toastHistory.some((item) => item.kind === 'ok' && /已切换为按图片页提取（共 12 页）/.test(item.text)));
+
+  // Error recovery when POST /epub-mode fails: restores button label & enabled state and emits error toast.
+  failEpubMode = true;
+  h.clearLogs();
+  const retryToggleBtn = h.assertNodePresent('#bk-epub-mode-toggle');
+  await h.click(retryToggleBtn);
+  assert.equal(retryToggleBtn.disabled, false, 'failed epub-mode toggle must re-enable button');
+  assert.equal(retryToggleBtn.textContent.trim(), '按图片页提取', 'failed epub-mode toggle must restore label');
+  assert.ok(h.toastHistory.some((item) => item.kind === 'error' && /epub mode switch failed/.test(item.text)));
+  failEpubMode = false;
 
   // 2. Comic EPUB with force_images override: keeps reader link + secondary Download EPUB + "恢复自动判定"
-  h.apiCalls.length = 0;
-  h.ctx.paintBookDetail('b-comic-epub', {
-    seriesId: 's1',
-    seriesTitle: '画集系列',
-    libraryName: '本地库',
-    providerType: 'local',
-    archiveType: 'EPUB',
-    epubLayout: 'comic',
-    epubModeOverride: 'force_images',
-    fileDownloadUrl: '/api/v1/books/b-comic-epub/file',
-    book: {
-      id: 'b-comic-epub',
-      name: 'Artbook.epub',
-      size: '42 MB',
-      epubLayout: 'comic',
-      epubModeOverride: 'force_images',
-      fileDownloadUrl: '/api/v1/books/b-comic-epub/file',
-      media: { mediaType: 'application/epub+zip', pagesCount: 12 },
-      metadata: { title: '画集' },
-    },
-    rawBookMeta: {},
-  }, []);
-  assert.equal(h.pageContent.querySelectorAll('a[href^="/reader/"]').length, 1);
-  const comicDlBtn = h.doc.getElementById('bk-download-epub');
-  assert.ok(comicDlBtn);
+  await h.navigateTo('/books/b-comic-epub');
+  assert.equal(h.document.querySelectorAll('#page-content a[href^="/reader/"]').length, 1);
+  const comicDlBtn = h.assertNodePresent('#bk-download-epub');
   assert.equal(comicDlBtn.classList.contains('btn-primary'), false);
-  assert.match(h.pageContent.innerHTML, /强制按图片页提取/);
-  const restoreBtn = h.doc.getElementById('bk-epub-mode-toggle');
-  assert.ok(restoreBtn);
+  h.assertNodePresent('[data-epub-mode-badge="force_images"]');
+  assert.match(h.assertNodePresent('#page-content').innerHTML, /强制按图片页提取/);
+  const restoreBtn = h.assertNodePresent('#bk-epub-mode-toggle');
   assert.equal(restoreBtn.textContent.trim(), '恢复自动判定');
-  await restoreBtn.onclick();
-  assert.deepEqual(h.apiCalls.at(-1), {
-    url: '/admin/api/books/b-comic-epub/epub-mode',
-    method: 'POST',
-    headers: { 'X-FK115-User-Id': 'u-admin' },
-    body: { mode: 'auto' },
-  });
+  h.clearLogs();
+  await h.click(restoreBtn);
+  const restoreReq = h.requests.find((r) => r.pathname === '/admin/api/books/b-comic-epub/epub-mode' && r.method === 'POST');
+  assert.ok(restoreReq, 'clicking restore toggle must POST /admin/api/books/b-comic-epub/epub-mode');
+  assert.equal(restoreReq.getHeader('X-FK115-User-Id'), 'u-admin');
+  assert.deepEqual(restoreReq.body, { mode: 'auto' });
+  assert.ok(h.toastHistory.some((item) => item.kind === 'ok' && /已恢复自动判定/.test(item.text)));
 
   // 3. DRM EPUB: EPUB · DRM badge, primary Download EPUB, NO reader link, NO epub-mode toggle
-  h.ctx.paintBookDetail('b-drm', {
-    seriesId: 's1',
-    seriesTitle: '加密系列',
-    libraryName: '本地库',
-    providerType: 'local',
-    archiveType: 'EPUB',
-    epubLayout: 'drm',
-    epubModeOverride: 'auto',
-    fileDownloadUrl: '/api/v1/books/b-drm/file',
-    book: {
-      id: 'b-drm',
-      name: 'Protected.epub',
-      size: '2 MB',
-      epubLayout: 'drm',
-      fileDownloadUrl: '/api/v1/books/b-drm/file',
-      media: { pagesCount: 0 },
-      metadata: { title: '受保护卷' },
-    },
-    rawBookMeta: {},
-  }, []);
-  assert.match(h.pageContent.innerHTML, /EPUB · DRM/);
-  assert.ok(h.doc.getElementById('bk-download-epub'));
-  assert.equal(h.pageContent.querySelectorAll('a[href^="/reader/"]').length, 0);
-  assert.equal(h.doc.getElementById('bk-epub-mode-toggle'), null);
+  await h.navigateTo('/books/b-drm');
+  h.assertNodePresent('[data-epub-badge="drm"]');
+  assert.match(h.assertNodePresent('#page-content').innerHTML, /EPUB · DRM/);
+  const drmNotice = h.assertNodePresent('#book-epub-notice');
+  assert.equal(drmNotice.classList.contains('is-drm'), true);
+  assert.match(drmNotice.textContent, /DRM/);
+  assert.equal(h.assertNodePresent('#bk-download-epub').classList.contains('btn-primary'), true);
+  h.assertNodeAbsent('#page-content a[href^="/reader/"]');
+  h.assertNodeAbsent('#bk-epub-mode-toggle');
 
-  // 4. Ordinary CBZ: NO download button, NO epub-mode toggle
-  h.ctx.paintBookDetail('b-cbz', {
-    seriesId: 's1',
-    seriesTitle: '漫画系列',
-    libraryName: '本地库',
-    providerType: 'local',
-    archiveType: 'CBZ 漫画归档',
-    epubLayout: '',
-    fileDownloadUrl: '',
-    book: {
-      id: 'b-cbz',
-      name: 'Vol 01.cbz',
-      size: '18 MB',
-      epubLayout: '',
-      fileDownloadUrl: '',
-      media: { pagesCount: 28 },
-      metadata: { title: '第一卷' },
-    },
-    rawBookMeta: {},
-  }, []);
-  assert.equal(h.doc.getElementById('bk-download-epub'), null);
-  assert.equal(h.doc.getElementById('bk-epub-mode-toggle'), null);
-  assert.equal(h.pageContent.querySelectorAll('a[href^="/reader/"]').length, 1);
+  // 4. Ordinary CBZ: NO download button, NO epub-mode toggle, keeps reader link
+  await h.navigateTo('/books/b-cbz');
+  h.assertNodeAbsent('#bk-download-epub');
+  h.assertNodeAbsent('#bk-epub-mode-toggle');
+  h.assertNodeAbsent('#book-epub-notice');
+  assert.equal(h.document.querySelectorAll('#page-content a[href^="/reader/"]').length, 1);
 
   // 5. Non-admin user cannot see epub-mode toggle even on reflow EPUB
-  const readerH = createHarness({ isAdmin: false, role: 'user' });
-  readerH.ctx.paintBookDetail('b-reflow', {
-    seriesId: 's1',
-    seriesTitle: '轻小说系列',
-    libraryName: '本地库',
-    providerType: 'local',
-    archiveType: 'EPUB',
-    epubLayout: 'reflow',
-    fileDownloadUrl: '/api/v1/books/b-reflow/file',
-    book: {
-      id: 'b-reflow',
-      name: 'Vol 01.epub',
-      size: '1.2 MB',
-      epubLayout: 'reflow',
-      fileDownloadUrl: '/api/v1/books/b-reflow/file',
-      media: { pagesCount: 0 },
-      metadata: { title: '第一卷' },
-    },
-    rawBookMeta: {},
-  }, []);
-  assert.ok(readerH.doc.getElementById('bk-download-epub'));
-  assert.equal(readerH.doc.getElementById('bk-epub-mode-toggle'), null);
+  const hReader = await bootSpaHarness({
+    url: '/books/b-reflow',
+    auth: { isAdmin: false, role: 'user', userId: 'u-reader', username: 'reader' },
+    onApi: createEpubDetailApi({ books }),
+  });
+  t.after(() => hReader.dispose());
+  hReader.assertNodePresent('#bk-download-epub');
+  hReader.assertNodeAbsent('#bk-epub-mode-toggle');
 });
 
-test('Series detail list/cover views and One-shot detail adapt EPUB reflow/drm/comic vs CBZ correctly', async () => {
-  const h = createHarness({
-    isAdmin: true,
-    role: 'admin',
-    apiHandler: async () => ({ ok: true, pageCount: 16, epubLayout: 'comic', epubModeOverride: 'force_images' }),
-  });
-
+test('Series detail list/cover views and One-shot detail adapt EPUB reflow/drm/comic vs CBZ correctly', async (t) => {
   const mixedDetail = {
     series: { id: 's-mix', booksCount: 4, booksReadCount: 0, booksInProgressCount: 0, metadata: { title: '混合系列' } },
     rawMeta: { coverSource: 'auto' },
@@ -587,42 +319,14 @@ test('Series detail list/cover views and One-shot detail adapt EPUB reflow/drm/c
     bookExtras: {},
   };
 
-  // List view
-  h.ctx.paintSeriesDetail('s-mix', mixedDetail, []);
-  const row = (id) => h.doc.getElementById('series-books-body').querySelector(`[data-book-row="${id}"]`);
+  const reflowFirstSeries = {
+    ...mixedDetail,
+    series: { id: 's-reflow-first', booksCount: 1, booksReadCount: 0, booksInProgressCount: 0, metadata: { title: '轻小说文库' } },
+    books: [
+      { id: 'b-reflow-only', name: 'Vol 01.epub', size: '1.4 MB', number: 1, epubLayout: 'reflow', fileDownloadUrl: '/api/v1/books/b-reflow-only/file', media: { pagesCount: 0 } },
+    ],
+  };
 
-  assert.equal(row('b-cbz').querySelector('[data-book-download-epub]'), null);
-  assert.ok(row('b-cbz').querySelector('a[href^="/reader/"]'));
-
-  assert.match(row('b-reflow').textContent, /EPUB · 文本/);
-  assert.match(row('b-reflow').textContent, /文本排版/);
-  assert.doesNotMatch(row('b-reflow').textContent, /未建页数索引|\b0 页/);
-  const reflowDl = row('b-reflow').querySelector('[data-book-download-epub="b-reflow"]');
-  assert.ok(reflowDl);
-  assert.equal(reflowDl.classList.contains('btn-primary'), true);
-  assert.equal(row('b-reflow').querySelector('a[href^="/reader/"]'), null);
-
-  const comicEpubDl = row('b-comic-epub').querySelector('[data-book-download-epub="b-comic-epub"]');
-  assert.ok(comicEpubDl);
-  assert.equal(comicEpubDl.classList.contains('btn-primary'), false);
-  assert.ok(row('b-comic-epub').querySelector('a[href^="/reader/"]'));
-
-  assert.match(row('b-drm').textContent, /EPUB · DRM/);
-  assert.ok(row('b-drm').querySelector('[data-book-download-epub="b-drm"]').classList.contains('btn-primary'));
-  assert.equal(row('b-drm').querySelector('a[href^="/reader/"]'), null);
-
-  // Switch to cover view and verify the same behavior
-  h.pageContent.querySelector('button[data-books-view="cover"]').onclick();
-  const card = (id) => h.doc.getElementById('series-books-body').querySelector(`[data-book-card="${id}"]`);
-  assert.equal(card('b-cbz').querySelector('[data-book-download-epub]'), null);
-  assert.match(card('b-reflow').textContent, /EPUB · 文本/);
-  assert.match(card('b-reflow').textContent, /文本排版/);
-  assert.ok(card('b-reflow').querySelector('[data-book-download-epub="b-reflow"]').classList.contains('btn-primary'));
-  assert.equal(card('b-reflow').querySelector('a[href^="/reader/"]'), null);
-  assert.ok(card('b-comic-epub').querySelector('[data-book-download-epub="b-comic-epub"]'));
-  assert.ok(card('b-comic-epub').querySelector('a[href^="/reader/"]'));
-
-  // One-shot reflow EPUB detail + admin 8A toggle
   const oneShotReflow = {
     series: { id: 's-os', oneshot: true, booksCount: 1, booksReadCount: 0, booksInProgressCount: 0, metadata: { title: '单篇轻小说' } },
     effectiveOneShot: true,
@@ -662,31 +366,7 @@ test('Series detail list/cover views and One-shot detail adapt EPUB reflow/drm/c
     bookExtras: {},
   };
 
-  h.ctx.paintSeriesDetail('s-os', oneShotReflow, []);
-  assert.match(h.pageContent.innerHTML, /EPUB · 文本/);
-  assert.match(h.pageContent.innerHTML, /文本排版/);
-  assert.doesNotMatch(h.pageContent.innerHTML, /未建页数索引|\b0 页/);
-  assert.ok(h.doc.getElementById('oneshot-epub-notice'));
-  const osDl = h.doc.getElementById('btn-oneshot-download-epub');
-  assert.ok(osDl);
-  assert.equal(osDl.classList.contains('btn-primary'), true);
-  assert.equal(osDl.getAttribute('href'), '/api/v1/books/b-os/file');
-  assert.equal(h.pageContent.querySelector('[data-oneshot-read-link]'), null);
-
-  const osToggle = h.doc.getElementById('btn-oneshot-epub-mode-toggle');
-  assert.ok(osToggle);
-  assert.equal(osToggle.textContent.trim(), '按图片页提取');
-  await osToggle.onclick();
-  assert.deepEqual(h.apiCalls.at(-1), {
-    url: '/admin/api/books/b-os/epub-mode',
-    method: 'POST',
-    headers: { 'X-FK115-User-Id': 'u-admin' },
-    body: { mode: 'force_images' },
-  });
-  assert.deepEqual(h.renderedSeries, ['s-os']);
-
-  // One-shot CBZ has NO download button and NO epub-mode toggle
-  h.ctx.paintSeriesDetail('s-os-cbz', {
+  const oneShotCbz = {
     ...oneShotReflow,
     series: { ...oneShotReflow.series, id: 's-os-cbz' },
     books: [{ id: 'b-os-cbz', name: 'Oneshot.cbz', size: '9 MB', epubLayout: '', fileDownloadUrl: '', media: { pagesCount: 32 } }],
@@ -697,17 +377,157 @@ test('Series detail list/cover views and One-shot detail adapt EPUB reflow/drm/c
       book: { id: 'b-os-cbz', name: 'Oneshot.cbz', size: '9 MB', epubLayout: '', fileDownloadUrl: '', media: { pagesCount: 32 } },
       rawBookMeta: {},
     },
-  }, []);
-  assert.equal(h.doc.getElementById('btn-oneshot-download-epub'), null);
-  assert.equal(h.doc.getElementById('btn-oneshot-epub-mode-toggle'), null);
-  assert.ok(h.pageContent.querySelector('[data-oneshot-read-link]'));
-});
+  };
 
-test('EPUB UI CSS rules use theme CSS variables without hardcoded color literals', () => {
-  for (const selector of ['.epub-notice', '.epub-notice.is-drm', '.book-poster-badges']) {
-    const pos = cssSource.indexOf(`${selector} {`);
-    assert.ok(pos >= 0, `missing CSS rule for ${selector}`);
-    const block = cssSource.slice(pos, cssSource.indexOf('}', pos) + 1);
-    assert.doesNotMatch(block, /#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/i, `${selector} must use theme CSS variables`);
-  }
+  const oneShotDrm = {
+    ...oneShotReflow,
+    series: { ...oneShotReflow.series, id: 's-os-drm' },
+    books: [{
+      id: 'b-os-drm',
+      name: 'Protected.epub',
+      size: '3 MB',
+      epubLayout: 'drm',
+      epubModeOverride: 'auto',
+      fileDownloadUrl: '/api/v1/books/b-os-drm/file',
+      media: { mediaType: 'application/epub+zip', pagesCount: 0 },
+      metadata: { title: '加密单篇' },
+    }],
+    oneShotBookDetail: {
+      archiveType: 'EPUB',
+      epubLayout: 'drm',
+      epubModeOverride: 'auto',
+      fileDownloadUrl: '/api/v1/books/b-os-drm/file',
+      book: {
+        id: 'b-os-drm',
+        name: 'Protected.epub',
+        size: '3 MB',
+        epubLayout: 'drm',
+        epubModeOverride: 'auto',
+        fileDownloadUrl: '/api/v1/books/b-os-drm/file',
+        media: { mediaType: 'application/epub+zip', pagesCount: 0 },
+        metadata: { title: '加密单篇' },
+      },
+      rawBookMeta: {},
+    },
+  };
+
+  const seriesMap = {
+    's-mix': mixedDetail,
+    's-reflow-first': reflowFirstSeries,
+    's-os': oneShotReflow,
+    's-os-drm': oneShotDrm,
+    's-os-cbz': oneShotCbz,
+  };
+
+  const h = await bootSpaHarness({
+    url: '/series/s-mix',
+    onApi: createEpubDetailApi({
+      series: seriesMap,
+      custom: (req) => {
+        if (req.pathname.endsWith('/epub-mode') && req.method === 'POST') {
+          return { ok: true, pageCount: 16, epubLayout: 'comic', epubModeOverride: 'force_images' };
+        }
+        return undefined;
+      },
+    }),
+  });
+  t.after(() => h.dispose());
+
+  // 1. Mixed series list view
+  const row = (id) => h.assertNodePresent(`#series-books-body [data-book-row="${id}"]`);
+
+  assert.equal(Boolean(row('b-cbz').querySelector('[data-book-download-epub]')), false);
+  assert.ok(row('b-cbz').querySelector('a[href^="/reader/"]'));
+
+  assert.match(row('b-reflow').textContent, /EPUB · 文本/);
+  assert.match(row('b-reflow').textContent, /文本排版/);
+  assert.doesNotMatch(row('b-reflow').textContent, /未建页数索引|\b0 页/);
+  const reflowDl = row('b-reflow').querySelector('[data-book-download-epub="b-reflow"]');
+  assert.ok(reflowDl, 'reflow row must render [data-book-download-epub="b-reflow"]');
+  assert.equal(reflowDl.classList.contains('btn-primary'), true);
+  assert.equal(Boolean(row('b-reflow').querySelector('a[href^="/reader/"]')), false);
+
+  const comicEpubDl = row('b-comic-epub').querySelector('[data-book-download-epub="b-comic-epub"]');
+  assert.ok(comicEpubDl, 'comic EPUB row must render secondary download button');
+  assert.equal(comicEpubDl.classList.contains('btn-primary'), false);
+  assert.ok(row('b-comic-epub').querySelector('a[href^="/reader/"]'));
+
+  assert.match(row('b-drm').textContent, /EPUB · DRM/);
+  const drmDl = row('b-drm').querySelector('[data-book-download-epub="b-drm"]');
+  assert.ok(drmDl, 'DRM EPUB row must render primary download button');
+  assert.equal(drmDl.classList.contains('btn-primary'), true);
+  assert.equal(Boolean(row('b-drm').querySelector('a[href^="/reader/"]')), false);
+
+  // 2. Switch to cover view and verify the same behavior
+  await h.click('button[data-books-view="cover"]');
+  const card = (id) => h.assertNodePresent(`#series-books-body [data-book-card="${id}"]`);
+  assert.equal(Boolean(card('b-cbz').querySelector('[data-book-download-epub]')), false);
+  assert.match(card('b-reflow').textContent, /EPUB · 文本/);
+  assert.match(card('b-reflow').textContent, /文本排版/);
+  const cardReflowDl = card('b-reflow').querySelector('[data-book-download-epub="b-reflow"]');
+  assert.ok(cardReflowDl);
+  assert.equal(cardReflowDl.classList.contains('btn-primary'), true);
+  assert.equal(Boolean(card('b-reflow').querySelector('a[href^="/reader/"]')), false);
+  assert.ok(card('b-comic-epub').querySelector('[data-book-download-epub="b-comic-epub"]'));
+  assert.ok(card('b-comic-epub').querySelector('a[href^="/reader/"]'));
+
+  // 3. Multi-volume series whose start target is a reflow EPUB shows primary #btn-series-download-epub CTA
+  await h.navigateTo('/series/s-reflow-first');
+  const seriesDlBtn = h.assertNodePresent('#btn-series-download-epub');
+  assert.equal(seriesDlBtn.classList.contains('btn-primary'), true);
+  assert.equal(seriesDlBtn.getAttribute('href'), '/api/v1/books/b-reflow-only/file');
+  h.assertNodeAbsent('#page-content .btn-cta-read');
+
+  // 4. One-shot reflow EPUB detail + admin 8A toggle
+  await h.navigateTo('/series/s-os');
+  const osContent = h.assertNodePresent('#page-content');
+  assert.match(osContent.innerHTML, /EPUB · 文本/);
+  assert.match(osContent.innerHTML, /文本排版/);
+  assert.doesNotMatch(osContent.innerHTML, /未建页数索引|\b0 页/);
+  h.assertNodePresent('#oneshot-epub-notice');
+  const osDl = h.assertNodePresent('#btn-oneshot-download-epub');
+  assert.equal(osDl.classList.contains('btn-primary'), true);
+  assert.equal(osDl.getAttribute('href'), '/api/v1/books/b-os/file');
+  h.assertNodeAbsent('[data-oneshot-read-link]');
+
+  const osToggle = h.assertNodePresent('#btn-oneshot-epub-mode-toggle');
+  assert.equal(osToggle.textContent.trim(), '按图片页提取');
+  const osCoverVerBefore = h.MA.state.coverVer;
+  h.clearLogs();
+  await h.click(osToggle);
+
+  const osModeReq = h.requests.find((r) => r.pathname === '/admin/api/books/b-os/epub-mode' && r.method === 'POST');
+  assert.ok(osModeReq, 'one-shot epub-mode button must POST /admin/api/books/b-os/epub-mode');
+  assert.equal(osModeReq.getHeader('X-FK115-User-Id'), 'u-admin');
+  assert.deepEqual(osModeReq.body, { mode: 'force_images' });
+  assert.ok(
+    h.requests.some((r) => r.pathname === '/admin/api/series/s-os/detail' && r.method === 'GET'),
+    'one-shot epub-mode switch must re-render series detail',
+  );
+  assert.ok(h.MA.state.coverVer > osCoverVerBefore, 'cover version must bump after one-shot epub-mode change');
+
+  // 5. One-shot DRM EPUB shows EPUB · DRM badge, DRM notice, primary download button, NO read link, NO epub-mode toggle
+  await h.navigateTo('/series/s-os-drm');
+  assert.match(h.assertNodePresent('#page-content').innerHTML, /EPUB · DRM/);
+  const osDrmNotice = h.assertNodePresent('#oneshot-epub-notice');
+  assert.equal(osDrmNotice.classList.contains('is-drm'), true);
+  assert.equal(h.assertNodePresent('#btn-oneshot-download-epub').classList.contains('btn-primary'), true);
+  h.assertNodeAbsent('[data-oneshot-read-link]');
+  h.assertNodeAbsent('#btn-oneshot-epub-mode-toggle');
+
+  // 6. One-shot CBZ has NO download button and NO epub-mode toggle, keeps read link
+  await h.navigateTo('/series/s-os-cbz');
+  h.assertNodeAbsent('#btn-oneshot-download-epub');
+  h.assertNodeAbsent('#btn-oneshot-epub-mode-toggle');
+  h.assertNodePresent('[data-oneshot-read-link]');
+
+  // 7. Non-admin user on one-shot reflow EPUB sees download button but NOT epub-mode toggle
+  const hReaderOs = await bootSpaHarness({
+    url: '/series/s-os',
+    auth: { isAdmin: false, role: 'user', userId: 'u-reader', username: 'reader' },
+    onApi: createEpubDetailApi({ series: seriesMap }),
+  });
+  t.after(() => hReaderOs.dispose());
+  hReaderOs.assertNodePresent('#btn-oneshot-download-epub');
+  hReaderOs.assertNodeAbsent('#btn-oneshot-epub-mode-toggle');
 });

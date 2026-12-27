@@ -1,379 +1,38 @@
+'use strict';
+
+const test = require('node:test');
 const assert = require('node:assert/strict');
-const { readFileSync } = require('node:fs');
-const { test } = require('node:test');
-const vm = require('node:vm');
-const { readAppJSSource } = require('./ui-bundle.cjs');
+const {
+  bootSpaHarness,
+  createSpaHarness,
+  mockResponse,
+  createDeferred,
+  DomEvent,
+  MockFile,
+  MockBlob,
+  MockFormData,
+} = require('./lib/spa-test-harness.cjs');
 
-const appSource = readAppJSSource();
-const cssSource = readFileSync('internal/httpserver/static/ui/app.css', 'utf8');
+const MiB = 1024 * 1024;
 
-function extractSlice(startMarker, endMarker) {
-  const start = appSource.indexOf(startMarker);
-  const end = appSource.indexOf(endMarker, start + startMarker.length);
-  assert.ok(start >= 0 && end > start, `missing slice ${startMarker} -> ${endMarker}`);
-  return appSource.slice(start, end);
-}
+// ---------------------------------------------------------------------------
+// Shared Fixtures & Helpers
+// ---------------------------------------------------------------------------
 
-function flushMicrotasks(ticks = 6) {
-  let p = Promise.resolve();
-  for (let i = 0; i < ticks; i += 1) p = p.then(() => {});
-  return p;
-}
-
-// ===========================================================================
-// Part 1: #12 Home Grid Last-Row Alignment (H1A + H2A)
-// ===========================================================================
-
-function createHomeDOMHarness({
-  displayPrefs = { homeContinueSize: 8, homeUpdatedSize: 18, homeAddedSize: 12 },
-  initialWindowWidth = 1440,
-  computedCols = { poster: 7, continue: 3 },
-  apiHandler,
-} = {}) {
-  const elementsById = new Map();
-  const resizeObservers = [];
-  const winListeners = new Map();
-
-  function parseGridFromHTML(slotEl, html) {
-    const gridMatch = html.match(/<div\s+class="([^"]*(?:poster-grid|continue-grid)[^"]*)"([^>]*)>/i);
-    if (!gridMatch) return null;
-    const className = gridMatch[1];
-    const attrText = gridMatch[2] || '';
-    const attrs = new Map();
-    for (const m of attrText.matchAll(/\b(data-[a-z0-9-]+)="([^"]*)"/gi)) {
-      attrs.set(m[1], m[2]);
-    }
-    const isContinue = className.split(/\s+/).includes('continue-grid');
-    const cardRe = isContinue ? /<div\s+class="continue-card"/gi : /class="poster-card\b/gi;
-    const cardMatches = Array.from(html.matchAll(cardRe));
-    const gridEl = {
-      tagName: 'DIV',
-      className,
-      classList: { contains: (c) => className.split(/\s+/).includes(c) },
-      clientWidth: 0,
-      isConnected: true,
-      _attrs: attrs,
-      _slot: slotEl,
-      getAttribute(k) { return this._attrs.has(k) ? this._attrs.get(k) : null; },
-      children: cardMatches.map((_m, idx) => ({
-        index: idx,
-        className: isContinue ? 'continue-card' : 'poster-card',
-        hidden: false,
-      })),
-      querySelectorAll(sel) {
-        if (sel === '.continue-card' || sel === '.poster-card') return this.children;
-        return [];
-      },
-    };
-    return gridEl;
-  }
-
-  function makeSlot(id) {
-    const slot = {
-      id,
-      className: '',
-      clientWidth: 0,
-      isConnected: true,
-      _html: '',
-      _grid: null,
-      _buttons: [],
-      querySelector(sel) {
-        if (sel === '[data-home-grid]') {
-          return this._grid && this._grid.getAttribute('data-home-grid') ? this._grid : null;
-        }
-        if (sel === 'button') return this._buttons[0] || null;
-        return null;
-      },
-    };
-    Object.defineProperty(slot, 'innerHTML', {
-      get() { return this._html; },
-      set(v) {
-        if (this._grid) this._grid.isConnected = false;
-        this._html = String(v);
-        this._grid = parseGridFromHTML(this, this._html);
-        this._buttons = /<button\b/i.test(this._html) ? [{ onclick: null }] : [];
-      },
-    });
-    return slot;
-  }
-
-  const pageContent = {
-    id: 'page-content',
-    clientWidth: initialWindowWidth,
-    isConnected: true,
-    _html: '',
-    set innerHTML(val) {
-      for (const id of ['home-libs', 'home-continue', 'home-updated', 'home-added', 'home-empty']) {
-        const old = elementsById.get(id);
-        if (old) {
-          old.isConnected = false;
-          if (old._grid) old._grid.isConnected = false;
-          elementsById.delete(id);
-        }
-      }
-      this._html = String(val);
-      for (const m of this._html.matchAll(/<section\s+id="(home-[a-z]+)"[^>]*>([\s\S]*?)<\/section>/gi)) {
-        const slot = makeSlot(m[1]);
-        slot.innerHTML = m[2];
-        elementsById.set(m[1], slot);
-      }
-    },
-    get innerHTML() { return this._html; },
-  };
-  elementsById.set('page-content', pageContent);
-
-  const doc = {
-    title: '',
-    getElementById(id) { return elementsById.get(id) || null; },
-  };
-
-  class FakeResizeObserver {
-    constructor(cb) {
-      this.cb = cb;
-      this.observed = new Set();
-      this.disconnected = false;
-      resizeObservers.push(this);
-    }
-    observe(target) { this.observed.add(target); }
-    unobserve(target) { this.observed.delete(target); }
-    disconnect() {
-      this.disconnected = true;
-      this.observed.clear();
-    }
-    trigger(targets = null) {
-      if (this.disconnected) return;
-      const list = (targets || Array.from(this.observed)).map((target) => ({ target }));
-      this.cb(list);
-    }
-  }
-
-  const win = {
-    innerWidth: initialWindowWidth,
-    ResizeObserver: FakeResizeObserver,
-    addEventListener(type, fn) { winListeners.set(type, fn); },
-    removeEventListener(type, fn) { if (winListeners.get(type) === fn) winListeners.delete(type); },
-    getComputedStyle(el) {
-      if (!el || !el.className) return { gridTemplateColumns: 'none' };
-      const isContinue = String(el.className).split(/\s+/).includes('continue-grid');
-      const isPoster = String(el.className).split(/\s+/).includes('poster-grid');
-      if (isContinue && computedCols.continue != null) {
-        if (typeof computedCols.continue === 'string') return { gridTemplateColumns: computedCols.continue };
-        return { gridTemplateColumns: Array(computedCols.continue).fill('300px').join(' ') };
-      }
-      if (isPoster && computedCols.poster != null) {
-        if (typeof computedCols.poster === 'string') return { gridTemplateColumns: computedCols.poster };
-        return { gridTemplateColumns: Array(computedCols.poster).fill('170px').join(' ') };
-      }
-      return { gridTemplateColumns: 'none' };
-    },
-  };
-
-  const apiCalls = [];
-  const ctx = vm.createContext({
-    document: doc,
-    window: win,
-    getComputedStyle: win.getComputedStyle,
-    ResizeObserver: FakeResizeObserver,
-    Map,
-    Set,
-    Array,
-    Math,
-    Number,
-    String,
-    Boolean,
-    Promise,
-    encodeURIComponent,
-    setTimeout,
-    routeSeq: 1,
-    state: {
-      libraries: [],
-      routeSeq: 1,
-      auth: { authenticated: true, userId: 'u1', isAdmin: true },
-    },
-    isAdminUser: () => true,
-    mergedWorks: () => false,
-    displayPref: (k) => (Object.prototype.hasOwnProperty.call(displayPrefs, k) ? displayPrefs[k] : 0),
-    esc: (v) => String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
-    coverThumbURL: (type, id) => `/api/v1/${type}/${id}/thumbnail`,
-    seriesCardHTML: (s) => `<a class="poster-card" data-series-id="${s.id}">${s.name || s.id}</a>`,
-    renderShell: (_nav, bodyHTML) => { pageContent.innerHTML = bodyHTML; },
-    api: async (url) => {
-      apiCalls.push(url);
-      return apiHandler ? apiHandler(url) : { content: [] };
-    },
-  });
-
-  const code = [
-    extractSlice('  function posterSkeletonHTML(', '  // --- Setup & Login Views ---'),
-    extractSlice('  function renderHome(', '  // --- Libraries Browse View ---'),
-  ].join('\n');
-  vm.runInContext(code, ctx);
-
-  return { ctx, doc, win, pageContent, apiCalls, resizeObservers, computedCols, elementsById };
-}
-
-test('#12 calcHomePosterVisibleCount aligns to full rows across cols 2,3,5,7,8 and N 8,12,18,24 in all three library size regimes', () => {
-  const { ctx } = createHomeDOMHarness();
-
-  // Pre-fetch caps (Math.min(60, Math.max(n + 10, 12)))
-  assert.equal(ctx.homePosterFetchSize(0), 0);
-  assert.equal(ctx.homePosterFetchSize(1), 12);
-  assert.equal(ctx.homePosterFetchSize(12), 22);
-  assert.equal(ctx.homePosterFetchSize(18), 28);
-  assert.equal(ctx.homePosterFetchSize(36), 46);
-  assert.equal(ctx.homePosterFetchSize(55), 60);
-  assert.equal(ctx.homeContinueFetchSize(0), 0);
-  assert.equal(ctx.homeContinueFetchSize(8), 12);
-  assert.equal(ctx.homeContinueFetchSize(30), 32);
-
-  // Zero items or single column
-  assert.equal(ctx.calcHomePosterVisibleCount(0, 18, 7), 0);
-  assert.equal(ctx.calcHomePosterVisibleCount(20, 0, 7), 0);
-  assert.equal(ctx.calcHomePosterVisibleCount(20, 12, 1), 12);
-  assert.equal(ctx.calcHomePosterVisibleCount(5, 12, 1), 5);
-
-  const colsList = [2, 3, 5, 7, 8];
-  const targets = [8, 12, 18, 24];
-
-  // Explicit spot-checks from spec
-  assert.equal(ctx.calcHomePosterVisibleCount(26, 18, 7), 21); // 3x7
-  assert.equal(ctx.calcHomePosterVisibleCount(20, 12, 7), 14); // 2x7
-  assert.equal(ctx.calcHomePosterVisibleCount(26, 18, 8), 16); // 2x8
-  assert.equal(ctx.calcHomePosterVisibleCount(20, 12, 8), 16); // 2x8
-  assert.equal(ctx.calcHomePosterVisibleCount(15, 12, 8), 8);  // <16 falls back to 1x8
-  assert.equal(ctx.calcHomePosterVisibleCount(3, 18, 7), 3);   // <1 row shows all 3
-
-  for (const cols of colsList) {
-    for (const N of targets) {
-      const fetchCap = ctx.homePosterFetchSize(N);
-
-      // Regime 1: Abundant library (available === fetchSize)
-      const abundant = ctx.calcHomePosterVisibleCount(fetchCap, N, cols);
-      const nearestIdeal = Math.max(1, Math.round(N / cols)) * cols;
-      const expectedAbundant = fetchCap >= nearestIdeal
-        ? nearestIdeal
-        : Math.max(cols, Math.floor(fetchCap / cols) * cols);
-      assert.equal(abundant, expectedAbundant, `abundant mismatch cols=${cols} N=${N}`);
-      assert.equal(abundant % cols, 0, `abundant must fill last row completely: cols=${cols} N=${N} got=${abundant}`);
-
-      // Regime 2: Total items strictly between 1 and 2 rows (cols + 1 and 2*cols - 1)
-      for (const between of [cols + 1, 2 * cols - 1]) {
-        const vis = ctx.calcHomePosterVisibleCount(between, N, cols);
-        assert.equal(vis, cols, `between 1..2 rows must trim to 1 full row: cols=${cols} N=${N} avail=${between}`);
-        assert.equal(vis % cols, 0);
-      }
-
-      // Also check arbitrary >1 row partial count (e.g. 2*cols + 1 when N >= 2*cols)
-      const partial2 = 2 * cols + 1;
-      const vis2 = ctx.calcHomePosterVisibleCount(partial2, N, cols);
-      assert.ok(vis2 >= cols && vis2 <= partial2);
-      assert.equal(vis2 % cols, 0, `>1 row must always be a multiple of cols: cols=${cols} N=${N} avail=${partial2} got=${vis2}`);
-
-      // Regime 3: Total items <= 1 row (1, floor(cols/2), cols) -> show all, never trim to 0
-      for (const under of [1, Math.max(1, Math.floor(cols / 2)), cols]) {
-        const vis = ctx.calcHomePosterVisibleCount(under, N, cols);
-        assert.equal(vis, under, `<=1 row must show all available items: cols=${cols} N=${N} avail=${under}`);
-      }
-    }
-  }
-});
-
-test('#12 calcHomeContinueVisibleCount (H1A) never hides books when totalInProgress <= N and aligns when truncated', () => {
-  const { ctx } = createHomeDOMHarness();
-
-  // Not truncated (totalInProgress <= N): always show every in-progress book regardless of cols
-  assert.equal(ctx.calcHomeContinueVisibleCount(4, 4, 8, 3), 4);
-  assert.equal(ctx.calcHomeContinueVisibleCount(5, 5, 8, 3), 5);
-  assert.equal(ctx.calcHomeContinueVisibleCount(7, 7, 8, 4), 7);
-  assert.equal(ctx.calcHomeContinueVisibleCount(8, 8, 8, 3), 8);
-  assert.equal(ctx.calcHomeContinueVisibleCount(4, 0, 8, 3), 4); // missing totalElements
-
-  // Truncated (totalInProgress > N) with cols > 1: align to full rows
-  assert.equal(ctx.calcHomeContinueVisibleCount(12, 15, 8, 3), 9);  // 3x3
-  assert.equal(ctx.calcHomeContinueVisibleCount(12, 15, 8, 4), 8);  // 2x4
-  assert.equal(ctx.calcHomeContinueVisibleCount(12, 15, 8, 2), 8);  // 4x2
-  assert.equal(ctx.calcHomeContinueVisibleCount(10, 10, 8, 3), 9);  // 10 fetched (>8), 3x3
-  assert.equal(ctx.calcHomeContinueVisibleCount(10, 10, 8, 4), 8);  // 10 fetched (>8), 2x4
-  assert.equal(ctx.calcHomeContinueVisibleCount(9, 12, 12, 4), 9);  // totalInProgress (12) <= N (12): not truncated, keep all 9
-  assert.equal(ctx.calcHomeContinueVisibleCount(9, 15, 12, 4), 8);  // truncated (15 > 12) & avail < ideal (12) -> floor(9/4)*4 = 8
-  assert.equal(ctx.calcHomeContinueVisibleCount(2, 12, 8, 3), 2);   // avail < cols -> keep all 2
-
-  // Truncated with cols === 1 (mobile): respect user cap N
-  assert.equal(ctx.calcHomeContinueVisibleCount(12, 15, 8, 1), 8);
-});
-
-test('#12 measureGridColumns prefers computed pixel tracks and falls back to responsive widths', () => {
-  const { ctx, win } = createHomeDOMHarness();
-
-  // Computed tracks take priority
-  assert.equal(ctx.measureGridColumns({ className: 'poster-grid', clientWidth: 400 }), 7);
-  assert.equal(ctx.measureGridColumns({ className: 'continue-grid', clientWidth: 400 }), 3);
-
-  // Unparsed repeat() or none falls back to width formulas
-  win.getComputedStyle = () => ({ gridTemplateColumns: 'repeat(auto-fill, minmax(164px, 1fr))' });
-  ctx.getComputedStyle = win.getComputedStyle;
-
-  // Desktop widths (> 780px)
-  win.innerWidth = 1440;
-  assert.equal(ctx.measureGridColumns({ className: 'poster-grid', clientWidth: 1404 }), Math.floor((1404 + 16) / 180)); // 7
-  assert.equal(ctx.measureGridColumns({ className: 'continue-grid', clientWidth: 1260 }), Math.floor((1260 + 14) / 304)); // 4
-
-  // Tablet / narrow breakpoint aligned with @media (max-width: 780px)
-  win.innerWidth = 780;
-  assert.equal(ctx.measureGridColumns({ className: 'continue-grid', clientWidth: 756 }), 1);
-  assert.equal(ctx.measureGridColumns({ className: 'poster-grid', clientWidth: 756 }), Math.floor((756 + 12) / 144)); // 5
-  win.innerWidth = 700;
-  assert.equal(ctx.measureGridColumns({ className: 'continue-grid', clientWidth: 676 }), 1);
-  assert.equal(ctx.measureGridColumns({ className: 'poster-grid', clientWidth: 676 }), Math.floor((676 + 12) / 144)); // 4
-  win.innerWidth = 781;
-  assert.equal(ctx.measureGridColumns({ className: 'continue-grid', clientWidth: 745 }), Math.floor((745 + 14) / 304)); // 2
-
-  // Mobile widths (<= 780px)
-  win.innerWidth = 390;
-  assert.equal(ctx.measureGridColumns({ className: 'continue-grid', clientWidth: 366 }), 1);
-  assert.equal(ctx.measureGridColumns({ className: 'poster-grid', clientWidth: 366 }), Math.floor((366 + 12) / 144)); // 2
-  assert.equal(ctx.measureGridColumns({ className: 'poster-grid', clientWidth: 460 }), Math.floor((460 + 12) / 144)); // 3
-
-  // Zero-width fallback uses window.innerWidth
-  win.innerWidth = 1080;
-  assert.equal(ctx.measureGridColumns({ className: 'poster-grid', clientWidth: 0 }), Math.floor((1080 + 16) / 180)); // 6
-});
-
-test('#12 homeSkeletonCount respects .page-shell max-width/padding on cold start and avoids orphan rows', () => {
-  // Cold start (#page-content absent) at 1440px and 1920px: net width = 1440 - 36 = 1404 -> 7 cols
-  const hCold = createHomeDOMHarness({ initialWindowWidth: 1440 });
-  hCold.elementsById.delete('page-content');
-  assert.equal(hCold.ctx.homeSkeletonCount(18), 7);
-  hCold.win.innerWidth = 1920;
-  assert.equal(hCold.ctx.homeSkeletonCount(18), 7);
-
-  // Mounted #page-content with clientWidth=1440 also subtracts 36px horizontal padding -> 7 cols (not 8)
-  const hMounted = createHomeDOMHarness({ initialWindowWidth: 1440 });
-  assert.equal(hMounted.ctx.homeSkeletonCount(18), 7);
-  hMounted.pageContent.clientWidth = 1920;
-  hMounted.win.innerWidth = 1920;
-  assert.equal(hMounted.ctx.homeSkeletonCount(18), 7);
-
-  // When round(target/cols)*cols > n and n >= cols, falls back to floor(n/cols)*cols (no orphan skeleton cards)
-  // 960px - 36px = 924px -> floor((924+16)/180) = 5 cols; target=8 -> round(8/5)=2 -> 10 > 8 -> fallback to 5
-  const hFive = createHomeDOMHarness({ initialWindowWidth: 960 });
-  assert.equal(hFive.ctx.homeSkeletonCount(8), 5);
-  assert.equal(hFive.ctx.homeSkeletonCount(3), 3); // n < cols keeps n
-
-  // Narrow viewport (<= 780px) subtracts 24px padding: 390 - 24 = 366 -> 2 cols -> 8 cards (4 full rows)
-  const hMobile = createHomeDOMHarness({ initialWindowWidth: 390 });
-  hMobile.elementsById.delete('page-content');
-  assert.equal(hMobile.ctx.homeSkeletonCount(12), 8);
-  assert.equal(hMobile.ctx.homeSkeletonCount(5), 4); // 2 cols, target=5 -> round(5/2)=3 -> 6 > 5 -> floor(5/2)*2 = 4
-});
-
-test('#12 renderHome pre-fetches candidates, toggles hidden via ResizeObserver without refetching, and disconnects on route leave', async () => {
-  const mkSeries = (count, prefix) => Array.from({ length: count }, (_, i) => ({
+function makeSeriesList(count, prefix) {
+  return Array.from({ length: count }, (_, i) => ({
     id: `${prefix}-${i + 1}`,
     libraryId: 'lib1',
     name: `${prefix} ${i + 1}`,
+    booksCount: 10,
+    booksUnreadCount: 5,
+    booksReadCount: 5,
+    metadata: { title: `${prefix} ${i + 1}` },
   }));
-  const mkContinue = (count) => Array.from({ length: count }, (_, i) => ({
+}
+
+function makeContinueList(count) {
+  return Array.from({ length: count }, (_, i) => ({
     primary: {
       id: `b-${i + 1}`,
       seriesId: `s-${i + 1}`,
@@ -383,42 +42,492 @@ test('#12 renderHome pre-fetches candidates, toggles hidden via ResizeObserver w
       readProgress: { page: 5, completed: false },
     },
   }));
+}
 
-  const h = createHomeDOMHarness({
-    displayPrefs: { homeContinueSize: 8, homeUpdatedSize: 18, homeAddedSize: 12 },
-    initialWindowWidth: 1440, // 1440 - 36px .page-shell padding = 1404px -> 7 poster cols
-    computedCols: { poster: 7, continue: 3 },
-    apiHandler: async (url) => {
-      if (url === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: 'local' }];
-      if (url.startsWith('/admin/api/bookshelf/continue-reading')) {
-        return { content: mkContinue(12), totalElements: 15 };
-      }
-      if (url.includes('sort=lastModifiedDate,desc')) {
-        return { content: mkSeries(28, 'upd') };
-      }
-      if (url.includes('sort=createdDate,desc')) {
-        return { content: mkSeries(22, 'add') };
-      }
-      return { content: [] };
+function makeDisplayPrefsResponse({ continueSize = 8, updatedSize = 18, addedSize = 12 } = {}) {
+  return {
+    'webui.home.continueSize': { value: String(continueSize) },
+    'webui.home.updatedSize': { value: String(updatedSize) },
+    'webui.home.addedSize': { value: String(addedSize) },
+  };
+}
+
+function makeDisplayPrefsStorage(userId, { continueSize = 8, updatedSize = 18, addedSize = 12 } = {}) {
+  return {
+    [`fk115_display.${userId}.homeContinueSize`]: String(continueSize),
+    [`fk115_display.${userId}.homeUpdatedSize`]: String(updatedSize),
+    [`fk115_display.${userId}.homeAddedSize`]: String(addedSize),
+  };
+}
+
+function makeGridComputedStyle(colsRef) {
+  return (el) => {
+    if (!el || !el.className) return { gridTemplateColumns: 'none', getPropertyValue: () => '' };
+    const tokens = String(el.className).split(/\s+/);
+    if (tokens.includes('continue-grid') && colsRef.continue != null) {
+      const gtc = typeof colsRef.continue === 'string'
+        ? colsRef.continue
+        : Array(colsRef.continue).fill('300px').join(' ');
+      return { gridTemplateColumns: gtc, getPropertyValue: () => '' };
+    }
+    if (tokens.includes('poster-grid') && colsRef.poster != null) {
+      const gtc = typeof colsRef.poster === 'string'
+        ? colsRef.poster
+        : Array(colsRef.poster).fill('170px').join(' ');
+      return { gridTemplateColumns: gtc, getPropertyValue: () => '' };
+    }
+    return { gridTemplateColumns: 'none', getPropertyValue: () => '' };
+  };
+}
+
+function makeTrackedFile(name, size, options = {}) {
+  const file = new MockFile([], name, { size, ...options });
+  file.slice = (start = 0, end = size, contentType = '') => {
+    const s = Math.max(0, Math.min(size, Number(start) || 0));
+    const e = Math.max(s, Math.min(size, Number(end ?? size)));
+    const blob = new MockBlob([], { type: contentType, size: e - s });
+    blob._sliceStart = s;
+    blob._sliceEnd = e;
+    blob._sourceName = name;
+    return blob;
+  };
+  return file;
+}
+
+function defaultBangumiOverview(sources = []) {
+  return {
+    repos: [],
+    sources,
+    syncs: [],
+    archive: { ready: true },
+    defaultChain: ['bangumi'],
+    libraryChains: {},
+    chainCandidates: [{ id: 'bangumi', name: '内置 Bangumi 源', kind: 'bangumi_archive', ready: true, enabled: true }],
+  };
+}
+
+function defaultBangumiStatus() {
+  return {
+    totalSeries: 10,
+    matchedCount: 5,
+    pendingCount: 3,
+    unmatchedCount: 2,
+    showNsfw: true,
+    proxyUrl: '',
+    archive: { ready: true, state: 'idle' },
+    archiveSource: { source: 'zh_cn', customUrl: '', metaUrl: '' },
+    archiveSchedule: { enabled: false, frequency: 'weekly', dayOfWeek: 4, dayOfMonth: 1, timeOfDay: '06:00' },
+  };
+}
+
+// ===========================================================================
+// Part 1: #12 Home Grid Last-Row Alignment (H1A + H2A)
+// ===========================================================================
+
+test('#12 home poster alignment fills full rows across cols 2,3,5,7,8 and N 8,12,18,24 in all three library size regimes, plus pre-fetch sizing & alignedGridPageSize', async (t) => {
+  const colsRef = { poster: 7, continue: 3 };
+  const h = await bootSpaHarness({
+    url: '/',
+    innerWidth: 1440,
+    clearBootLogs: true,
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: 'local' }];
+      if (req.pathname === '/admin/api/bookshelf/continue-reading') return { content: [], totalElements: 0 };
+      return undefined;
     },
   });
+  t.after(() => h.dispose());
+  h.window.getComputedStyle = makeGridComputedStyle(colsRef);
 
-  h.ctx.renderHome();
+  // Public helpers: homeContinueFetchSize & alignedGridPageSize
+  assert.equal(h.MA.shelf.homeContinueFetchSize(0), 0);
+  assert.equal(h.MA.shelf.homeContinueFetchSize(1), 5);
+  assert.equal(h.MA.shelf.homeContinueFetchSize(8), 12);
+  assert.equal(h.MA.shelf.homeContinueFetchSize(30), 32);
+  assert.equal(h.MA.shelf.alignedGridPageSize(18, 1), 18);
+  assert.equal(h.MA.shelf.alignedGridPageSize(18, 7), 21);
+  assert.equal(h.MA.shelf.alignedGridPageSize(12, 8), 16);
+  assert.equal(h.MA.shelf.alignedGridPageSize(4, 7), 7);
 
-  // Skeleton aligns to full rows (cols=7 -> 7 skeleton cards)
-  const skelCount = (h.doc.getElementById('home-updated').innerHTML.match(/poster-card-skeleton/g) || []).length;
-  assert.equal(skelCount, 7);
+  // Verify real home poster pre-fetch query sizes (Math.min(60, Math.max(n + 10, 12)))
+  const fetchCases = [
+    { updatedSize: 4, expectedUpdated: 14, addedSize: 12, expectedAdded: 22, continueSize: 4, expectedContinue: 8 },
+    { updatedSize: 18, expectedUpdated: 28, addedSize: 36, expectedAdded: 46, continueSize: 24, expectedContinue: 28 },
+  ];
+  for (const fc of fetchCases) {
+    const hFetch = await bootSpaHarness({
+      url: '/',
+      innerWidth: 1440,
+      localStorage: makeDisplayPrefsStorage('u-admin', {
+        continueSize: fc.continueSize,
+        updatedSize: fc.updatedSize,
+        addedSize: fc.addedSize,
+      }),
+      onApi: (req) => {
+        if (req.pathname === '/api/v1/client-settings/user/list') {
+          return makeDisplayPrefsResponse({
+            continueSize: fc.continueSize,
+            updatedSize: fc.updatedSize,
+            addedSize: fc.addedSize,
+          });
+        }
+        if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: 'local' }];
+        if (req.pathname === '/admin/api/bookshelf/continue-reading') return { content: [], totalElements: 0 };
+        return undefined;
+      },
+    });
+    try {
+      const urls = hFetch.requests.map((r) => `${r.pathname}${r.search}`);
+      assert.ok(
+        urls.includes(`/api/v1/series?sort=lastModifiedDate,desc&size=${fc.expectedUpdated}`),
+        `expected updated pre-fetch size=${fc.expectedUpdated}, got ${urls.join(', ')}`,
+      );
+      assert.ok(
+        urls.includes(`/api/v1/series?sort=createdDate,desc&size=${fc.expectedAdded}`),
+        `expected added pre-fetch size=${fc.expectedAdded}, got ${urls.join(', ')}`,
+      );
+      assert.ok(
+        urls.includes(`/admin/api/bookshelf/continue-reading?size=${fc.expectedContinue}&merge_bangumi=0`),
+        `expected continue pre-fetch size=${fc.expectedContinue}, got ${urls.join(', ')}`,
+      );
+    } finally {
+      hFetch.dispose();
+    }
+  }
 
-  await flushMicrotasks();
+  // Helper to mount a real poster-grid DOM node and run alignHomeGridElement
+  const host = h.document.createElement('div');
+  h.document.body.appendChild(host);
+
+  function alignPoster(available, targetSize, cols) {
+    colsRef.poster = cols;
+    const cardsHTML = Array.from({ length: available }, (_, i) => `<a class="poster-card" data-series-id="s-${i + 1}">S${i + 1}</a>`).join('');
+    host.innerHTML = `<div class="poster-grid" data-home-grid="poster" data-home-target="${targetSize}">${cardsHTML}</div>`;
+    const grid = h.assertNodePresent('.poster-grid');
+    const vis = h.MA.shelf.alignHomeGridElement(grid);
+    if (available > 0 && targetSize > 0) {
+      const children = Array.from(grid.children);
+      const shownCount = children.filter((c) => !c.hidden).length;
+      assert.equal(shownCount, vis, `DOM visible card count must equal return value (${available}, ${targetSize}, ${cols})`);
+      for (let i = 0; i < children.length; i += 1) {
+        assert.equal(children[i].hidden, i >= vis, `card[${i}].hidden mismatch for vis=${vis}`);
+      }
+    }
+    return vis;
+  }
+
+  // Zero items / zero target / single column
+  assert.equal(alignPoster(0, 18, 7), 0);
+  assert.equal(alignPoster(20, 0, 7), 0);
+  assert.equal(alignPoster(20, 12, 1), 12);
+  assert.equal(alignPoster(5, 12, 1), 5);
+
+  // Explicit spot-checks from spec
+  assert.equal(alignPoster(26, 18, 7), 21); // 3x7
+  assert.equal(alignPoster(20, 12, 7), 14); // 2x7
+  assert.equal(alignPoster(26, 18, 8), 16); // 2x8
+  assert.equal(alignPoster(20, 12, 8), 16); // 2x8
+  assert.equal(alignPoster(15, 12, 8), 8);  // <16 falls back to 1x8
+  assert.equal(alignPoster(3, 18, 7), 3);   // <1 row shows all 3
+
+  const colsList = [2, 3, 5, 7, 8];
+  const targets = [8, 12, 18, 24];
+
+  for (const cols of colsList) {
+    for (const N of targets) {
+      const fetchCap = Math.min(60, Math.max(N + 10, 12));
+
+      // Regime 1: Abundant library (available === fetchSize)
+      const abundant = alignPoster(fetchCap, N, cols);
+      const nearestIdeal = Math.max(1, Math.round(N / cols)) * cols;
+      const expectedAbundant = fetchCap >= nearestIdeal
+        ? nearestIdeal
+        : Math.max(cols, Math.floor(fetchCap / cols) * cols);
+      assert.equal(abundant, expectedAbundant, `abundant mismatch cols=${cols} N=${N}`);
+      assert.equal(abundant % cols, 0, `abundant must fill last row completely: cols=${cols} N=${N} got=${abundant}`);
+
+      // Regime 2: Total items strictly between 1 and 2 rows (cols + 1 and 2*cols - 1)
+      for (const between of [cols + 1, 2 * cols - 1]) {
+        const vis = alignPoster(between, N, cols);
+        assert.equal(vis, cols, `between 1..2 rows must trim to 1 full row: cols=${cols} N=${N} avail=${between}`);
+        assert.equal(vis % cols, 0);
+      }
+
+      // Arbitrary >1 row partial count (2*cols + 1)
+      const partial2 = 2 * cols + 1;
+      const vis2 = alignPoster(partial2, N, cols);
+      assert.ok(vis2 >= cols && vis2 <= partial2);
+      assert.equal(vis2 % cols, 0, `>1 row must always be a multiple of cols: cols=${cols} N=${N} avail=${partial2} got=${vis2}`);
+
+      // Regime 3: Total items <= 1 row (1, floor(cols/2), cols) -> show all, never trim to 0
+      for (const under of [1, Math.max(1, Math.floor(cols / 2)), cols]) {
+        const vis = alignPoster(under, N, cols);
+        assert.equal(vis, under, `<=1 row must show all available items: cols=${cols} N=${N} avail=${under}`);
+      }
+    }
+  }
+});
+
+test('#12 continue-reading alignment (H1A) never hides books when totalInProgress <= N and aligns when truncated', async (t) => {
+  const colsRef = { poster: 7, continue: 3 };
+  const h = await bootSpaHarness({
+    url: '/',
+    innerWidth: 1440,
+    clearBootLogs: true,
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: 'local' }];
+      if (req.pathname === '/admin/api/bookshelf/continue-reading') return { content: [], totalElements: 0 };
+      return undefined;
+    },
+  });
+  t.after(() => h.dispose());
+  h.window.getComputedStyle = makeGridComputedStyle(colsRef);
+
+  const host = h.document.createElement('div');
+  h.document.body.appendChild(host);
+
+  function alignContinue(available, totalElements, targetSize, cols) {
+    colsRef.continue = cols;
+    const html = h.MA.shelf.renderHomeContinueHTML(
+      { content: makeContinueList(available), totalElements },
+      targetSize,
+    );
+    host.innerHTML = html;
+    const grid = host.querySelector('[data-home-grid="continue"]');
+    assert.ok(grid, `expected rendered continue-grid for avail=${available}`);
+    assert.equal(grid.getAttribute('data-home-target'), String(targetSize));
+    assert.equal(grid.getAttribute('data-home-total'), String(Math.max(available, totalElements || 0)));
+    const vis = h.MA.shelf.alignHomeGridElement(grid);
+    const cards = Array.from(grid.children);
+    assert.equal(cards.filter((c) => !c.hidden).length, vis);
+    return vis;
+  }
+
+  // Not truncated (totalInProgress <= N): always show every in-progress book regardless of cols
+  assert.equal(alignContinue(4, 4, 8, 3), 4);
+  assert.equal(alignContinue(5, 5, 8, 3), 5);
+  assert.equal(alignContinue(7, 7, 8, 4), 7);
+  assert.equal(alignContinue(8, 8, 8, 3), 8);
+  assert.equal(alignContinue(4, 0, 8, 3), 4); // missing totalElements falls back to available (4 <= 8)
+  assert.equal(alignContinue(9, 12, 12, 4), 9); // totalInProgress (12) <= N (12): not truncated, keep all 9
+
+  // Truncated (totalInProgress > N) with cols > 1: align to full rows
+  assert.equal(alignContinue(12, 15, 8, 3), 9); // 3x3
+  assert.equal(alignContinue(12, 15, 8, 4), 8); // 2x4
+  assert.equal(alignContinue(12, 15, 8, 2), 8); // 4x2
+  assert.equal(alignContinue(10, 10, 8, 3), 9); // 10 fetched (>8), 3x3
+  assert.equal(alignContinue(10, 10, 8, 4), 8); // 10 fetched (>8), 2x4
+  assert.equal(alignContinue(9, 15, 12, 4), 8); // truncated (15 > 12) & avail < ideal (12) -> floor(9/4)*4 = 8
+  assert.equal(alignContinue(2, 12, 8, 3), 2);  // avail < cols -> keep all 2
+
+  // Truncated with cols === 1 (mobile): respect user cap N
+  assert.equal(alignContinue(12, 15, 8, 1), 8);
+});
+
+test('#12 grid column measurement prefers computed pixel tracks, falls back to responsive widths, and re-aligns on cardSize change', async (t) => {
+  const colsRef = { poster: 7, continue: 3 };
+  const h = await bootSpaHarness({
+    url: '/',
+    innerWidth: 1440,
+    clearBootLogs: true,
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: 'local' }];
+      if (req.pathname === '/admin/api/bookshelf/continue-reading') return { content: [], totalElements: 0 };
+      return undefined;
+    },
+  });
+  t.after(() => h.dispose());
+  h.window.getComputedStyle = makeGridComputedStyle(colsRef);
+
+  const host = h.document.createElement('div');
+  h.document.body.appendChild(host);
+
+  function buildPosterGrid(cardCount, targetSize, clientWidth) {
+    const cardsHTML = Array.from({ length: cardCount }, (_, i) => `<a class="poster-card" data-series-id="p-${i}">P${i}</a>`).join('');
+    host.innerHTML = `<div class="poster-grid" data-home-grid="poster" data-home-target="${targetSize}">${cardsHTML}</div>`;
+    const grid = host.querySelector('.poster-grid');
+    assert.ok(grid, 'expected .poster-grid');
+    grid.clientWidth = clientWidth;
+    return grid;
+  }
+
+  function buildContinueGrid(cardCount, totalElements, targetSize, clientWidth) {
+    host.innerHTML = h.MA.shelf.renderHomeContinueHTML(
+      { content: makeContinueList(cardCount), totalElements },
+      targetSize,
+    );
+    const grid = host.querySelector('.continue-grid');
+    assert.ok(grid, 'expected .continue-grid');
+    grid.clientWidth = clientWidth;
+    return grid;
+  }
+
+  // Computed pixel tracks take priority over clientWidth
+  const pComputed = buildPosterGrid(26, 18, 400);
+  assert.equal(h.MA.shelf.pageGridColumns(pComputed), 7);
+  assert.equal(h.MA.shelf.alignHomeGridElement(pComputed), 21); // 3x7
+  const cComputed = buildContinueGrid(12, 15, 8, 400);
+  assert.equal(h.MA.shelf.alignHomeGridElement(cComputed), 9); // 3x3
+
+  // Unparsed repeat() falls back to width formulas
+  colsRef.poster = 'repeat(auto-fill, minmax(164px, 1fr))';
+  colsRef.continue = 'repeat(auto-fill, minmax(290px, 1fr))';
+
+  // Desktop widths (> 780px): poster=(w+16)/180, continue=(w+14)/304
+  h.window.innerWidth = 1440;
+  assert.equal(h.MA.shelf.pageGridColumns(buildPosterGrid(26, 18, 1404)), Math.floor((1404 + 16) / 180)); // 7
+  // continue: floor((1260+14)/304) = 4 cols; 12 avail, total=15, target=8 -> 2x4 = 8
+  assert.equal(h.MA.shelf.alignHomeGridElement(buildContinueGrid(12, 15, 8, 1260)), 8);
+
+  // Tablet / narrow breakpoint aligned with @media (max-width: 780px)
+  h.window.innerWidth = 780;
+  // continue collapses to 1 col -> target N=7 caps at 7
+  assert.equal(h.MA.shelf.alignHomeGridElement(buildContinueGrid(12, 15, 7, 756)), 7);
+  assert.equal(h.MA.shelf.pageGridColumns(buildPosterGrid(20, 12, 756)), Math.floor((756 + 12) / 144)); // 5
+  h.window.innerWidth = 700;
+  assert.equal(h.MA.shelf.alignHomeGridElement(buildContinueGrid(12, 15, 7, 676)), 7);
+  assert.equal(h.MA.shelf.pageGridColumns(buildPosterGrid(20, 12, 676)), Math.floor((676 + 12) / 144)); // 4
+
+  // Just above breakpoint (781px): continue resumes multi-col: floor((745+14)/304) = 2 cols; target=7 -> round(7/2)*2 = 8
+  h.window.innerWidth = 781;
+  assert.equal(h.MA.shelf.alignHomeGridElement(buildContinueGrid(12, 15, 7, 745)), 8);
+
+  // Mobile widths (<= 780px)
+  h.window.innerWidth = 390;
+  assert.equal(h.MA.shelf.alignHomeGridElement(buildContinueGrid(12, 15, 7, 366)), 7); // 1 col
+  assert.equal(h.MA.shelf.pageGridColumns(buildPosterGrid(20, 12, 366)), Math.floor((366 + 12) / 144)); // 2
+  assert.equal(h.MA.shelf.pageGridColumns(buildPosterGrid(20, 12, 460)), Math.floor((460 + 12) / 144)); // 3
+
+  // Zero clientWidth falls back to window.innerWidth (1080 -> floor((1080+16)/180) = 6 cols)
+  h.window.innerWidth = 1080;
+  const zeroGrid = buildPosterGrid(26, 18, 0);
+  // 6 cols, target=18 -> 3x6 = 18; target=10 -> round(10/6)*6 = 12
+  zeroGrid.setAttribute('data-home-target', '10');
+  assert.equal(h.MA.shelf.alignHomeGridElement(zeroGrid), 12);
+
+  // Switching cardSize via MA.core.setCardSize immediately re-aligns mounted [data-home-grid="poster"]
+  h.window.innerWidth = 1440;
+  const liveGrid = buildPosterGrid(30, 18, 1404);
+  // standard: floor((1404+16)/180) = 7 cols -> 3x7 = 21
+  assert.equal(h.MA.shelf.alignHomeGridElement(liveGrid), 21);
+  // compact: minCol=132, gap=16 -> floor((1404+16)/148) = 9 cols -> round(18/9)*9 = 18
+  h.MA.core.setCardSize('compact', { silent: true });
+  assert.equal(Array.from(liveGrid.children).filter((c) => !c.hidden).length, 18);
+  // large: minCol=212, gap=16 -> floor((1404+16)/228) = 6 cols -> round(18/6)*6 = 18; with target=14 -> round(14/6)*6 = 12
+  liveGrid.setAttribute('data-home-target', '14');
+  h.MA.core.setCardSize('large', { silent: true });
+  assert.equal(Array.from(liveGrid.children).filter((c) => !c.hidden).length, 12);
+});
+
+test('#12 home skeleton count respects .page-shell max-width/padding on cold start and mounted container, avoiding orphan rows', async (t) => {
+  async function measureSkeletonCount({ innerWidth, updatedSize, mountedClientWidth = null }) {
+    const pendingSeries = createDeferred();
+    const prefs = { continueSize: 0, updatedSize, addedSize: 0 };
+    const h = createSpaHarness({
+      url: '/',
+      innerWidth,
+      localStorage: makeDisplayPrefsStorage('u-admin', prefs),
+      onApi: (req) => {
+        if (req.pathname === '/api/v1/client-settings/user/list') {
+          return makeDisplayPrefsResponse(prefs);
+        }
+        if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: 'local' }];
+        if (req.pathname === '/api/v1/series') return pendingSeries.promise;
+        return undefined;
+      },
+    });
+    t.after(() => h.dispose());
+
+    await h.settle();
+
+    if (mountedClientWidth !== null) {
+      // Mounted #page-content with explicit width -> re-run renderHome()
+      const pageContent = h.assertNodePresent('#page-content');
+      pageContent.clientWidth = mountedClientWidth;
+      h.window.innerWidth = innerWidth;
+      h.MA.shelf.renderHome();
+    }
+
+    const updatedSlot = h.assertNodePresent('#home-updated');
+    const count = updatedSlot.querySelectorAll('.poster-card-skeleton').length;
+    pendingSeries.resolve({ content: [] });
+    await h.settle();
+    return count;
+  }
+
+  // Cold start (#page-content absent) at 1440px and 1920px: net width = 1440 - 36 = 1404 -> 7 cols (not 8)
+  assert.equal(await measureSkeletonCount({ innerWidth: 1440, updatedSize: 18 }), 7);
+  assert.equal(await measureSkeletonCount({ innerWidth: 1920, updatedSize: 18 }), 7);
+
+  // Mounted #page-content with clientWidth=1440 & 1920 also caps at 1440 - 36 -> 7 cols
+  assert.equal(await measureSkeletonCount({ innerWidth: 1440, updatedSize: 18, mountedClientWidth: 1440 }), 7);
+  assert.equal(await measureSkeletonCount({ innerWidth: 1920, updatedSize: 18, mountedClientWidth: 1920 }), 7);
+
+  // 960px - 36px = 924px -> 5 cols; target=8 -> round(8/5)*5 = 10 > 8 -> falls back to floor(8/5)*5 = 5 (no orphan)
+  assert.equal(await measureSkeletonCount({ innerWidth: 960, updatedSize: 8 }), 5);
+  // n < cols (4 < 5) keeps n = 4
+  assert.equal(await measureSkeletonCount({ innerWidth: 960, updatedSize: 4 }), 4);
+
+  // Narrow viewport (<= 780px) subtracts 24px padding: 390 - 24 = 366 -> 2 cols
+  assert.equal(await measureSkeletonCount({ innerWidth: 390, updatedSize: 12 }), 8); // 4 full rows
+  assert.equal(await measureSkeletonCount({ innerWidth: 390, updatedSize: 5 }), 4);  // round(5/2)*2=6 > 5 -> floor(5/2)*2 = 4
+});
+
+test('#12 full / home route pre-fetches candidates, resizes via ResizeObserver without refetching, handles disabled sections, and disconnects on route leave or detach', async (t) => {
+  const colsRef = { poster: 7, continue: 3 };
+  const continueDef = createDeferred();
+  const updatedDef = createDeferred();
+  const addedDef = createDeferred();
+
+  const h = createSpaHarness({
+    url: '/',
+    innerWidth: 1440,
+    localStorage: makeDisplayPrefsStorage('u-admin', { continueSize: 8, updatedSize: 18, addedSize: 12 }),
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/client-settings/user/list') {
+        return makeDisplayPrefsResponse({ continueSize: 8, updatedSize: 18, addedSize: 12 });
+      }
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: 'local' }];
+      if (req.pathname === '/admin/api/bookshelf/continue-reading') return continueDef.promise;
+      if (req.pathname === '/api/v1/series' && req.searchParams.get('sort') === 'lastModifiedDate,desc') {
+        return updatedDef.promise;
+      }
+      if (req.pathname === '/api/v1/series' && req.searchParams.get('sort') === 'createdDate,desc') {
+        return addedDef.promise;
+      }
+      return undefined;
+    },
+  });
+  t.after(() => h.dispose());
+  h.window.getComputedStyle = makeGridComputedStyle(colsRef);
+
+  await h.settle();
+
+  // Skeleton aligns to full rows while loading (cols=7 -> 7 skeleton cards)
+  const updatedSlotLoading = h.assertNodePresent('#home-updated');
+  assert.equal(updatedSlotLoading.querySelectorAll('.poster-card-skeleton').length, 7);
+
+  // Resolve all 3 data feeds
+  continueDef.resolve({ content: makeContinueList(12), totalElements: 15 });
+  updatedDef.resolve({ content: makeSeriesList(28, 'upd') });
+  addedDef.resolve({ content: makeSeriesList(22, 'add') });
+  await h.settle();
 
   // Pre-fetch sizes verified (H2A + #21 card-size headroom)
-  assert.ok(h.apiCalls.includes('/admin/api/bookshelf/continue-reading?size=12&merge_bangumi=0'));
-  assert.ok(h.apiCalls.includes('/api/v1/series?sort=lastModifiedDate,desc&size=28'));
-  assert.ok(h.apiCalls.includes('/api/v1/series?sort=createdDate,desc&size=22'));
-  const initialCallCount = h.apiCalls.length;
+  const urls = h.requests.map((r) => `${r.pathname}${r.search}`);
+  assert.ok(urls.includes('/admin/api/bookshelf/continue-reading?size=12&merge_bangumi=0'));
+  assert.ok(urls.includes('/api/v1/series?sort=lastModifiedDate,desc&size=28'));
+  assert.ok(urls.includes('/api/v1/series?sort=createdDate,desc&size=22'));
+  const initialRequestCount = h.requests.length;
 
-  const visibleOf = (slotId) => h.doc.getElementById(slotId)._grid.children.filter((c) => !c.hidden).length;
-  const hiddenOf = (slotId) => h.doc.getElementById(slotId)._grid.children.filter((c) => c.hidden).length;
+  const visibleOf = (slotId) => {
+    const grid = h.assertNodePresent(`#${slotId} [data-home-grid]`);
+    return Array.from(grid.children).filter((c) => !c.hidden).length;
+  };
+  const hiddenOf = (slotId) => {
+    const grid = h.assertNodePresent(`#${slotId} [data-home-grid]`);
+    return Array.from(grid.children).filter((c) => c.hidden).length;
+  };
 
   // Initial alignment: poster cols=7 -> updated=21/28, added=14/22; continue cols=3 (truncated 15>8) -> 9/12
   assert.equal(visibleOf('home-updated'), 21);
@@ -431,361 +540,385 @@ test('#12 renderHome pre-fetches candidates, toggles hidden via ResizeObserver w
   assert.equal(h.resizeObservers.length, 1);
   const ro = h.resizeObservers[0];
   assert.equal(ro.disconnected, false);
-  assert.equal(ro.observed.size, 3);
+  assert.equal(ro.observed.length, 3);
 
-  // Resize window: poster cols 7 -> 8, continue cols 3 -> 4
-  h.computedCols.poster = 8;
-  h.computedCols.continue = 4;
+  // Resize window wider: poster cols 7 -> 8, continue cols 3 -> 4 (ZERO refetches)
+  colsRef.poster = 8;
+  colsRef.continue = 4;
   ro.trigger();
-
   assert.equal(visibleOf('home-updated'), 16); // 2x8
   assert.equal(visibleOf('home-added'), 16);   // 2x8
   assert.equal(visibleOf('home-continue'), 8); // 2x4
-  assert.equal(h.apiCalls.length, initialCallCount, 'resize must not re-fetch APIs');
+  assert.equal(h.requests.length, initialRequestCount, 'resize must not re-fetch APIs');
 
-  // Resize window narrower: poster cols 8 -> 5, continue cols 4 -> 1
-  h.computedCols.poster = 5;
-  h.computedCols.continue = 1;
+  // Resize window narrower: poster cols 8 -> 5, continue cols 4 -> 1 (ZERO refetches)
+  colsRef.poster = 5;
+  colsRef.continue = 1;
   ro.trigger();
-
   assert.equal(visibleOf('home-updated'), 20); // 4x5
   assert.equal(visibleOf('home-added'), 10);   // 2x5
   assert.equal(visibleOf('home-continue'), 8); // cols=1 caps at user target N=8
-  assert.equal(h.apiCalls.length, initialCallCount, 'narrow resize must not re-fetch APIs');
+  assert.equal(h.requests.length, initialRequestCount, 'narrow resize must not re-fetch APIs');
 
   // Clearing a previously observed slot unobserves the stale grid node immediately
-  const contSlot = h.doc.getElementById('home-continue');
-  const prevContGrid = contSlot._grid;
-  assert.equal(ro.observed.has(prevContGrid), true);
+  const contSlot = h.assertNodePresent('#home-continue');
+  const prevContGrid = h.assertNodePresent('#home-continue [data-home-grid]');
+  assert.equal(ro.observed.includes(prevContGrid), true);
   contSlot.innerHTML = '';
-  h.ctx.syncHomeSlotGrid(contSlot, h.ctx.routeSeq);
-  assert.equal(ro.observed.has(prevContGrid), false, 'empty slot must unobserve previous grid');
-  assert.equal(ro.observed.size, 2);
+  h.MA.shelf.syncHomeSlotGrid(contSlot, h.MA.state.routeSeq);
+  assert.equal(ro.observed.includes(prevContGrid), false, 'empty slot must unobserve previous grid');
+  assert.equal(ro.observed.length, 2);
 
   // A slot with an empty grid element (0 cards) also unobserves its previous node
-  const addedSlot = h.doc.getElementById('home-added');
-  const prevAddedGrid = addedSlot._grid;
-  assert.equal(ro.observed.has(prevAddedGrid), true);
+  const addedSlot = h.assertNodePresent('#home-added');
+  const prevAddedGrid = h.assertNodePresent('#home-added [data-home-grid]');
+  assert.equal(ro.observed.includes(prevAddedGrid), true);
   addedSlot.innerHTML = '<div class="poster-grid" data-home-grid="poster" data-home-target="12"></div>';
-  h.ctx.syncHomeSlotGrid(addedSlot, h.ctx.routeSeq);
-  assert.equal(ro.observed.has(prevAddedGrid), false, 'zero-card slot must unobserve previous grid');
-  assert.equal(ro.observed.size, 1);
+  h.MA.shelf.syncHomeSlotGrid(addedSlot, h.MA.state.routeSeq);
+  assert.equal(ro.observed.includes(prevAddedGrid), false, 'zero-card slot must unobserve previous grid');
+  assert.equal(ro.observed.length, 1);
 
-  // Route leave via routeSeq increment disconnects observer on next callback
-  h.ctx.routeSeq += 1;
-  h.ctx.state.routeSeq = h.ctx.routeSeq;
-  ro.trigger();
-  assert.equal(ro.disconnected, true);
+  // Leaving / disconnects observer immediately on route transition
+  await h.navigateTo('/libraries');
+  assert.equal(ro.disconnected, true, 'navigating away from / must disconnect home ResizeObserver');
 
-  // Also test detaching #home-updated disconnects observer
-  const h2 = createHomeDOMHarness({
-    displayPrefs: { homeContinueSize: 8, homeUpdatedSize: 18, homeAddedSize: 0 },
-    computedCols: { poster: 7, continue: 3 },
-    apiHandler: async (url) => {
-      if (url === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: 'local' }];
-      if (url.startsWith('/admin/api/bookshelf/continue-reading')) {
-        // Only 4 books in progress (<= N=8): must NOT hide any book
-        return { content: mkContinue(4), totalElements: 4 };
+  // Second instance: homeAddedSize=0 hides added section; 4 continue books (<=8) never hide; detaching #home-updated disconnects observer
+  const colsRef2 = { poster: 7, continue: 3 };
+  const h2 = await bootSpaHarness({
+    url: '/',
+    innerWidth: 1440,
+    localStorage: makeDisplayPrefsStorage('u-admin', { continueSize: 8, updatedSize: 18, addedSize: 0 }),
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/client-settings/user/list') {
+        return makeDisplayPrefsResponse({ continueSize: 8, updatedSize: 18, addedSize: 0 });
       }
-      if (url.includes('sort=lastModifiedDate,desc')) return { content: mkSeries(26, 'u') };
-      return { content: [] };
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: 'local' }];
+      if (req.pathname === '/admin/api/bookshelf/continue-reading') {
+        return { content: makeContinueList(4), totalElements: 4 };
+      }
+      if (req.pathname === '/api/v1/series' && req.searchParams.get('sort') === 'lastModifiedDate,desc') {
+        return { content: makeSeriesList(26, 'u') };
+      }
+      return undefined;
     },
   });
-  h2.ctx.renderHome();
-  await flushMicrotasks();
-
-  assert.equal(h2.doc.getElementById('home-continue')._grid.children.filter((c) => !c.hidden).length, 4);
+  t.after(() => h2.dispose());
+  h2.window.getComputedStyle = makeGridComputedStyle(colsRef2);
+  // Trigger alignment with our custom computedStyle tracks
   const ro2 = h2.resizeObservers[0];
-  assert.equal(ro2.disconnected, false);
-  h2.doc.getElementById('home-updated').isConnected = false;
+  assert.ok(ro2, 'expected ResizeObserver on h2');
   ro2.trigger();
-  assert.equal(ro2.disconnected, true);
 
-  // CSS guarantees hidden cards override display:flex
-  assert.match(cssSource, /\.poster-card\[hidden\],\s*\.continue-card\[hidden\]\s*\{[^}]*display:\s*none\s*!important;/);
+  assert.equal(
+    h2.requests.some((r) => r.pathname === '/api/v1/series' && r.searchParams.get('sort') === 'createdDate,desc'),
+    false,
+    'homeAddedSize=0 must skip fetching newest added series',
+  );
+  assert.equal(h2.assertNodePresent('#home-added').innerHTML.trim(), '');
+  const contCards2 = Array.from(h2.assertNodePresent('#home-continue [data-home-grid]').children);
+  assert.equal(contCards2.filter((c) => !c.hidden).length, 4, '4 in-progress books (<=8) must all remain visible');
+
+  assert.equal(ro2.disconnected, false);
+  h2.assertNodePresent('#home-updated').isConnected = false;
+  ro2.trigger();
+  assert.equal(ro2.disconnected, true, 'detached #home-updated must disconnect observer on callback');
+
+  // Third instance: all 3 display prefs = 0 shows all-disabled empty card and skips all 3 feeds
+  const h3 = await bootSpaHarness({
+    url: '/',
+    innerWidth: 1440,
+    localStorage: makeDisplayPrefsStorage('u-admin', { continueSize: 0, updatedSize: 0, addedSize: 0 }),
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/client-settings/user/list') {
+        return makeDisplayPrefsResponse({ continueSize: 0, updatedSize: 0, addedSize: 0 });
+      }
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: 'local' }];
+      return undefined;
+    },
+  });
+  t.after(() => h3.dispose());
+  assert.equal(h3.requests.some((r) => r.pathname === '/admin/api/bookshelf/continue-reading'), false);
+  assert.equal(h3.requests.some((r) => r.pathname === '/api/v1/series'), false);
+  assert.match(h3.assertNodePresent('#home-empty').textContent, /首页展示板块已全部关闭/);
 });
 
 // ===========================================================================
 // Part 2: #6 Chunked Streaming Upload Frontend (C1A)
 // ===========================================================================
 
-const MiB = 1024 * 1024;
-
-function makeMockFile(name, size) {
-  return {
-    name,
-    size,
-    slice(start, end) {
-      return {
-        __slice: true,
-        name,
-        start,
-        end,
-        size: Math.max(0, end - start),
-      };
-    },
-  };
-}
-
-class FakeFormData {
-  constructor() { this._entries = []; }
-  append(k, v) { this._entries.push([k, v]); }
-  set(k, v) {
-    this._entries = this._entries.filter(([ek]) => ek !== k);
-    this._entries.push([k, v]);
-  }
-  get(k) {
-    const found = this._entries.find(([ek]) => ek === k);
-    return found ? found[1] : null;
-  }
-  entries() { return this._entries.slice(); }
-}
-
-function createUploadHarness({ apiImpl, xhrImpl, userId = 'u-admin', instantRetry = true } = {}) {
-  const apiCalls = [];
-  const xhrCalls = [];
-  const retryDelaysSeen = [];
-  const toasts = [];
-  let modalClosed = 0;
-
-  class FakeXHR {
-    constructor() {
-      this.headers = {};
-      this.withCredentials = false;
-      this.status = 0;
-      this.responseText = '';
-      this.upload = {};
-      this.aborted = false;
-    }
-    open(method, url) {
-      this.method = method;
-      this.url = url;
-    }
-    setRequestHeader(k, v) {
-      this.headers[k] = v;
-    }
-    abort() {
-      this.aborted = true;
-      if (typeof this.onabort === 'function') this.onabort();
-    }
-    send(body) {
-      this.body = body;
-      xhrCalls.push(this);
-      if (typeof xhrImpl === 'function') {
-        xhrImpl(this);
+test('#6 xhrUploadFormData sends credentials + user headers, reports progress, and handles 401, 409 USER_CONTEXT_MISMATCH, user-switch, network error & abort', async (t) => {
+  let nextBehavior = 'ok';
+  let sessionExpired = false;
+  const h = await bootSpaHarness({
+    url: '/admin?tab=overview',
+    clearBootLogs: true,
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/auth/status' && sessionExpired) {
+        return { claimed: true, authenticated: false, userId: '', username: '' };
       }
-    }
-  }
-
-  const elements = new Map();
-  const doc = {
-    title: '',
-    getElementById(id) { return elements.get(id) || null; },
-  };
-
-  const ctx = vm.createContext({
-    document: doc,
-    window: { XMLHttpRequest: FakeXHR },
-    XMLHttpRequest: FakeXHR,
-    FormData: FakeFormData,
-    Promise,
-    Error,
-    Math,
-    Number,
-    String,
-    Boolean,
-    Array,
-    Object,
-    JSON,
-    encodeURIComponent,
-    setTimeout: (fn, ms) => {
-      retryDelaysSeen.push(ms);
-      return setTimeout(fn, instantRetry ? 0 : ms);
+      return undefined;
     },
-    routeSeq: 1,
-    koboSendAPI: '/admin/api/kobo-send',
-    state: { routeSeq: 1, auth: { authenticated: true, userId } },
-    currentUserId: () => ctx.state.auth.userId,
-    recoverUnauthorized: (data) => Object.assign(new Error(data?.message || '请先登录'), { status: 401, recovered: true }),
-    recoverUserContext: () => Object.assign(new Error('账号已切换'), { status: 409, code: 'USER_CONTEXT_MISMATCH', recovered: true }),
-    esc: (v) => String(v == null ? '' : v),
-    fmtBytes: (n) => `${(Number(n || 0) / MiB).toFixed(1)} MB`,
-    fmtMiB: (n) => `${(Number(n || 0) / MiB).toFixed(1)} MiB`,
-    toast: (msg, kind = 'ok') => toasts.push({ msg, kind }),
-    closeModal: () => { modalClosed += 1; },
-    confirmModal: async () => true,
-    renderShell: () => {},
-    koboProgressBadge: () => '',
-    api: async (url, opts = {}) => {
-      apiCalls.push({ url, method: (opts.method || 'GET').toUpperCase(), body: opts.body, opts });
-      if (typeof apiImpl === 'function') return apiImpl(url, opts);
-      return {};
-    },
-  });
-
-  const code = [
-    extractSlice('  function xhrUploadFormData(', '  // --- Action Menus ---'),
-    extractSlice('  function extSchemaFormatMeta(', '  function extTagDisplayModeLabel('),
-    extractSlice('  async function renderKoboSend(', '  function koboDeviceFormHTML('),
-  ].join('\n');
-  vm.runInContext(code, ctx);
-
-  return {
-    ctx,
-    doc,
-    elements,
-    apiCalls,
-    xhrCalls,
-    retryDelaysSeen,
-    toasts,
-    getModalClosed: () => modalClosed,
-  };
-}
-
-function mountExtUploadElements(elements, prefix = 'ems') {
-  const fileInput = { id: `${prefix}-upload-file`, files: [], onchange: null };
-  const fileMeta = { id: `${prefix}-upload-file-meta`, textContent: '' };
-  const progWrap = { id: `${prefix}-upload-progress-wrap`, style: { display: 'none' } };
-  const progBar = { id: `${prefix}-upload-bar`, style: { width: '0%' } };
-  const progStatus = { id: `${prefix}-upload-status`, textContent: '' };
-  const uploadBtn = { id: `${prefix}-upload-btn`, disabled: false, isConnected: true, onclick: null };
-  for (const el of [fileInput, fileMeta, progWrap, progBar, progStatus, uploadBtn]) {
-    elements.set(el.id, el);
-  }
-  return { fileInput, fileMeta, progWrap, progBar, progStatus, uploadBtn };
-}
-
-test('#6 metadata upload: files <= 20 MiB keep single multipart POST; files > 20 MiB run init -> parts -> complete with 502 retry', async () => {
-  // 1. Small file (exact 20 MiB boundary) keeps single multipart POST
-  const hSmall = createUploadHarness({
-    xhrImpl: (xhr) => {
-      if (xhr.upload.onprogress) {
-        xhr.upload.onprogress({ loaded: 10 * MiB, total: 20 * MiB, lengthComputable: true });
+    onXhr: (_rec, xhr) => {
+      if (nextBehavior === 'ok') {
+        xhr.triggerUploadProgress(5 * MiB, 10 * MiB, true);
+        xhr.respond(200, { id: 'ok-1' });
+        return;
       }
-      xhr.status = 200;
-      xhr.responseText = JSON.stringify({ id: 'src-1', schemaFormat: 'komga_sqlite_v1' });
-      xhr.onload();
+      if (nextBehavior === '401') {
+        sessionExpired = true;
+        xhr.respond(401, { message: 'session expired' });
+        return;
+      }
+      if (nextBehavior === '409') {
+        xhr.respond(409, { error: 'USER_CONTEXT_MISMATCH' });
+        return;
+      }
+      if (nextBehavior === 'switch') {
+        h.MA.state.auth.userId = 'u-other';
+        xhr.respond(200, { id: 'stale-user' });
+        return;
+      }
+      if (nextBehavior === 'network') {
+        xhr.failNetwork();
+        return;
+      }
+      if (nextBehavior === 'abort') {
+        xhr.abort();
+      }
     },
   });
-  const uiSmall = mountExtUploadElements(hSmall.elements, 'emas');
-  let smallResult = null;
-  hSmall.ctx.bindExtUploadPane({
-    prefix: 'emas',
-    uploadBtnId: 'emas-upload-btn',
-    getOrderedFields: () => [
-      ['name', 'Small DB'],
-      ['kind', 'offline_sqlite'],
-      ['enabled', 'true'],
-      ['importCovers', null],
-    ],
-    onSuccess: (res) => { smallResult = res; },
+  t.after(() => h.dispose());
+
+  // 1. Happy path with progress & headers
+  const progressEvents = [];
+  const fd = new MockFormData();
+  fd.append('file', makeTrackedFile('sample.sqlite', 10 * MiB));
+  const okRes = await h.MA.core.xhrUploadFormData('/admin/api/metadata/sources/upload', fd, {
+    onProgress: (ev) => progressEvents.push(ev),
   });
-  uiSmall.fileInput.files = [makeMockFile('small.sqlite', 20 * MiB)];
-  await uiSmall.uploadBtn.onclick();
+  assert.equal(okRes.id, 'ok-1');
+  assert.equal(h.xhrRequests.length, 1);
+  assert.equal(h.xhrRequests[0].method, 'POST');
+  assert.equal(h.xhrRequests[0].withCredentials, true);
+  assert.equal(h.xhrRequests[0].headers['X-FK115-UI'], '1');
+  assert.equal(h.xhrRequests[0].headers['X-FK115-User-Id'], 'u-admin');
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(progressEvents)),
+    [{ loaded: 5 * MiB, total: 10 * MiB, computable: true, pct: 50 }],
+  );
 
-  assert.equal(hSmall.apiCalls.length, 0, 'small file must not call chunk init/complete');
-  assert.equal(hSmall.xhrCalls.length, 1);
-  assert.equal(hSmall.xhrCalls[0].method, 'POST');
-  assert.equal(hSmall.xhrCalls[0].url, '/admin/api/metadata/sources/upload');
-  assert.equal(smallResult.id, 'src-1');
-  assert.equal(hSmall.getModalClosed(), 1);
+  // 2. Network error & abort
+  nextBehavior = 'network';
+  await assert.rejects(
+    h.MA.core.xhrUploadFormData('/admin/api/metadata/sources/upload', fd),
+    { message: '网络错误，上传中断' },
+  );
+  nextBehavior = 'abort';
+  await assert.rejects(
+    h.MA.core.xhrUploadFormData('/admin/api/metadata/sources/upload', fd),
+    { message: '上传已取消' },
+  );
 
-  // 2. Large file (45 MiB -> 3 chunks: 20M, 20M, 5M) with transient 502 on part 1 recovering on retry
+  // 3. 409 USER_CONTEXT_MISMATCH triggers recoverUserContext
+  nextBehavior = '409';
+  await assert.rejects(
+    h.MA.core.xhrUploadFormData('/admin/api/metadata/sources/upload', fd),
+    (err) => err.status === 409 && err.code === 'USER_CONTEXT_MISMATCH' && err.recovered === true,
+  );
+  await h.settle();
+
+  // 4. Mid-flight user switch triggers recoverUserContext
+  nextBehavior = 'switch';
+  await assert.rejects(
+    h.MA.core.xhrUploadFormData('/admin/api/metadata/sources/upload', fd),
+    (err) => err.status === 409 && err.code === 'USER_CONTEXT_MISMATCH' && err.recovered === true,
+  );
+  await h.settle();
+
+  // 5. 401 triggers recoverUnauthorized and redirects to /login
+  h.setAuth({ userId: 'u-admin', isAdmin: true, authenticated: true });
+  nextBehavior = '401';
+  await assert.rejects(
+    h.MA.core.xhrUploadFormData('/admin/api/metadata/sources/upload', fd),
+    (err) => err.status === 401 && err.recovered === true,
+  );
+  await h.settle();
+  assert.equal(h.window.location.pathname, '/login');
+  assert.equal(h.MA.state.auth.authenticated, false);
+});
+
+test('#6 metadata upload via real /admin?tab=bangumi modals: <= 20 MiB keeps single multipart POST; > 20 MiB runs init -> parts -> complete with 502 backoff retry', async (t) => {
+  const existingSources = [
+    {
+      id: 'src-komga',
+      name: 'Komga Offline',
+      kind: 'offline_sqlite',
+      schemaFormat: 'komga_sqlite_v1',
+      enabled: true,
+      ready: true,
+      tagDictSourceId: '',
+      tagDisplayMode: 'zh',
+      autoUpdate: 'manual',
+      importCovers: true,
+      importCoversAuto: false,
+    },
+    {
+      id: 'dict-zh',
+      name: '中文标签词典',
+      kind: 'tag_dictionary',
+      enabled: true,
+      ready: true,
+    },
+  ];
+
+  // --- Sub-case 1: Small file (exact 20 MiB boundary) in Add Source modal -> single multipart POST ---
+  let smallMidStatus = '';
+  const hSmall = await bootSpaHarness({
+    url: '/admin?tab=bangumi',
+    clearBootLogs: true,
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/bangumi/status') return defaultBangumiStatus();
+      if (req.pathname === '/admin/api/libraries') return [];
+      if (req.pathname === '/admin/api/bangumi/tracker') return {};
+      if (req.pathname === '/admin/api/metadata/overview') return defaultBangumiOverview(existingSources);
+      if (req.pathname === '/admin/api/update/status') return { hasUpdate: false };
+      return undefined;
+    },
+    onXhr: (_rec, xhr) => {
+      xhr.triggerUploadProgress(10 * MiB, 20 * MiB, true);
+      const statusEl = hSmall.document.getElementById('emas-upload-status');
+      smallMidStatus = statusEl ? statusEl.textContent : '';
+      xhr.respond(200, { id: 'src-1', schemaFormat: 'komga_sqlite_v1' });
+    },
+  });
+  t.after(() => hSmall.dispose());
+  assert.equal(hSmall.MA.core.CHUNKED_UPLOAD_THRESHOLD, 20 * MiB);
+
+  await hSmall.click('#extmeta-source-add-btn');
+  await hSmall.click('button[data-emas-tab="upload"]');
+  await hSmall.input('#emas-name', 'Small DB');
+  const smallFileInput = hSmall.assertNodePresent('#emas-upload-file');
+  smallFileInput.files = [makeTrackedFile('small.sqlite', 20 * MiB)];
+  smallFileInput.dispatchEvent(new DomEvent('change', { bubbles: true }));
+  assert.match(hSmall.assertNodePresent('#emas-upload-file-meta').textContent, /small\.sqlite/);
+
+  hSmall.clearLogs();
+  await hSmall.click('#emas-upload-btn');
+
+  assert.equal(
+    hSmall.requests.some((r) => r.pathname.startsWith('/admin/api/metadata/sources/upload/')),
+    false,
+    '20 MiB boundary file must NOT call chunked init/complete',
+  );
+  assert.equal(hSmall.xhrRequests.length, 1);
+  assert.equal(hSmall.xhrRequests[0].method, 'POST');
+  assert.equal(hSmall.xhrRequests[0].pathname, '/admin/api/metadata/sources/upload');
+  assert.equal(hSmall.xhrRequests[0].body.get('name'), 'Small DB');
+  assert.equal(hSmall.xhrRequests[0].body.get('kind'), 'offline_sqlite');
+  assert.equal(hSmall.xhrRequests[0].body.get('enabled'), 'true');
+  assert.equal(hSmall.xhrRequests[0].body.get('file').name, 'small.sqlite');
+  assert.match(smallMidStatus, /50%/);
+  hSmall.assertNodeAbsent('#modal-backdrop', 'modal must close on upload success');
+  assert.ok(hSmall.toastHistory.some((x) => x.kind === 'ok' && /已上传并导入/.test(x.text)));
+
+  // --- Sub-case 2: Large file (45 MiB -> 3 chunks: 20M, 20M, 5M) in Edit Source modal with 502 retry on part 1 ---
   const progressLog = [];
   let part1Attempts = 0;
   let statusAtComplete = '';
-  const hLarge = createUploadHarness({
-    apiImpl: async (url, opts) => {
-      if (url === '/admin/api/metadata/sources/upload/init') {
+  const hLarge = await bootSpaHarness({
+    url: '/admin?tab=bangumi',
+    clearBootLogs: true,
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/bangumi/status') return defaultBangumiStatus();
+      if (req.pathname === '/admin/api/libraries') return [];
+      if (req.pathname === '/admin/api/bangumi/tracker') return {};
+      if (req.pathname === '/admin/api/metadata/overview') return defaultBangumiOverview(existingSources);
+      if (req.pathname === '/admin/api/update/status') return { hasUpdate: false };
+      if (req.pathname === '/admin/api/metadata/sources/upload/init' && req.method === 'POST') {
         return { uploadId: 'up/meta 01', chunkBytes: 20 * MiB };
       }
-      if (url === '/admin/api/metadata/sources/upload/up%2Fmeta%2001/complete') {
-        statusAtComplete = uiLarge.progStatus.textContent;
+      if (req.pathname === '/admin/api/metadata/sources/upload/up%2Fmeta%2001/complete' && req.method === 'POST') {
+        const statusEl = hLarge.document.getElementById('ems-upload-status');
+        statusAtComplete = statusEl ? statusEl.textContent : '';
         return { id: 'src-komga', schemaFormat: 'komga_sqlite_v1' };
       }
-      throw new Error(`unexpected api call ${opts.method} ${url}`);
+      return undefined;
     },
-    xhrImpl: (xhr) => {
-      const partIdx = Number(xhr.url.split('/').pop());
+    onXhr: (rec, xhr) => {
+      const partIdx = Number(rec.pathname.split('/').pop());
       if (partIdx === 1) {
         part1Attempts += 1;
         if (part1Attempts === 1) {
-          if (xhr.upload.onprogress) {
-            xhr.upload.onprogress({ loaded: 5 * MiB, total: xhr.body.size, lengthComputable: true });
-          }
-          xhr.status = 502;
-          xhr.responseText = JSON.stringify({ message: 'Bad Gateway' });
-          xhr.onload();
+          xhr.triggerUploadProgress(5 * MiB, rec.body.size, true);
+          xhr.respond(502, { message: 'Bad Gateway' });
           return;
         }
       }
-      if (xhr.upload.onprogress) {
-        xhr.upload.onprogress({ loaded: Math.floor(xhr.body.size / 2), total: xhr.body.size, lengthComputable: true });
-        progressLog.push(uiLarge.progStatus.textContent);
-        xhr.upload.onprogress({ loaded: xhr.body.size, total: xhr.body.size, lengthComputable: true });
-      }
-      xhr.status = 200;
-      xhr.responseText = JSON.stringify({ ok: true });
-      xhr.onload();
+      xhr.triggerUploadProgress(Math.floor(rec.body.size / 2), rec.body.size, true);
+      const statusEl = hLarge.document.getElementById('ems-upload-status');
+      progressLog.push(statusEl ? statusEl.textContent : '');
+      xhr.triggerUploadProgress(rec.body.size, rec.body.size, true);
+      xhr.respond(200, { ok: true });
     },
   });
-  const uiLarge = mountExtUploadElements(hLarge.elements, 'ems');
-  let largeResult = null;
-  hLarge.ctx.bindExtUploadPane({
-    prefix: 'ems',
-    uploadBtnId: 'ems-upload-btn',
-    getOrderedFields: () => [
-      ['sourceId', 'src-komga'],
-      ['kind', 'offline_sqlite'],
-      ['enabled', 'true'],
-      ['tagDictSourceId', ''],
-      ['titleMode', undefined],
-      ['tagDisplayMode', 'bilingual'],
-      ['autoUpdate', 'weekly'],
-      ['importCovers', 'false'],
-    ],
-    onSuccess: (res) => { largeResult = res; },
-  });
-  uiLarge.fileInput.files = [makeMockFile('huge-komga.sqlite', 45 * MiB)];
-  await uiLarge.uploadBtn.onclick();
+  t.after(() => hLarge.dispose());
+
+  await hLarge.click('button[data-extmeta-src-edit="src-komga"]');
+  await hLarge.click('button[data-ems-tab="upload"]');
+  await hLarge.change('#ems-tag-mode', 'bilingual');
+  await hLarge.change('#ems-auto-update', 'weekly');
+  await hLarge.change('#ems-import-covers', false);
+  const largeFileInput = hLarge.assertNodePresent('#ems-upload-file');
+  largeFileInput.files = [makeTrackedFile('huge-komga.sqlite', 45 * MiB)];
+
+  hLarge.clearLogs();
+  await hLarge.click('#ems-upload-btn');
+
+  // Part 0 succeeded and Part 1 attempt 1 got 502 -> parked on 600ms virtual retry timer
+  assert.equal(hLarge.xhrRequests.length, 2, 'should pause after first 502 before 600ms backoff');
+  await hLarge.advanceTime(599);
+  assert.equal(hLarge.xhrRequests.length, 2, 'retry must NOT fire before 600ms');
+  await hLarge.advanceTime(1);
+  await hLarge.settle();
 
   // Verify init -> part 0 -> part 1 (502) -> part 1 (retry ok) -> part 2 -> complete
-  assert.equal(hLarge.apiCalls.length, 2);
-  assert.equal(hLarge.apiCalls[0].url, '/admin/api/metadata/sources/upload/init');
-  assert.deepEqual(JSON.parse(JSON.stringify(hLarge.apiCalls[0].body)), {
+  const uploadApiCalls = hLarge.requests.filter((r) => r.pathname.startsWith('/admin/api/metadata/sources/upload'));
+  assert.equal(uploadApiCalls.length, 2);
+  assert.equal(uploadApiCalls[0].pathname, '/admin/api/metadata/sources/upload/init');
+  assert.deepEqual(uploadApiCalls[0].body, {
     filename: 'huge-komga.sqlite',
     totalBytes: 45 * MiB,
     chunkBytes: 20 * MiB,
   });
 
-  assert.equal(hLarge.xhrCalls.length, 4);
-  assert.deepEqual(hLarge.xhrCalls.map((x) => `${x.method} ${x.url}`), [
+  assert.equal(hLarge.xhrRequests.length, 4);
+  assert.deepEqual(hLarge.xhrRequests.map((x) => `${x.method} ${x.pathname}`), [
     'PUT /admin/api/metadata/sources/upload/up%2Fmeta%2001/parts/0',
     'PUT /admin/api/metadata/sources/upload/up%2Fmeta%2001/parts/1',
     'PUT /admin/api/metadata/sources/upload/up%2Fmeta%2001/parts/1',
     'PUT /admin/api/metadata/sources/upload/up%2Fmeta%2001/parts/2',
   ]);
-  assert.deepEqual(hLarge.xhrCalls.map((x) => [x.body.start, x.body.end]), [
+  assert.deepEqual(hLarge.xhrRequests.map((x) => [x.body._sliceStart, x.body._sliceEnd]), [
     [0, 20 * MiB],
     [20 * MiB, 40 * MiB],
     [20 * MiB, 40 * MiB],
     [40 * MiB, 45 * MiB],
   ]);
-  for (const x of hLarge.xhrCalls) {
+  for (const x of hLarge.xhrRequests) {
     assert.equal(x.withCredentials, true);
     assert.equal(x.headers['Content-Type'], 'application/octet-stream');
     assert.equal(x.headers['X-FK115-UI'], '1');
     assert.equal(x.headers['X-FK115-User-Id'], 'u-admin');
   }
-  assert.deepEqual(hLarge.retryDelaysSeen, [600]);
+
   assert.equal(progressLog.length, 3);
   assert.match(progressLog[0], /22%.*分片 1\/3/);
   assert.match(progressLog[1], /67%.*分片 2\/3/);
   assert.match(progressLog[2], /94%.*分片 3\/3/);
 
   assert.equal(statusAtComplete, '已上传 100%，服务端正在合并校验并建立索引…');
-  assert.equal(hLarge.apiCalls[1].url, '/admin/api/metadata/sources/upload/up%2Fmeta%2001/complete');
-  assert.deepEqual(JSON.parse(JSON.stringify(hLarge.apiCalls[1].body)), {
+  assert.equal(uploadApiCalls[1].pathname, '/admin/api/metadata/sources/upload/up%2Fmeta%2001/complete');
+  assert.deepEqual(uploadApiCalls[1].body, {
     sourceId: 'src-komga',
     kind: 'offline_sqlite',
     enabled: true,
@@ -794,316 +927,468 @@ test('#6 metadata upload: files <= 20 MiB keep single multipart POST; files > 20
     autoUpdate: 'weekly',
     importCovers: false,
   });
-  assert.equal(largeResult.id, 'src-komga');
-  assert.equal(hLarge.getModalClosed(), 1);
+  hLarge.assertNodeAbsent('#modal-backdrop', 'modal must close after chunked complete');
 });
 
-test('#6 metadata chunked upload retries at most 2 times and sends best-effort DELETE cleanup on permanent failure', async () => {
-  const h = createUploadHarness({
-    apiImpl: async (url, opts) => {
-      if (url === '/admin/api/metadata/sources/upload/init') {
+test('#6 chunked upload enforces max 2 retries (600ms, 1500ms), sends best-effort DELETE cleanup, handles 400/network/timeout/429/422/401/409, and aborts cleanly on modal close', async (t) => {
+  const existingSources = [
+    {
+      id: 'src-komga',
+      name: 'Komga Offline',
+      kind: 'offline_sqlite',
+      schemaFormat: 'komga_sqlite_v1',
+      enabled: true,
+      ready: true,
+      tagDictSourceId: '',
+      tagDisplayMode: 'zh',
+      autoUpdate: 'manual',
+      importCovers: true,
+      importCoversAuto: false,
+    },
+  ];
+
+  // --- Case A: Permanent 502 via real edit-source modal (initial + 2 retries at 600ms & 1500ms + best-effort DELETE) ---
+  const hPerm = await bootSpaHarness({
+    url: '/admin?tab=bangumi',
+    clearBootLogs: true,
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/bangumi/status') return defaultBangumiStatus();
+      if (req.pathname === '/admin/api/libraries') return [];
+      if (req.pathname === '/admin/api/bangumi/tracker') return {};
+      if (req.pathname === '/admin/api/metadata/overview') return defaultBangumiOverview(existingSources);
+      if (req.pathname === '/admin/api/update/status') return { hasUpdate: false };
+      if (req.pathname === '/admin/api/metadata/sources/upload/init' && req.method === 'POST') {
         return { uploadId: 'up-fail-1', chunkBytes: 20 * MiB };
       }
-      if (url === '/admin/api/metadata/sources/upload/up-fail-1' && opts.method === 'DELETE') {
-        throw new Error('cleanup network error ignored');
+      if (req.pathname === '/admin/api/metadata/sources/upload/up-fail-1' && req.method === 'DELETE') {
+        return Promise.reject(new Error('cleanup network error ignored'));
       }
-      throw new Error(`unexpected ${opts.method} ${url}`);
+      return undefined;
     },
-    xhrImpl: (xhr) => {
-      const partIdx = Number(xhr.url.split('/').pop());
+    onXhr: (rec, xhr) => {
+      const partIdx = Number(rec.pathname.split('/').pop());
       if (partIdx === 0) {
-        xhr.status = 200;
-        xhr.onload();
+        xhr.respond(200, { ok: true });
         return;
       }
-      // Part 1 fails every time with 502 (initial + 2 retries = 3 total attempts)
-      xhr.status = 502;
-      xhr.responseText = JSON.stringify({ message: 'upstream 502' });
-      xhr.onload();
+      xhr.respond(502, { message: 'upstream 502' });
     },
   });
-  const ui = mountExtUploadElements(h.elements, 'ems');
-  h.ctx.bindExtUploadPane({
-    prefix: 'ems',
-    uploadBtnId: 'ems-upload-btn',
-    getOrderedFields: () => [['kind', 'offline_sqlite']],
-  });
-  ui.fileInput.files = [makeMockFile('broken.sqlite', 45 * MiB)];
-  await ui.uploadBtn.onclick();
+  t.after(() => hPerm.dispose());
+
+  await hPerm.click('button[data-extmeta-src-edit="src-komga"]');
+  await hPerm.click('button[data-ems-tab="upload"]');
+  hPerm.assertNodePresent('#ems-upload-file').files = [makeTrackedFile('broken.sqlite', 45 * MiB)];
+  hPerm.clearLogs();
+  await hPerm.click('#ems-upload-btn');
+
+  // Part 0 OK + Part 1 attempt 1 (502) -> parked on 600ms delay
+  assert.equal(hPerm.xhrRequests.length, 2);
+  await hPerm.advanceTime(599);
+  assert.equal(hPerm.xhrRequests.length, 2);
+  await hPerm.advanceTime(1);
+  // Part 1 attempt 2 (502) -> parked on 1500ms delay
+  assert.equal(hPerm.xhrRequests.length, 3);
+  await hPerm.advanceTime(1499);
+  assert.equal(hPerm.xhrRequests.length, 3);
+  await hPerm.advanceTime(1);
+  await hPerm.settle();
 
   // Part 0 (1 try) + Part 1 (1 initial + 2 retries = 3 tries) = 4 XHR calls
-  assert.equal(h.xhrCalls.length, 4);
-  assert.deepEqual(h.retryDelaysSeen, [600, 1500]);
-  // Cleanup DELETE was issued despite cleanup throwing
-  assert.deepEqual(h.apiCalls.map((c) => `${c.method} ${c.url}`), [
+  assert.equal(hPerm.xhrRequests.length, 4);
+  const permUploadApis = hPerm.requests.filter((r) => r.pathname.startsWith('/admin/api/metadata/sources/upload'));
+  assert.deepEqual(permUploadApis.map((c) => `${c.method} ${c.pathname}`), [
     'POST /admin/api/metadata/sources/upload/init',
     'DELETE /admin/api/metadata/sources/upload/up-fail-1',
   ]);
-  assert.equal(ui.uploadBtn.disabled, false);
-  assert.match(ui.progStatus.textContent, /上传失败：upstream 502/);
-  assert.equal(h.toasts.at(-1).kind, 'error');
-  assert.equal(h.toasts.at(-1).msg, 'upstream 502');
+  assert.equal(hPerm.assertNodePresent('#ems-upload-btn').disabled, false);
+  assert.match(hPerm.assertNodePresent('#ems-upload-status').textContent, /上传失败：upstream 502/);
+  const lastToast = hPerm.toastHistory[hPerm.toastHistory.length - 1];
+  assert.ok(lastToast, 'expected error toast');
+  assert.equal(lastToast.kind, 'error');
+  assert.equal(lastToast.text, 'upstream 502');
 
-  // Non-retryable 400 fails immediately without retrying and still sends DELETE
-  const h400 = createUploadHarness({
-    apiImpl: async (url) => {
-      if (url.endsWith('/init')) return { uploadId: 'up-400', chunkBytes: 20 * MiB };
-      return null;
+  // --- Case B: Non-retryable 400 fails immediately without retrying and still sends DELETE ---
+  const h400 = await bootSpaHarness({
+    url: '/admin?tab=overview',
+    clearBootLogs: true,
+    onApi: (req) => {
+      if (req.pathname.endsWith('/init')) return { uploadId: 'up-400', chunkBytes: 20 * MiB };
+      if (req.method === 'DELETE') return mockResponse(204, null);
+      return undefined;
     },
-    xhrImpl: (xhr) => {
-      xhr.status = 400;
-      xhr.responseText = JSON.stringify({ message: 'bad chunk' });
-      xhr.onload();
+    onXhr: (_rec, xhr) => {
+      xhr.respond(400, { message: 'bad chunk' });
     },
   });
+  t.after(() => h400.dispose());
+
   await assert.rejects(
-    h400.ctx.uploadFileInChunks({
+    h400.MA.core.uploadFileInChunks({
       baseURL: '/admin/api/metadata/sources/upload',
-      file: makeMockFile('bad.sqlite', 25 * MiB),
+      file: makeTrackedFile('bad.sqlite', 25 * MiB),
     }),
     { message: 'bad chunk', status: 400 },
   );
-  assert.equal(h400.xhrCalls.length, 1);
-  assert.equal(h400.retryDelaysSeen.length, 0);
-  assert.equal(h400.apiCalls.at(-1).method, 'DELETE');
-  assert.equal(h400.apiCalls.at(-1).url, '/admin/api/metadata/sources/upload/up-400');
+  assert.equal(h400.xhrRequests.length, 1);
+  assert.equal(h400.pendingTimerCount, 0);
+  const del400 = h400.requests[h400.requests.length - 1];
+  assert.equal(del400.method, 'DELETE');
+  assert.equal(del400.pathname, '/admin/api/metadata/sources/upload/up-400');
 
-  // Also verify status===0 network error, timeout, 429 are retried, and server-returned chunkBytes is honored
+  // --- Case C: Network error, timeout, and 429 all retry; server-returned chunkBytes (15 MiB) is honored ---
   let part0Tries = 0;
   let part1Tries = 0;
-  const hNet = createUploadHarness({
-    apiImpl: async (url) => {
-      if (url.endsWith('/init')) return { uploadId: 'up-net', chunkBytes: 15 * MiB };
-      if (url.endsWith('/complete')) return { id: 'ok' };
-      return null;
+  const hNet = await bootSpaHarness({
+    url: '/admin?tab=overview',
+    clearBootLogs: true,
+    onApi: (req) => {
+      if (req.pathname.endsWith('/init')) return { uploadId: 'up-net', chunkBytes: 15 * MiB };
+      if (req.pathname.endsWith('/complete')) return { id: 'ok' };
+      return undefined;
     },
-    xhrImpl: (xhr) => {
-      const partIdx = Number(xhr.url.split('/').pop());
+    onXhr: (rec, xhr) => {
+      const partIdx = Number(rec.pathname.split('/').pop());
       if (partIdx === 0) {
         part0Tries += 1;
-        if (part0Tries === 1) { xhr.onerror(); return; }
-        if (part0Tries === 2) { xhr.ontimeout(); return; }
+        if (part0Tries === 1) { xhr.failNetwork(); return; }
+        if (part0Tries === 2) { xhr.failTimeout(); return; }
       }
       if (partIdx === 1) {
         part1Tries += 1;
-        if (part1Tries === 1) {
-          xhr.status = 429;
-          xhr.responseText = '{}';
-          xhr.onload();
-          return;
-        }
+        if (part1Tries === 1) { xhr.respond(429, {}); return; }
       }
-      xhr.status = 200;
-      xhr.onload();
+      xhr.respond(200, { ok: true });
     },
   });
-  const resNet = await hNet.ctx.uploadFileInChunks({
-    baseURL: '/admin/api/metadata/sources/upload',
-    file: makeMockFile('retry.sqlite', 35 * MiB),
-  });
-  assert.equal(resNet.id, 'ok');
-  // 35 MiB / 15 MiB server chunkBytes = 3 parts: part0 (3 tries) + part1 (2 tries) + part2 (1 try) = 6 XHR calls
-  assert.equal(hNet.xhrCalls.length, 6);
-  assert.deepEqual(hNet.xhrCalls.at(-1).body, { __slice: true, name: 'retry.sqlite', start: 30 * MiB, end: 35 * MiB, size: 5 * MiB });
-  assert.deepEqual(hNet.retryDelaysSeen, [600, 1500, 600]);
+  t.after(() => hNet.dispose());
 
-  // Complete failure triggers best-effort DELETE cleanup and propagates original error
-  const hCompFail = createUploadHarness({
-    apiImpl: async (url, opts) => {
-      if (url.endsWith('/init')) return { uploadId: 'up-comp-err', chunkBytes: 25 * MiB };
-      if (url.endsWith('/complete')) throw Object.assign(new Error('invalid sqlite header'), { status: 422 });
-      if (opts.method === 'DELETE') return null;
-      return null;
-    },
-    xhrImpl: (xhr) => {
-      xhr.status = 200;
-      xhr.onload();
-    },
+  const netUploadPromise = hNet.MA.core.uploadFileInChunks({
+    baseURL: '/admin/api/metadata/sources/upload',
+    file: makeTrackedFile('retry.sqlite', 35 * MiB),
   });
+  await hNet.flushMicrotasks();
+  // Part 0 attempt 1 network error -> 600ms
+  assert.equal(hNet.xhrRequests.length, 1);
+  await hNet.advanceTime(600);
+  // Part 0 attempt 2 timeout -> 1500ms
+  assert.equal(hNet.xhrRequests.length, 2);
+  await hNet.advanceTime(1500);
+  // Part 0 attempt 3 OK -> Part 1 attempt 1 429 -> 600ms
+  assert.equal(hNet.xhrRequests.length, 4);
+  await hNet.advanceTime(600);
+  const resNet = await netUploadPromise;
+  assert.equal(resNet.id, 'ok');
+  // 35 MiB / 15 MiB = 3 parts: part0 (3 tries) + part1 (2 tries) + part2 (1 try) = 6 XHRs
+  assert.equal(hNet.xhrRequests.length, 6);
+  const lastChunk = hNet.xhrRequests[hNet.xhrRequests.length - 1].body;
+  assert.equal(lastChunk._sliceStart, 30 * MiB);
+  assert.equal(lastChunk._sliceEnd, 35 * MiB);
+  assert.equal(lastChunk.size, 5 * MiB);
+
+  // --- Case D: Complete 422 failure triggers best-effort DELETE cleanup and propagates error ---
+  const hCompFail = await bootSpaHarness({
+    url: '/admin?tab=overview',
+    clearBootLogs: true,
+    onApi: (req) => {
+      if (req.pathname.endsWith('/init')) return { uploadId: 'up-comp-err', chunkBytes: 25 * MiB };
+      if (req.pathname.endsWith('/complete')) return mockResponse(422, { message: 'invalid sqlite header' });
+      if (req.method === 'DELETE') return mockResponse(204, null);
+      return undefined;
+    },
+    onXhr: (_rec, xhr) => { xhr.respond(200, { ok: true }); },
+  });
+  t.after(() => hCompFail.dispose());
+
   await assert.rejects(
-    hCompFail.ctx.uploadFileInChunks({
+    hCompFail.MA.core.uploadFileInChunks({
       baseURL: '/admin/api/metadata/sources/upload',
-      file: makeMockFile('corrupt.sqlite', 25 * MiB),
+      file: makeTrackedFile('corrupt.sqlite', 25 * MiB),
     }),
     { message: 'invalid sqlite header', status: 422 },
   );
-  assert.equal(hCompFail.apiCalls.at(-1).method, 'DELETE');
-  assert.equal(hCompFail.apiCalls.at(-1).url, '/admin/api/metadata/sources/upload/up-comp-err');
+  const delComp = hCompFail.requests[hCompFail.requests.length - 1];
+  assert.equal(delComp.method, 'DELETE');
+  assert.equal(delComp.pathname, '/admin/api/metadata/sources/upload/up-comp-err');
 
-  // Closing the metadata upload modal mid-upload aborts active XHR, sends DELETE cleanup, and shows no error toast
-  let abortedXhr = null;
-  const hModalAbort = createUploadHarness({
-    apiImpl: async (url, opts) => {
-      if (url === '/admin/api/metadata/sources/upload/init') {
+  // --- Case E: 409 USER_CONTEXT_MISMATCH on chunk PUT recovers without retry or spurious DELETE ---
+  const h409 = await bootSpaHarness({
+    url: '/admin?tab=overview',
+    clearBootLogs: true,
+    onApi: (req) => {
+      if (req.pathname.endsWith('/init')) return { uploadId: 'up-409', chunkBytes: 25 * MiB };
+      return undefined;
+    },
+    onXhr: (_rec, xhr) => {
+      xhr.respond(409, { error: 'USER_CONTEXT_MISMATCH' });
+    },
+  });
+  t.after(() => h409.dispose());
+
+  await assert.rejects(
+    h409.MA.core.uploadFileInChunks({
+      baseURL: '/admin/api/metadata/sources/upload',
+      file: makeTrackedFile('mismatch.sqlite', 25 * MiB),
+    }),
+    (err) => err.status === 409 && err.code === 'USER_CONTEXT_MISMATCH' && err.recovered === true,
+  );
+  await h409.settle();
+  assert.equal(h409.xhrRequests.length, 1, 'recovered 409 must not retry');
+  assert.equal(
+    h409.requests.some((r) => r.method === 'DELETE' && r.pathname.includes('up-409')),
+    false,
+    'recovered auth mismatch error must not send DELETE cleanup',
+  );
+
+  // --- Case F: Closing the metadata upload modal mid-upload aborts active XHR, sends DELETE cleanup, and shows no error toast ---
+  let activeXhr = null;
+  const hAbort = await bootSpaHarness({
+    url: '/admin?tab=bangumi',
+    clearBootLogs: true,
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/bangumi/status') return defaultBangumiStatus();
+      if (req.pathname === '/admin/api/libraries') return [];
+      if (req.pathname === '/admin/api/bangumi/tracker') return {};
+      if (req.pathname === '/admin/api/metadata/overview') return defaultBangumiOverview(existingSources);
+      if (req.pathname === '/admin/api/update/status') return { hasUpdate: false };
+      if (req.pathname === '/admin/api/metadata/sources/upload/init' && req.method === 'POST') {
         return { uploadId: 'up-modal-close', chunkBytes: 20 * MiB };
       }
-      if (url === '/admin/api/metadata/sources/upload/up-modal-close' && opts.method === 'DELETE') {
-        return null;
+      if (req.pathname === '/admin/api/metadata/sources/upload/up-modal-close' && req.method === 'DELETE') {
+        return mockResponse(204, null);
       }
-      throw new Error(`unexpected ${opts.method} ${url}`);
+      return undefined;
     },
-    xhrImpl: (xhr) => {
-      abortedXhr = xhr;
-      // Simulate modal closing while part 0 is uploading and progress fires
-      uiModalAbort.uploadBtn.isConnected = false;
-      if (xhr.upload.onprogress) {
-        xhr.upload.onprogress({ loaded: 2 * MiB, total: xhr.body.size, lengthComputable: true });
-      }
+    onXhr: (_rec, xhr) => {
+      activeXhr = xhr;
+      // Leave part 0 in-flight so we can close the modal mid-upload
     },
   });
-  const uiModalAbort = mountExtUploadElements(hModalAbort.elements, 'emabort');
-  hModalAbort.ctx.bindExtUploadPane({
-    prefix: 'emabort',
-    uploadBtnId: 'emabort-upload-btn',
-    getOrderedFields: () => [['kind', 'offline_sqlite']],
-  });
-  uiModalAbort.fileInput.files = [makeMockFile('cancel.sqlite', 45 * MiB)];
-  await uiModalAbort.uploadBtn.onclick();
+  t.after(() => hAbort.dispose());
 
-  assert.equal(abortedXhr.aborted, true, 'closing modal must abort active chunk XHR');
-  assert.equal(hModalAbort.xhrCalls.length, 1);
-  assert.deepEqual(hModalAbort.apiCalls.map((c) => `${c.method} ${c.url}`), [
+  await hAbort.click('button[data-extmeta-src-edit="src-komga"]');
+  await hAbort.click('button[data-ems-tab="upload"]');
+  hAbort.assertNodePresent('#ems-upload-file').files = [makeTrackedFile('cancel.sqlite', 45 * MiB)];
+  hAbort.clearLogs();
+  await hAbort.click('#ems-upload-btn');
+
+  assert.ok(activeXhr, 'expected in-flight part 0 XHR');
+  assert.equal(activeXhr.aborted, false);
+  // Close modal via real closeModal() so #ems-upload-btn is detached from DOM, then emit upload progress
+  hAbort.MA.core.closeModal();
+  activeXhr.triggerUploadProgress(2 * MiB, 20 * MiB, true);
+  await hAbort.settle();
+
+  assert.equal(activeXhr.aborted, true, 'closing modal must abort active chunk XHR');
+  assert.equal(hAbort.xhrRequests.length, 1);
+  const abortUploadApis = hAbort.requests.filter((r) => r.pathname.startsWith('/admin/api/metadata/sources/upload'));
+  assert.deepEqual(abortUploadApis.map((c) => `${c.method} ${c.pathname}`), [
     'POST /admin/api/metadata/sources/upload/init',
     'DELETE /admin/api/metadata/sources/upload/up-modal-close',
   ]);
-  assert.equal(hModalAbort.toasts.length, 0, 'aborting metadata upload on modal close must not show error toast');
+  assert.equal(hAbort.toastHistory.length, 0, 'aborting metadata upload on modal close must not show error toast');
 });
 
-function setupKoboSendPanel(h, { maxBookBytes = 300 * MiB, quotaBytes = 1024 * MiB, usedBytes = 0 } = {}) {
-  const fileInput = { files: [], value: '', onchange: null };
-  const convertInput = { checked: true };
-  const deviceSelect = { value: 'dev-1' };
-  const submitBtn = { disabled: false };
-  const statusEl = { textContent: '' };
-  const fileLabel = { textContent: '' };
-  const zone = {
-    classList: { add() {}, remove() {} },
-    querySelector: (sel) => (sel === '[data-kobo-file]' ? fileLabel : null),
-  };
-  const form = {
-    elements: {
-      file: fileInput,
-      convertToKepub: convertInput,
-      targetDeviceId: deviceSelect,
+test('#6 external gallery tag dictionary upload via real /admin?tab=bangumi edit-source modal', async (t) => {
+  const gallerySources = [
+    {
+      id: 'src-gal',
+      name: 'Gallery Meta',
+      kind: 'offline_sqlite',
+      schemaFormat: 'gallery_v1',
+      schemaType: 'gallery_v1',
+      titleMode: 'zh_clean',
+      tagDictSourceId: 'dict-gal',
+      enabled: true,
+      ready: true,
     },
-    querySelector: (sel) => {
-      if (sel === 'button') return submitBtn;
-      if (sel === '[role="status"]') return statusEl;
-      return null;
+    {
+      id: 'dict-gal',
+      name: 'Gallery Tag Dict',
+      kind: 'tag_dictionary',
+      enabled: true,
+      ready: false,
     },
-    onsubmit: null,
-  };
-  const panel = {
-    _html: '',
-    set innerHTML(v) { this._html = String(v); },
-    get innerHTML() { return this._html; },
-    querySelector(sel) {
-      if (sel === 'form') return form;
-      if (sel === '.kobo-drop-zone') return zone;
-      return null;
-    },
-    querySelectorAll() { return []; },
-  };
-  h.elements.set('kobo-send-panel', panel);
-  const listPayload = {
-    uploads: [],
-    usedBytes,
-    quotaBytes,
-    maxBookBytes,
-    devices: [{ id: 'dev-1', name: 'Clara' }],
-  };
-  return { panel, form, fileInput, convertInput, deviceSelect, submitBtn, statusEl, listPayload };
-}
-
-test('#6 Kobo send: small EPUB <= 20 MiB uses single POST with progress; large EPUB > 20 MiB uses chunked upload with retry & leave-page DELETE abort', async () => {
-  // 1. Small EPUB (8 MiB) -> single POST /admin/api/kobo-send/upload
-  let smallStatusMid = '';
-  const hSmall = createUploadHarness({
-    userId: 'u-kobo',
-    apiImpl: async (url) => {
-      if (url === '/admin/api/kobo-send') return kSmall.listPayload;
-      throw new Error(`unexpected api ${url}`);
-    },
-    xhrImpl: (xhr) => {
-      if (xhr.upload.onprogress) {
-        xhr.upload.onprogress({ loaded: 4 * MiB, total: 8 * MiB, lengthComputable: true });
-        smallStatusMid = kSmall.statusEl.textContent;
+  ];
+  let dictReady = false;
+  const h = await bootSpaHarness({
+    url: '/admin?tab=bangumi',
+    clearBootLogs: true,
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/bangumi/status') return defaultBangumiStatus();
+      if (req.pathname === '/admin/api/libraries') return [];
+      if (req.pathname === '/admin/api/bangumi/tracker') return {};
+      if (req.pathname === '/admin/api/metadata/overview') {
+        return defaultBangumiOverview(gallerySources.map((s) => (
+          s.id === 'dict-gal'
+            ? { ...s, ready: dictReady, lastUpdatedAt: dictReady ? '2026-12-27T04:00:00Z' : '' }
+            : s
+        )));
       }
-      xhr.status = 201;
-      xhr.responseText = JSON.stringify({ id: 'up-small' });
-      xhr.onload();
+      if (req.pathname === '/admin/api/update/status') return { hasUpdate: false };
+      if (req.pathname === '/admin/api/metadata/sources/src-gal/tag-dict/upload' && req.method === 'POST') {
+        dictReady = true;
+        return { id: 'dict-gal', ready: true, enabled: true, lastUpdatedAt: '2026-12-27T04:00:00Z' };
+      }
+      return undefined;
     },
   });
-  const kSmall = setupKoboSendPanel(hSmall);
-  await hSmall.ctx.renderKoboSend();
-  kSmall.fileInput.files = [makeMockFile('short.epub', 8 * MiB)];
-  await kSmall.form.onsubmit({ preventDefault() {} });
+  t.after(() => h.dispose());
 
-  assert.equal(hSmall.xhrCalls.length, 1);
-  assert.equal(hSmall.xhrCalls[0].method, 'POST');
-  assert.equal(hSmall.xhrCalls[0].url, '/admin/api/kobo-send/upload');
-  assert.equal(hSmall.xhrCalls[0].body.get('convertToKepub'), 'true');
-  assert.equal(hSmall.xhrCalls[0].body.get('targetDeviceId'), 'dev-1');
+  await h.click('button[data-extmeta-src-edit="src-gal"]');
+  const dictFileInput = h.assertNodePresent('#ems-dict-file');
+  const dictUploadBtn = h.assertNodePresent('#ems-dict-upload');
+  const dictStatus = h.assertNodePresent('#ems-dict-status');
+
+  // Clicking upload without selecting a file shows validation error toast
+  h.clearLogs();
+  await h.click(dictUploadBtn);
+  assert.equal(h.requests.length, 0);
+  assert.ok(h.toastHistory.some((x) => x.kind === 'error' && /\.json/.test(x.text)));
+
+  // Selecting a dictionary file submits FormData to tag-dict/upload and updates status
+  h.clearLogs();
+  dictFileInput.files = [makeTrackedFile('db.text.json.gz', 120000)];
+  await h.click(dictUploadBtn);
+
+  const uploadReq = h.requests.find((r) => r.pathname === '/admin/api/metadata/sources/src-gal/tag-dict/upload' && r.method === 'POST');
+  assert.ok(uploadReq, 'expected POST tag-dict/upload');
+  assert.ok(uploadReq.body instanceof MockFormData);
+  assert.equal(uploadReq.body.get('file').name, 'db.text.json.gz');
+  assert.match(dictStatus.textContent, /词典已就绪/);
+  assert.ok(h.toastHistory.some((x) => x.kind === 'ok' && /词典已上传并生效/.test(x.text)));
+});
+
+test('#6 Kobo send (/kobo-send): small EPUB <= 20 MiB uses single POST with progress; large EPUB > 20 MiB uses chunked upload with 502 retry, leave-page DELETE abort, 413 error, and client validation', async (t) => {
+  const koboAuth = {
+    userId: 'u-kobo',
+    username: 'kobo-user',
+    role: 'user',
+    isAdmin: false,
+  };
+  const baseKoboList = {
+    uploads: [],
+    usedBytes: 0,
+    quotaBytes: 1024 * MiB,
+    maxBookBytes: 300 * MiB,
+    devices: [{ id: 'dev-1', name: 'Clara' }],
+  };
+
+  // --- 1. Small EPUB (8 MiB) + client validation (non-EPUB & over-quota) ---
+  let smallStatusMid = '';
+  const hSmall = await bootSpaHarness({
+    url: '/kobo-send',
+    auth: koboAuth,
+    clearBootLogs: true,
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/kobo-send') return baseKoboList;
+      return undefined;
+    },
+    onXhr: (_rec, xhr) => {
+      xhr.triggerUploadProgress(4 * MiB, 8 * MiB, true);
+      const st = hSmall.document.querySelector('#kobo-upload-form [role="status"]');
+      smallStatusMid = st ? st.textContent : '';
+      xhr.respond(201, { id: 'up-small' });
+    },
+  });
+  t.after(() => hSmall.dispose());
+
+  const formSmall = hSmall.assertNodePresent('#kobo-upload-form');
+  const fileSmall = formSmall.elements.file;
+  const devSelectSmall = formSmall.elements.targetDeviceId;
+  assert.ok(fileSmall && devSelectSmall, 'expected kobo upload form controls');
+
+  // Validation: non-EPUB rejected without XHR
+  fileSmall.files = [makeTrackedFile('notes.pdf', 2 * MiB)];
+  await hSmall.submit(formSmall);
+  assert.equal(hSmall.xhrRequests.length, 0);
+  assert.ok(hSmall.toastHistory.some((x) => x.kind === 'error' && /\.epub/.test(x.text)));
+
+  // Validation: over maxBookBytes rejected without XHR
+  hSmall.clearLogs();
+  fileSmall.files = [makeTrackedFile('giant.epub', 350 * MiB)];
+  await hSmall.submit(formSmall);
+  assert.equal(hSmall.xhrRequests.length, 0);
+  assert.ok(hSmall.toastHistory.some((x) => x.kind === 'error' && /上限|配额/.test(x.text)));
+
+  // Small valid EPUB -> single POST /admin/api/kobo-send/upload
+  hSmall.clearLogs();
+  devSelectSmall.value = 'dev-1';
+  fileSmall.files = [makeTrackedFile('short.epub', 8 * MiB)];
+  await hSmall.submit(formSmall);
+
+  assert.equal(hSmall.xhrRequests.length, 1);
+  assert.equal(hSmall.xhrRequests[0].method, 'POST');
+  assert.equal(hSmall.xhrRequests[0].pathname, '/admin/api/kobo-send/upload');
+  assert.equal(hSmall.xhrRequests[0].headers['X-FK115-User-Id'], 'u-kobo');
+  assert.equal(hSmall.xhrRequests[0].body.get('convertToKepub'), 'true');
+  assert.equal(hSmall.xhrRequests[0].body.get('targetDeviceId'), 'dev-1');
   assert.match(smallStatusMid, /50%/);
-  assert.equal(hSmall.toasts.at(-1).msg, '上传成功');
+  assert.equal(hSmall.toastHistory[hSmall.toastHistory.length - 1].text, '上传成功');
 
-  // 2. Large EPUB (45 MiB) -> init -> PUT parts 0/1(retry)/2 -> complete
+  // --- 2. Large EPUB (45 MiB) -> init -> PUT parts 0 / 1 (502 -> 600ms retry) / 2 -> complete ---
   const statusHistory = [];
   let part1Tries = 0;
   let completingStatus = '';
-  const hLarge = createUploadHarness({
-    userId: 'u-kobo',
-    apiImpl: async (url, opts) => {
-      if (url === '/admin/api/kobo-send') return kLarge.listPayload;
-      if (url === '/admin/api/kobo-send/upload/init') {
+  const hLarge = await bootSpaHarness({
+    url: '/kobo-send',
+    auth: koboAuth,
+    clearBootLogs: true,
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/kobo-send') return baseKoboList;
+      if (req.pathname === '/admin/api/kobo-send/upload/init' && req.method === 'POST') {
         return { uploadId: 'kobo-up-9', chunkBytes: 20 * MiB };
       }
-      if (url === '/admin/api/kobo-send/upload/kobo-up-9/complete') {
-        completingStatus = kLarge.statusEl.textContent;
+      if (req.pathname === '/admin/api/kobo-send/upload/kobo-up-9/complete' && req.method === 'POST') {
+        const st = hLarge.document.querySelector('#kobo-upload-form [role="status"]');
+        completingStatus = st ? st.textContent : '';
         return { id: 'book-9' };
       }
-      throw new Error(`unexpected ${opts.method} ${url}`);
+      return undefined;
     },
-    xhrImpl: (xhr) => {
-      const partIdx = Number(xhr.url.split('/').pop());
+    onXhr: (rec, xhr) => {
+      const partIdx = Number(rec.pathname.split('/').pop());
       if (partIdx === 1 && ++part1Tries === 1) {
-        xhr.status = 502;
-        xhr.responseText = '{}';
-        xhr.onload();
+        xhr.respond(502, {});
         return;
       }
-      if (xhr.upload.onprogress) {
-        xhr.upload.onprogress({ loaded: xhr.body.size, total: xhr.body.size, lengthComputable: true });
-        statusHistory.push(kLarge.statusEl.textContent);
-      }
-      xhr.status = 200;
-      xhr.onload();
+      xhr.triggerUploadProgress(rec.body.size, rec.body.size, true);
+      const st = hLarge.document.querySelector('#kobo-upload-form [role="status"]');
+      statusHistory.push(st ? st.textContent : '');
+      xhr.respond(200, { ok: true });
     },
   });
-  const kLarge = setupKoboSendPanel(hLarge);
-  await hLarge.ctx.renderKoboSend();
-  kLarge.convertInput.checked = false;
-  kLarge.deviceSelect.value = 'dev-1';
-  kLarge.fileInput.files = [makeMockFile('manga-vol1.epub', 45 * MiB)];
-  await kLarge.form.onsubmit({ preventDefault() {} });
+  t.after(() => hLarge.dispose());
 
-  const koboWrites = hLarge.apiCalls.filter((c) => c.url !== '/admin/api/kobo-send');
-  assert.deepEqual(koboWrites.map((c) => `${c.method} ${c.url}`), [
+  const formLarge = hLarge.assertNodePresent('#kobo-upload-form');
+  formLarge.elements.convertToKepub.checked = false;
+  formLarge.elements.targetDeviceId.value = 'dev-1';
+  formLarge.elements.file.files = [makeTrackedFile('manga-vol1.epub', 45 * MiB)];
+  hLarge.clearLogs();
+  await hLarge.submit(formLarge);
+
+  // Parked on 600ms retry timer after Part 1's first 502
+  assert.equal(hLarge.xhrRequests.length, 2);
+  await hLarge.advanceTime(600);
+  await hLarge.settle();
+
+  const koboWrites = hLarge.requests.filter((r) => r.pathname.startsWith('/admin/api/kobo-send/upload'));
+  assert.deepEqual(koboWrites.map((c) => `${c.method} ${c.pathname}`), [
     'POST /admin/api/kobo-send/upload/init',
     'POST /admin/api/kobo-send/upload/kobo-up-9/complete',
   ]);
-  assert.deepEqual(JSON.parse(JSON.stringify(koboWrites[0].body)), {
+  assert.deepEqual(koboWrites[0].body, {
     filename: 'manga-vol1.epub',
     totalBytes: 45 * MiB,
     chunkBytes: 20 * MiB,
     convertToKepub: false,
     targetDeviceId: 'dev-1',
   });
-  assert.deepEqual(JSON.parse(JSON.stringify(koboWrites[1].body)), {
+  assert.deepEqual(koboWrites[1].body, {
     convertToKepub: false,
     targetDeviceId: 'dev-1',
   });
-  assert.deepEqual(hLarge.xhrCalls.map((x) => `${x.method} ${x.url}`), [
+  assert.deepEqual(hLarge.xhrRequests.map((x) => `${x.method} ${x.pathname}`), [
     'PUT /admin/api/kobo-send/upload/kobo-up-9/parts/0',
     'PUT /admin/api/kobo-send/upload/kobo-up-9/parts/1',
     'PUT /admin/api/kobo-send/upload/kobo-up-9/parts/1',
@@ -1112,71 +1397,84 @@ test('#6 Kobo send: small EPUB <= 20 MiB uses single POST with progress; large E
   assert.match(statusHistory[0], /^正在分片上传：44%（/);
   assert.match(statusHistory[1], /^正在分片上传：89%（/);
   assert.equal(completingStatus, '已上传 100%，正在解析转换 EPUB…');
-  assert.equal(hLarge.toasts.at(-1).msg, '上传成功');
+  assert.equal(hLarge.toastHistory[hLarge.toastHistory.length - 1].text, '上传成功');
 
-  // 3. Leaving /kobo-send mid-upload (!isCurrent()) aborts and triggers best-effort DELETE
-  const hLeave = createUploadHarness({
-    userId: 'u-kobo',
-    apiImpl: async (url) => {
-      if (url === '/admin/api/kobo-send') return kLeave.listPayload;
-      if (url === '/admin/api/kobo-send/upload/init') {
+  // --- 3. Leaving /kobo-send mid-upload (!isCurrent()) aborts and triggers best-effort DELETE ---
+  let part0Xhr = null;
+  const hLeave = await bootSpaHarness({
+    url: '/kobo-send',
+    auth: koboAuth,
+    clearBootLogs: true,
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/kobo-send') return baseKoboList;
+      if (req.pathname === '/admin/api/kobo-send/upload/init' && req.method === 'POST') {
         return { uploadId: 'kobo-abort-1', chunkBytes: 20 * MiB };
       }
-      if (url === '/admin/api/kobo-send/upload/kobo-abort-1') {
-        return null;
+      if (req.pathname === '/admin/api/kobo-send/upload/kobo-abort-1' && req.method === 'DELETE') {
+        return mockResponse(204, null);
       }
-      throw new Error(`unexpected ${url}`);
+      if (req.pathname === '/admin/api/me') {
+        return { user: { id: 'u-kobo', username: 'kobo-user', role: 'user' }, authorizedLibraries: [] };
+      }
+      return undefined;
     },
-    xhrImpl: (xhr) => {
-      const partIdx = Number(xhr.url.split('/').pop());
-      if (partIdx === 0) {
-        xhr.status = 200;
-        xhr.onload();
-        // Simulate user navigating away from /kobo-send right after part 0 completes
-        hLeave.ctx.routeSeq += 1;
-        hLeave.ctx.state.routeSeq = hLeave.ctx.routeSeq;
-        return;
-      }
-      throw new Error('part 1 should not start after navigating away');
+    onXhr: (rec, xhr) => {
+      const partIdx = Number(rec.pathname.split('/').pop());
+      assert.equal(partIdx, 0, 'part 1 must never start after navigating away');
+      part0Xhr = xhr;
+      // Hold Part 0 open until we navigate away, then finish Part 0
     },
   });
-  const kLeave = setupKoboSendPanel(hLeave);
-  await hLeave.ctx.renderKoboSend();
-  kLeave.fileInput.files = [makeMockFile('leave.epub', 45 * MiB)];
-  await kLeave.form.onsubmit({ preventDefault() {} });
+  t.after(() => hLeave.dispose());
 
-  assert.equal(hLeave.xhrCalls.length, 1);
-  assert.deepEqual(
-    hLeave.apiCalls.filter((c) => c.url !== '/admin/api/kobo-send').map((c) => `${c.method} ${c.url}`),
-    [
-      'POST /admin/api/kobo-send/upload/init',
-      'DELETE /admin/api/kobo-send/upload/kobo-abort-1',
-    ],
-  );
-  assert.equal(hLeave.toasts.length, 0);
+  const formLeave = hLeave.assertNodePresent('#kobo-upload-form');
+  formLeave.elements.file.files = [makeTrackedFile('leave.epub', 45 * MiB)];
+  hLeave.clearLogs();
+  await hLeave.submit(formLeave);
 
-  // 4. Permanent failure on Kobo chunk upload triggers DELETE and shows error
-  const hFail = createUploadHarness({
-    userId: 'u-kobo',
-    apiImpl: async (url, opts) => {
-      if (url === '/admin/api/kobo-send') return kFail.listPayload;
-      if (url === '/admin/api/kobo-send/upload/init') return { uploadId: 'kobo-err-2', chunkBytes: 20 * MiB };
-      if (url === '/admin/api/kobo-send/upload/kobo-err-2' && opts.method === 'DELETE') return null;
-      throw new Error(`unexpected ${opts.method} ${url}`);
+  assert.ok(part0Xhr, 'expected Part 0 XHR in flight');
+  // Navigate away from /kobo-send while Part 0 is in flight, then respond to Part 0
+  await hLeave.navigateTo('/libraries');
+  part0Xhr.respond(200, { ok: true });
+  await hLeave.settle();
+
+  assert.equal(hLeave.xhrRequests.length, 1);
+  const leaveUploadApis = hLeave.requests.filter((r) => r.pathname.startsWith('/admin/api/kobo-send/upload'));
+  assert.deepEqual(leaveUploadApis.map((c) => `${c.method} ${c.pathname}`), [
+    'POST /admin/api/kobo-send/upload/init',
+    'DELETE /admin/api/kobo-send/upload/kobo-abort-1',
+  ]);
+  assert.equal(hLeave.toastHistory.length, 0);
+
+  // --- 4. Permanent 413 failure on Kobo chunk upload sends DELETE, displays error & re-enables button ---
+  const hFail = await bootSpaHarness({
+    url: '/kobo-send',
+    auth: koboAuth,
+    clearBootLogs: true,
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/kobo-send') return baseKoboList;
+      if (req.pathname === '/admin/api/kobo-send/upload/init' && req.method === 'POST') {
+        return { uploadId: 'kobo-err-2', chunkBytes: 20 * MiB };
+      }
+      if (req.pathname === '/admin/api/kobo-send/upload/kobo-err-2' && req.method === 'DELETE') {
+        return mockResponse(204, null);
+      }
+      return undefined;
     },
-    xhrImpl: (xhr) => {
-      xhr.status = 413;
-      xhr.responseText = JSON.stringify({ message: 'Kobo quota exceeded' });
-      xhr.onload();
+    onXhr: (_rec, xhr) => {
+      xhr.respond(413, { message: 'Kobo quota exceeded' });
     },
   });
-  const kFail = setupKoboSendPanel(hFail);
-  await hFail.ctx.renderKoboSend();
-  kFail.fileInput.files = [makeMockFile('quota.epub', 45 * MiB)];
-  await kFail.form.onsubmit({ preventDefault() {} });
+  t.after(() => hFail.dispose());
 
-  assert.equal(kFail.statusEl.textContent, 'Kobo quota exceeded');
-  assert.equal(kFail.submitBtn.disabled, false);
-  assert.equal(hFail.apiCalls.at(-1).method, 'DELETE');
-  assert.equal(hFail.apiCalls.at(-1).url, '/admin/api/kobo-send/upload/kobo-err-2');
+  const formFail = hFail.assertNodePresent('#kobo-upload-form');
+  formFail.elements.file.files = [makeTrackedFile('quota.epub', 45 * MiB)];
+  hFail.clearLogs();
+  await hFail.submit(formFail);
+
+  assert.equal(hFail.assertNodePresent('#kobo-upload-form [role="status"]').textContent, 'Kobo quota exceeded');
+  assert.equal(hFail.assertNodePresent('#kobo-upload-form button[type="submit"]').disabled, false);
+  const failDel = hFail.requests[hFail.requests.length - 1];
+  assert.equal(failDel.method, 'DELETE');
+  assert.equal(failDel.pathname, '/admin/api/kobo-send/upload/kobo-err-2');
 });
