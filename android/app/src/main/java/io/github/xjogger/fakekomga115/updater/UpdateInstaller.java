@@ -448,7 +448,9 @@ public final class UpdateInstaller {
             if (protectedKey != null && protectedKey.equals(candidateKey)) continue;
             long ageMs = nowMs - file.lastModified();
             if (maxAgeMs <= 0L || ageMs >= maxAgeMs) {
-                if (file.delete()) deleted++;
+                try {
+                    if (file.delete()) deleted++;
+                } catch (SecurityException ignored) {}
             }
         }
         return deleted;
@@ -529,19 +531,81 @@ public final class UpdateInstaller {
         }
     }
 
+    interface InstallSessionHandle {
+        OutputStream openWrite(String name, long offsetBytes, long lengthBytes) throws IOException;
+        void fsync(OutputStream out) throws IOException;
+        void commit(android.content.IntentSender statusReceiver);
+        void abandon();
+        void close();
+    }
+
+    interface InstallSessionClient {
+        int createSession(PackageInstaller.SessionParams params) throws IOException;
+        InstallSessionHandle openSession(int sessionId) throws IOException;
+        void abandonSession(int sessionId);
+    }
+
     public static void installApk(Context context, File apkFile) throws IOException {
         if (context == null || apkFile == null || !apkFile.isFile() || apkFile.length() <= 0) {
             throw new IOException("APK file is missing or empty");
         }
-        PackageInstaller installer = context.getPackageManager().getPackageInstaller();
+        final PackageInstaller installer = context.getPackageManager().getPackageInstaller();
+        installApkWithClient(context, apkFile, new InstallSessionClient() {
+            @Override
+            public int createSession(PackageInstaller.SessionParams params) throws IOException {
+                return installer.createSession(params);
+            }
+
+            @Override
+            public InstallSessionHandle openSession(int sessionId) throws IOException {
+                final PackageInstaller.Session session = installer.openSession(sessionId);
+                return new InstallSessionHandle() {
+                    @Override
+                    public OutputStream openWrite(String name, long offsetBytes, long lengthBytes) throws IOException {
+                        return session.openWrite(name, offsetBytes, lengthBytes);
+                    }
+
+                    @Override
+                    public void fsync(OutputStream out) throws IOException {
+                        session.fsync(out);
+                    }
+
+                    @Override
+                    public void commit(android.content.IntentSender statusReceiver) {
+                        session.commit(statusReceiver);
+                    }
+
+                    @Override
+                    public void abandon() {
+                        session.abandon();
+                    }
+
+                    @Override
+                    public void close() {
+                        session.close();
+                    }
+                };
+            }
+
+            @Override
+            public void abandonSession(int sessionId) {
+                installer.abandonSession(sessionId);
+            }
+        });
+    }
+
+    static void installApkWithClient(Context context, File apkFile, InstallSessionClient client) throws IOException {
+        if (context == null || apkFile == null || !apkFile.isFile() || apkFile.length() <= 0) {
+            throw new IOException("APK file is missing or empty");
+        }
         PackageInstaller.SessionParams params =
                 new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
         params.setAppPackageName(context.getPackageName());
         params.setSize(apkFile.length());
-        int sessionId = installer.createSession(params);
-        PackageInstaller.Session session = null;
+        int sessionId = client.createSession(params);
+        InstallSessionHandle session = null;
         try {
-            session = installer.openSession(sessionId);
+            session = client.openSession(sessionId);
             try (InputStream in = new FileInputStream(apkFile);
                  OutputStream out = session.openWrite("mangaalpha-update.apk", 0, apkFile.length())) {
                 byte[] buf = new byte[64 * 1024];
@@ -561,8 +625,17 @@ public final class UpdateInstaller {
             PendingIntent pending = PendingIntent.getBroadcast(context, sessionId, callbackIntent, flags);
             session.commit(pending.getIntentSender());
         } catch (IOException | RuntimeException e) {
+            boolean abandoned = false;
             if (session != null) {
-                try { session.abandon(); } catch (Throwable ignored) {}
+                try {
+                    session.abandon();
+                    abandoned = true;
+                } catch (Throwable ignored) {}
+            }
+            if (!abandoned) {
+                try {
+                    client.abandonSession(sessionId);
+                } catch (Throwable ignored) {}
             }
             throw e;
         } finally {
