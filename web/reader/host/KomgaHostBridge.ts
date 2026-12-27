@@ -394,8 +394,12 @@ class KomgaBridgeImpl {
         return this.progressSync.getBookProgressTimestamp(bookId);
     }
 
-    public syncProgressClock(remoteUpdatedAt: string, bookId?: string): void {
-        this.progressSync.syncProgressClock(remoteUpdatedAt, bookId);
+    public syncProgressClock(
+        remoteUpdatedAt: string,
+        bookId?: string,
+        snapshot?: { page?: number; completed?: boolean },
+    ): void {
+        this.progressSync.syncProgressClock(remoteUpdatedAt, bookId, snapshot);
     }
 
     public async probeRemoteBookProgress(

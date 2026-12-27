@@ -27,9 +27,11 @@ import {
 } from './ReaderPageUrlPolicy.ts';
 import {
     WEBUI_SYSTEM_DEFAULT_META,
+    areOverrideValuesEqual,
     buildWebUISystemDefaultMeta,
     pruneSeriesOverridesAgainstDefaults,
 } from './ReaderSeriesOverrideStore.ts';
+import { isLongStripSeriesGenres } from './patches/MangaConstantsPatch.ts';
 
 export type KomgaReadingDirection = 'LEFT_TO_RIGHT' | 'RIGHT_TO_LEFT' | 'VERTICAL' | 'WEBTOON' | '';
 export type ReadingDirectionHint = 'rtl' | 'ltr' | '';
@@ -393,7 +395,9 @@ export class KomgaGraphqlShim {
         if (meta?.readingDirectionLock && (seriesDir === 'LEFT_TO_RIGHT' || seriesDir === 'RIGHT_TO_LEFT')) {
             return seriesDir;
         }
-        const hint = this.getChapterReadingDirectionHint(chapterId);
+        const targetChapId = chapterId ?? this.activeChapterId ?? undefined;
+        const targetChap = targetChapId !== undefined ? this.chaptersById.get(targetChapId) : undefined;
+        const hint = targetChap && targetChap.mangaId === mangaId ? this.getChapterReadingDirectionHint(targetChapId) : '';
         if (hint === 'rtl') return 'RIGHT_TO_LEFT';
         if (hint === 'ltr') return 'LEFT_TO_RIGHT';
         return seriesDir;
@@ -993,39 +997,84 @@ export class KomgaGraphqlShim {
                 const edits: PendingMeta = {};
                 const emptyRemoteKeys: string[] = [];
                 const globalMeta = this.progressSync.readGlobalMeta();
+                // Use module-load-frozen system defaults (matching ReaderSettings.constants.tsx)
+                // so resizing the viewport across 900px never drifts pruning baselines.
                 const systemDefaults =
-                    typeof buildWebUISystemDefaultMeta === 'function'
-                        ? buildWebUISystemDefaultMeta()
-                        : typeof WEBUI_SYSTEM_DEFAULT_META === 'object'
-                          ? WEBUI_SYSTEM_DEFAULT_META
+                    typeof WEBUI_SYSTEM_DEFAULT_META === 'object' && WEBUI_SYSTEM_DEFAULT_META
+                        ? WEBUI_SYSTEM_DEFAULT_META
+                        : typeof buildWebUISystemDefaultMeta === 'function'
+                          ? buildWebUISystemDefaultMeta()
                           : undefined;
+                const hasExplicitGlobalPageScaleMode = Object.keys(globalMeta).some(
+                    (key) => key.split('_').slice(-1)[0] === 'pageScaleMode',
+                );
                 for (const [mangaId, { meta, changes }] of updatedByManga) {
                     const seriesId = this.mangaIdToSeries.get(mangaId) ?? String(mangaId);
                     const storageKey = this.progressSync.seriesMetaKey(seriesId);
                     if (storageKey) {
                         let effectiveMeta = meta;
                         if (typeof pruneSeriesOverridesAgainstDefaults === 'function') {
-                            // Compute series-effective defaults (honoring automatic server metadata
-                            // direction/mode so overriding an RTL/WEBTOON series back to the global
-                            // value is never falsely pruned and snapped back to server metadata).
+                            // Compute series-effective defaults strictly isomorphic with
+                            // useReaderSetSettingsState.ts + ReaderSettingsHostPatch.tsx:
+                            // 1) automaticMode (WEBTOON / auto-webtoon / long-strip / VERTICAL),
+                            // 2) active reading-mode profile + WEBTOON implicit WIDTH scale mode,
+                            // 3) effective readingDirection (series metadata / EPUB chapter hint).
                             const effectiveGlobal: Record<string, string> = { ...globalMeta };
-                            const effectiveDir = this.resolveEffectiveReadingDirection(mangaId, this.activeChapterId ?? undefined);
+                            const autoPolicy = this.getSeriesAutoWebtoonPolicy(mangaId);
+                            const seriesMeta = this.bundles.get(mangaId)?.series?.metadata;
+                            const seriesGenres = [
+                                ...(seriesMeta?.genres ?? []),
+                                ...(seriesMeta?.tags ?? []),
+                            ];
+                            const shouldUseAutoWebtoon = globalMeta.webUI_shouldUseAutoWebtoonMode !== 'false';
+                            const shouldUseWebtoonMode =
+                                !autoPolicy.suppressAutoWebtoon &&
+                                (autoPolicy.forceWebtoon ||
+                                    (shouldUseAutoWebtoon &&
+                                        (this.progressSync.isAutoWebtoonDetected(mangaId) ||
+                                            meta.fk115_autoWebtoonDetected === '1' ||
+                                            isLongStripSeriesGenres(seriesGenres))));
+                            const automaticMode = shouldUseWebtoonMode
+                                ? '4'
+                                : autoPolicy.readingDirection === 'VERTICAL'
+                                  ? '2'
+                                  : undefined;
+                            const defaultReadingMode =
+                                automaticMode ??
+                                (Object.prototype.hasOwnProperty.call(globalMeta, 'webUI_readingMode')
+                                    ? globalMeta.webUI_readingMode
+                                    : systemDefaults?.webUI_readingMode);
+                            const hasExplicitReadingModeOverride =
+                                Object.prototype.hasOwnProperty.call(meta, 'webUI_readingMode') &&
+                                (defaultReadingMode === undefined ||
+                                    !areOverrideValuesEqual(meta.webUI_readingMode, defaultReadingMode));
+                            const activeProfile = hasExplicitReadingModeOverride
+                                ? meta.webUI_readingMode
+                                : defaultReadingMode;
+                            if (activeProfile !== undefined) {
+                                const profilePrefix = `webUI_${activeProfile}_`;
+                                for (const [gKey, gVal] of Object.entries(globalMeta)) {
+                                    if (gKey.startsWith(profilePrefix)) {
+                                        effectiveGlobal[`webUI_${gKey.slice(profilePrefix.length)}`] = gVal;
+                                    }
+                                }
+                                if (activeProfile === '4' && !hasExplicitGlobalPageScaleMode) {
+                                    effectiveGlobal.webUI_pageScaleMode = '0';
+                                }
+                            }
+                            if (automaticMode !== undefined) {
+                                effectiveGlobal.webUI_readingMode = automaticMode;
+                            }
+                            const activeChapterForManga =
+                                this.activeChapterId !== null &&
+                                this.chaptersById.get(this.activeChapterId)?.mangaId === mangaId
+                                    ? this.activeChapterId
+                                    : undefined;
+                            const effectiveDir = this.resolveEffectiveReadingDirection(mangaId, activeChapterForManga);
                             if (effectiveDir === 'LEFT_TO_RIGHT') {
                                 effectiveGlobal.webUI_readingDirection = '0';
                             } else if (effectiveDir === 'RIGHT_TO_LEFT') {
                                 effectiveGlobal.webUI_readingDirection = '1';
-                            }
-                            const autoPolicy = this.getSeriesAutoWebtoonPolicy(mangaId);
-                            if (autoPolicy.forceWebtoon) {
-                                effectiveGlobal.webUI_readingMode = '4';
-                            } else if (autoPolicy.readingDirection === 'VERTICAL') {
-                                effectiveGlobal.webUI_readingMode = '2';
-                            } else if (
-                                !autoPolicy.suppressAutoWebtoon &&
-                                globalMeta.webUI_shouldUseAutoWebtoonMode !== 'false' &&
-                                this.progressSync.isAutoWebtoonDetected(mangaId)
-                            ) {
-                                effectiveGlobal.webUI_readingMode = '4';
                             }
                             const pruned = pruneSeriesOverridesAgainstDefaults(
                                 meta,

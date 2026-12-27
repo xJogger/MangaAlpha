@@ -9,7 +9,7 @@
   const {
     actionMenuItem, api, closeActionMenu, closeModal, confirmModal, esc, fmtBytes, fmtTime,
     focusIfDesktop, getModalSignal, isAdminUser, isPhysicalArchiveProvider, navigate,
-    openModal, providerLabel, renderActionMenu, renderShell, schedulePoll, stopPolling,
+    openModal, providerLabel, recoverUnauthorized, recoverUserContext, renderActionMenu, renderShell, schedulePoll, stopPolling,
     toast, xhrUploadFormData,
   } = MA.core;
   const {
@@ -2404,7 +2404,11 @@
       const uid = (typeof currentUserId === 'function' ? currentUserId() : '') || (typeof state === 'object' && state && state.auth && state.auth.userId) || '';
       const headers = Object.assign({ 'X-FK115-UI': '1' }, uid ? { 'X-FK115-User-Id': uid } : {});
       const resp = await fetch(downloadUrl, { method: 'HEAD', credentials: 'same-origin', headers });
+      const activeUid = (typeof currentUserId === 'function' ? currentUserId() : '') || (typeof state === 'object' && state && state.auth && state.auth.userId) || '';
+      if (activeUid !== uid) return;
       if (!resp.ok) {
+        if (resp.status === 401 && typeof recoverUnauthorized === 'function') throw recoverUnauthorized({});
+        if (resp.status === 409 && typeof recoverUserContext === 'function') throw recoverUserContext();
         let msg = _t('导出失败 ({status})', { status: resp.status });
         if (resp.status === 429) msg = _t('已有元数据导出任务正在进行，请稍后重试');
         else if (resp.status === 401) msg = _t('登录已失效，请重新登录后重试');
@@ -2424,7 +2428,7 @@
       a.remove();
       toast(okMsg);
     } catch (err) {
-      toast((err && err.message) || _t('导出失败'), 'error');
+      if (!(err && err.recovered)) toast((err && err.message) || _t('导出失败'), 'error');
     } finally {
       if (setBusy) setBusy(false);
     }

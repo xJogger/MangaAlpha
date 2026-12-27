@@ -776,7 +776,11 @@ export class ReaderProgressAndStorageSync {
         if (resolved.seedLocal) this.recordLocalBookSnapshot(canonical, resolved.seedLocal.page, resolved.seedLocal.updatedAt, Boolean(resolved.seedLocal.completed));
     }
 
-    public syncProgressClock(remoteUpdatedAt: string, bookId?: string): void {
+    public syncProgressClock(
+        remoteUpdatedAt: string,
+        bookId?: string,
+        snapshot?: { page?: number; completed?: boolean },
+    ): void {
         const trimmed = typeof remoteUpdatedAt === 'string' ? remoteUpdatedAt.trim() : '';
         if (!trimmed) return;
         this.progressClock?.observe(trimmed);
@@ -785,6 +789,8 @@ export class ReaderProgressAndStorageSync {
         this.updateBookServerBaseline(canonical, trimmed);
         const isNewer = (next: string, prev?: string | null) =>
             !prev || (typeof compareSubsecondTimestamps === 'function' ? compareSubsecondTimestamps(next, prev) > 0 : parseOptionalTimestampMs(next) > parseOptionalTimestampMs(prev));
+        const isAtLeastAsNew = (next: string, prev?: string | null) =>
+            !prev || (typeof compareSubsecondTimestamps === 'function' ? compareSubsecondTimestamps(next, prev) >= 0 : parseOptionalTimestampMs(next) >= parseOptionalTimestampMs(prev));
         const pendingWrite = this.progressWrites.get(canonical);
         if (pendingWrite?.pending && !pendingWrite.pending.isReplay) {
             if (isNewer(trimmed, pendingWrite.pending.serverBaselineUpdatedAt)) pendingWrite.pending.serverBaselineUpdatedAt = trimmed;
@@ -794,13 +800,26 @@ export class ReaderProgressAndStorageSync {
                 pendingWrite.pending.updatedAtSubMsNanos = tick.subMsNanos > 0 ? tick.subMsNanos : undefined;
             }
         }
+        const explicitPage =
+            typeof snapshot?.page === 'number' && Number.isFinite(snapshot.page) && snapshot.page >= 1
+                ? Math.floor(snapshot.page)
+                : undefined;
+        const chap = this.hooks.findChapterByBookId(canonical);
+        const liveIdx = chap ? this.livePages.get(chap.chapterId) : undefined;
+        const livePage = typeof liveIdx === 'number' && Number.isFinite(liveIdx) && liveIdx >= 0 ? Math.floor(liveIdx) + 1 : undefined;
         const existingSnap = this.preOpenBookSnapshots.get(canonical) ?? this.getLocalBookSnapshot(canonical);
-        if (existingSnap && isNewer(trimmed, existingSnap.updatedAt)) {
-            const updated: LocalBookSnapshot = { ...existingSnap, updatedAt: trimmed };
+        if (explicitPage !== undefined) {
+            const nextUpdatedAt = existingSnap && !isAtLeastAsNew(trimmed, existingSnap.updatedAt) ? existingSnap.updatedAt : trimmed;
+            const nextCompleted = typeof snapshot?.completed === 'boolean' ? snapshot.completed : Boolean(existingSnap?.completed);
+            const updated: LocalBookSnapshot = { page: explicitPage, completed: nextCompleted, updatedAt: nextUpdatedAt };
+            if (this.preOpenBookSnapshots.has(canonical)) this.preOpenBookSnapshots.set(canonical, updated);
+            this.recordLocalBookSnapshot(canonical, updated.page, updated.updatedAt, Boolean(updated.completed));
+        } else if (existingSnap && isNewer(trimmed, existingSnap.updatedAt)) {
+            const updated: LocalBookSnapshot = { ...existingSnap, page: livePage ?? existingSnap.page, updatedAt: trimmed };
             if (this.preOpenBookSnapshots.has(canonical)) this.preOpenBookSnapshots.set(canonical, updated);
             this.recordLocalBookSnapshot(canonical, updated.page, updated.updatedAt, Boolean(updated.completed));
         } else if (this.preOpenBookSnapshots.has(canonical) && this.preOpenBookSnapshots.get(canonical) === null) {
-            this.preOpenBookSnapshots.set(canonical, { page: 1, completed: false, updatedAt: trimmed });
+            this.preOpenBookSnapshots.set(canonical, { page: livePage ?? 1, completed: false, updatedAt: trimmed });
         }
     }
 

@@ -634,3 +634,115 @@ test('i18n runtime: all new CH-16 and CH-20 keys resolve cleanly in both zh-CN a
   );
   assert.equal(MA.i18n.t('导出堆内存快照 (Heap pprof)'), '导出堆内存快照 (Heap pprof)');
 });
+
+// ============================================================================
+// S16-F03(P1): fetchAuthenticatedBlob & downloadAdminPprofSnapshot 401/409/switch guards
+// ============================================================================
+
+test('S16-F03(P1): downloadAdminPprofSnapshot triggers 401/409 auth-recovery DOM clear and aborts download if account switches during slow resp.blob()', async () => {
+  let mode = '401';
+  let resolveSlowBlob = null;
+
+  const { win, dom, MA, createdObjectUrls } = await bootSpa({
+    initialPath: '/admin',
+    initialSearch: '?tab=settings',
+    fetchHandler: async (url) => {
+      if (url.includes('/admin/api/auth/status')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ claimed: true, authenticated: true, userId: 'admin', username: 'admin', isAdmin: true, role: 'admin' }),
+        };
+      }
+      if (url.startsWith('/admin/api/diagnostics/pprof?')) {
+        if (mode === '401') {
+          return {
+            ok: false,
+            status: 401,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            json: async () => ({ error: 'UNAUTHORIZED', message: '登录已过期' }),
+          };
+        }
+        if (mode === '409') {
+          return {
+            ok: false,
+            status: 409,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            json: async () => ({ error: 'USER_CONTEXT_MISMATCH', message: '账号已切换' }),
+          };
+        }
+        if (mode === 'slow_switch') {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({
+              'content-type': 'application/octet-stream',
+              'content-disposition': 'attachment; filename="mangaalpha-heap-secret.pprof"',
+            }),
+            blob: () => new Promise((resolve) => {
+              resolveSlowBlob = () => resolve(new Blob([new Uint8Array([0x1f, 0x8b, 0x08])]));
+            }),
+          };
+        }
+      }
+      return null;
+    },
+  });
+
+  // 1. 401 Unauthorized -> MUST invoke recoverUnauthorized (clear protected #app DOM, unauthenticate, redirect to /login)
+  MA.state.auth = { claimed: true, authenticated: true, userId: 'admin', username: 'admin', isAdmin: true, role: 'admin' };
+  dom.appEl.innerHTML = '<div id="sensitive-admin-dom">secret</div>';
+  win.location.pathname = '/admin';
+  win.location.search = '?tab=settings';
+  const btn401 = dom.makeEl('button');
+  btn401.textContent = '导出堆内存快照 (Heap pprof)';
+
+  mode = '401';
+  const ok401 = await MA.admin.downloadAdminPprofSnapshot('heap', btn401);
+  assert.equal(ok401, false);
+  assert.equal(MA.state.auth.authenticated, false, '401 must clear authenticated state via recoverUnauthorized');
+  assert.equal(dom.appEl.innerHTML.includes('sensitive-admin-dom'), false, '401 must clear protected #app DOM');
+  assert.equal(win.location.pathname, '/login', '401 must navigate to /login');
+  assert.equal(createdObjectUrls.length, 0);
+  assert.equal(btn401.disabled, false);
+
+  // 2. 409 USER_CONTEXT_MISMATCH -> MUST invoke recoverUserContext (clear protected #app DOM & trigger recovery)
+  MA.state.auth = { claimed: true, authenticated: true, userId: 'admin', username: 'admin', isAdmin: true, role: 'admin' };
+  dom.appEl.innerHTML = '<div id="sensitive-admin-dom-2">secret2</div>';
+  win.location.pathname = '/admin';
+  win.location.search = '?tab=settings';
+  const btn409 = dom.makeEl('button');
+  btn409.textContent = '导出协程快照 (Goroutine pprof)';
+
+  mode = '409';
+  const ok409 = await MA.admin.downloadAdminPprofSnapshot('goroutine', btn409);
+  assert.equal(ok409, false);
+  assert.equal(dom.appEl.innerHTML.includes('sensitive-admin-dom-2'), false, '409 USER_CONTEXT_MISMATCH must clear protected #app DOM');
+  assert.equal(createdObjectUrls.length, 0);
+  assert.equal(dom.createdAnchors.length, 0);
+  assert.equal(btn409.disabled, false);
+
+  // 3. Slow resp.blob() during account switch / logout -> Fail-Closed: ZERO objectURL, ZERO anchor click, ZERO success toast!
+  MA.state.auth = { claimed: true, authenticated: true, userId: 'admin', username: 'admin', isAdmin: true, role: 'admin' };
+  const btnSlow = dom.makeEl('button');
+  btnSlow.textContent = '导出堆内存快照 (Heap pprof)';
+  const toastsBefore = dom.toastRootEl.children.length;
+
+  mode = 'slow_switch';
+  const slowPromise = MA.admin.downloadAdminPprofSnapshot('heap', btnSlow);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(typeof resolveSlowBlob, 'function', 'resp.blob() should be awaiting');
+
+  // Switch account mid-stream before blob resolves
+  MA.state.auth = { claimed: true, authenticated: true, userId: 'user_bob', username: 'bob', isAdmin: false, role: 'user' };
+  resolveSlowBlob();
+  const okSlow = await slowPromise;
+
+  assert.equal(okSlow, false, 'account switch during resp.blob() must abort fail-closed');
+  assert.equal(createdObjectUrls.length, 0, 'must NOT create objectURL after account switch');
+  assert.equal(dom.createdAnchors.length, 0, 'must NOT trigger <a download> after account switch');
+  assert.equal(dom.toastRootEl.children.length, toastsBefore, 'must NOT emit download toast after silent abort');
+  assert.equal(btnSlow.disabled, false);
+});

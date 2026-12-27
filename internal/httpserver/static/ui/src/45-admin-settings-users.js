@@ -7,8 +7,8 @@
   // <shard-imports>
   const { state } = MA;
   const {
-    api, bytesToMiBInput, closeModal, confirmModal, esc, fmtBytes, fmtMiB, fmtTime,
-    mibInputToBytes, openModal, providerLabel, schedulePoll, stopPolling, toast,
+    api, bytesToMiBInput, closeModal, confirmModal, esc, fetchAuthenticatedBlob, fmtBytes, fmtMiB, fmtTime,
+    isAbortError, mibInputToBytes, openModal, providerLabel, schedulePoll, stopPolling, toast,
   } = MA.core;
   const {
     bindFeedbackTelemetryControls, bumpCoverVersion,
@@ -95,34 +95,9 @@
     }
 
     try {
-      const headers = { 'X-FK115-UI': '1' };
-      const uid = state && state.auth && state.auth.authenticated && state.auth.userId ? String(state.auth.userId) : '';
-      if (uid) headers['X-FK115-User-Id'] = uid;
-      const resp = await fetch(`/admin/api/diagnostics/pprof?profile=${encodeURIComponent(normalized)}`, {
-        method: 'GET',
-        credentials: 'same-origin',
-        headers,
-      });
-      if (!resp || !resp.ok) {
-        let rawMsg = '';
-        let errCode = '';
-        try {
-          const ct = (resp && resp.headers && typeof resp.headers.get === 'function' && resp.headers.get('content-type')) || '';
-          if (ct.includes('application/json') && typeof resp.json === 'function') {
-            const bodyJson = await resp.json();
-            rawMsg = String((bodyJson && (bodyJson.message || bodyJson.error)) || '').trim();
-            errCode = String((bodyJson && (bodyJson.code || bodyJson.error)) || '').trim();
-          }
-        } catch (_) {}
-        const status = (resp && Number(resp.status)) || 0;
-        const translated = typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.translateApiError === 'function'
-          ? MA.i18n.translateApiError(errCode, rawMsg, status)
-          : (rawMsg || _t('导出性能快照失败'));
-        toast(translated || _t('导出性能快照失败'), 'error');
-        return false;
-      }
-
-      const blob = await resp.blob();
+      const { blob, resp } = await fetchAuthenticatedBlob(
+        `/admin/api/diagnostics/pprof?profile=${encodeURIComponent(normalized)}`,
+      );
       const cd = resp.headers && typeof resp.headers.get === 'function' ? resp.headers.get('content-disposition') : '';
       const filename = extractDownloadFilename(cd, `mangaalpha-${normalized}.pprof`);
       const urlApi = typeof URL !== 'undefined' && URL && typeof URL.createObjectURL === 'function' ? URL : null;
@@ -148,7 +123,10 @@
       toast(_t('已开始下载 {name}', { name: filename }));
       return true;
     } catch (err) {
-      toast((err && err.message) || _t('导出性能快照失败'), 'error');
+      if (isAbortError(err)) return false;
+      if (!(err && err.recovered)) {
+        toast((err && err.message) || _t('导出性能快照失败'), 'error');
+      }
       return false;
     } finally {
       pprofDownloadInFlight.delete(normalized);

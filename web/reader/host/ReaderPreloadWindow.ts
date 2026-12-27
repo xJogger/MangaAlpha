@@ -60,6 +60,11 @@ export interface PreloadWindowOptions {
 
 export const DEFAULT_PRELOAD_CACHE_LIMIT = 24;
 
+export function isPreloadWindowKey(key: string | null | undefined): boolean {
+    if (!key) return false;
+    return !key.startsWith('blob:') && !key.startsWith('data:');
+}
+
 function isAbortLikeError(err: unknown): boolean {
     return Boolean(
         err &&
@@ -127,7 +132,7 @@ export class ReaderPreloadWindowController {
     }
 
     public pinPage(key: string): number {
-        if (!key) return 0;
+        if (!isPreloadWindowKey(key)) return 0;
         const next = (this.pinCounts.get(key) ?? 0) + 1;
         this.pinCounts.set(key, next);
         this.touchLru(key);
@@ -135,7 +140,7 @@ export class ReaderPreloadWindowController {
     }
 
     public unpinPage(key: string): number {
-        if (!key) return 0;
+        if (!isPreloadWindowKey(key)) return 0;
         const current = this.pinCounts.get(key) ?? 0;
         if (current <= 1) {
             this.pinCounts.delete(key);
@@ -187,7 +192,7 @@ export class ReaderPreloadWindowController {
     public updateWindow(nextKeys: Iterable<string>, loader: PageSlotLoader): WindowSlideReport {
         const nextSet = new Set<string>();
         for (const raw of nextKeys) {
-            if (raw) nextSet.add(raw);
+            if (isPreloadWindowKey(raw)) nextSet.add(raw);
         }
 
         const report: WindowSlideReport = {
@@ -247,7 +252,7 @@ export class ReaderPreloadWindowController {
     }
 
     public retryPage(key: string, loader: PageSlotLoader): Promise<string> | null {
-        if (!key) return null;
+        if (!isPreloadWindowKey(key)) return null;
         const existing = this.entries.get(key);
         if (existing?.status === 'loading' && existing.inFlight) {
             return existing.inFlight.promise;
@@ -260,7 +265,7 @@ export class ReaderPreloadWindowController {
     }
 
     public markFailed(key: string, error?: unknown): void {
-        if (!key) return;
+        if (!isPreloadWindowKey(key)) return;
         const existing = this.entries.get(key);
         if (existing?.status === 'loading' && existing.inFlight) {
             return;
@@ -272,13 +277,47 @@ export class ReaderPreloadWindowController {
     }
 
     public markReady(key: string, url: string, cleanup?: () => void): void {
-        if (!key || !url) return;
-        const existing = this.entries.get(key);
-        if (existing?.status === 'ready' && existing.url === url) {
-            this.touchLru(key);
+        if (!isPreloadWindowKey(key) || !url) {
+            this.safeRunCleanup(cleanup);
             return;
         }
+        const existing = this.entries.get(key);
         if (existing?.status === 'loading' && existing.inFlight) {
+            this.safeRunCleanup(cleanup);
+            return;
+        }
+        if (existing?.status === 'ready') {
+            if (existing.url === url) {
+                if (!existing.cleanup && cleanup) {
+                    existing.cleanup = cleanup;
+                } else if (existing.cleanup && cleanup && cleanup !== existing.cleanup) {
+                    this.safeRunCleanup(cleanup);
+                }
+                this.touchLru(key);
+                return;
+            }
+            // Do not allow an unowned transient caller (without a cleanup lease) to
+            // overwrite or destroy a window-owned entry's cleanup lease.
+            if (existing.cleanup && !cleanup) {
+                this.touchLru(key);
+                return;
+            }
+            // Never cache unowned transient blob: URLs whose lifetime belongs to another component.
+            if (url.startsWith('blob:') && !cleanup) {
+                this.touchLru(key);
+                return;
+            }
+            this.releaseOrDeferCleanup(key, existing.cleanup);
+            this.entries.delete(key);
+            this.entries.set(key, { key, status: 'ready', url, cleanup });
+            this.evictIfNeeded();
+            return;
+        }
+        // Never store an unowned transient blob: URL that would dangle once the caller unmounts.
+        if (url.startsWith('blob:') && !cleanup) {
+            if (existing?.status === 'failed') {
+                this.entries.delete(key);
+            }
             return;
         }
         this.entries.delete(key);
@@ -422,6 +461,24 @@ export class ReaderPreloadWindowController {
         return promise;
     }
 
+    private releaseOrDeferCleanup(key: string, cleanup?: () => void): void {
+        if (!cleanup) return;
+        if (this.isPinned(key)) {
+            const prev = this.deferredCleanups.get(key);
+            this.deferredCleanups.set(
+                key,
+                prev
+                    ? () => {
+                          this.safeRunCleanup(prev);
+                          this.safeRunCleanup(cleanup);
+                      }
+                    : cleanup,
+            );
+            return;
+        }
+        this.safeRunCleanup(cleanup);
+    }
+
     private safeRunCleanup(cleanup?: () => void): void {
         if (!cleanup) return;
         try {
@@ -510,8 +567,9 @@ export function attachViewportPinObserver(
     controller: ReaderPreloadWindowController = readerPreloadWindow,
     ObserverCtor: ViewportObserverCtor | undefined =
         typeof IntersectionObserver === 'function' ? IntersectionObserver : undefined,
+    onVisibilityChange?: (isIntersecting: boolean) => void,
 ): () => void {
-    const uniqueKeys = Array.from(new Set(keys.filter((k) => Boolean(k))));
+    const uniqueKeys = Array.from(new Set(keys.filter((k) => isPreloadWindowKey(k))));
     if (!element || uniqueKeys.length === 0 || !ObserverCtor) {
         return () => {};
     }
@@ -523,6 +581,7 @@ export function attachViewportPinObserver(
             if (pinned) controller.pinPage(key);
             else controller.unpinPage(key);
         }
+        onVisibilityChange?.(pinned);
     };
     const observer = new ObserverCtor((entries) => {
         const latest = entries[entries.length - 1];

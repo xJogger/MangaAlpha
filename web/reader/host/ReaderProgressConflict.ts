@@ -428,7 +428,11 @@ export function resolveBookProgressTimestamp(
 export interface ProgressConflictControllerOptions {
     clock?: MonotonicProgressClock;
     onChange?: (state: ProgressConflictState) => void;
-    onRemoteBaselineSync?: (remoteUpdatedAt: string, bookId: string) => void;
+    onRemoteBaselineSync?: (
+        remoteUpdatedAt: string,
+        bookId: string,
+        snapshot?: { page?: number; completed?: boolean },
+    ) => void;
 }
 
 /**
@@ -443,7 +447,11 @@ export class ProgressConflictController {
 
     private readonly onChange?: (state: ProgressConflictState) => void;
 
-    private readonly onRemoteBaselineSync?: (remoteUpdatedAt: string, bookId: string) => void;
+    private readonly onRemoteBaselineSync?: (
+        remoteUpdatedAt: string,
+        bookId: string,
+        snapshot?: { page?: number; completed?: boolean },
+    ) => void;
 
     private state: ProgressConflictState = {
         phase: 'idle',
@@ -458,6 +466,8 @@ export class ProgressConflictController {
     private entryGeneration = 0;
 
     private totalPages = 0;
+
+    private allowDismissedBaselineSync = true;
 
     constructor(options: ProgressConflictControllerOptions = {}) {
         this.clock = options.clock ?? new MonotonicProgressClock();
@@ -494,7 +504,9 @@ export class ProgressConflictController {
         const bookId = String(params.bookId || '').trim();
         const localPage = Math.max(1, Math.floor(Number(params.localPage) || 1));
         if (!bookId) {
+            this.entryGeneration += 1;
             this.abortActiveProbe();
+            this.allowDismissedBaselineSync = true;
             return Promise.resolve(
                 this.emit({ phase: 'idle', bookId: '', localPage: 1, probeAttempts: 0, conflict: null }),
             );
@@ -508,6 +520,7 @@ export class ProgressConflictController {
         this.abortActiveProbe();
         const generation = ++this.entryGeneration;
         this.totalPages = Math.max(0, Math.floor(Number(params.totalPages) || 0));
+        this.allowDismissedBaselineSync = true;
         if (params.localUpdatedAt !== undefined && params.localUpdatedAt !== null) {
             this.clock.observe(params.localUpdatedAt);
         }
@@ -545,7 +558,13 @@ export class ProgressConflictController {
                     // If the user already turned pages locally or dismissed before this probe
                     // resolved for the same book entry, advance the confirmed remote baseline
                     // so subsequent local saves are never rejected as stale by server §3.7 CAS.
-                    if (this.state.phase === 'dismissed' && remote && parseSubsecondTimestamp(remote.updatedAt)) {
+                    if (
+                        !controller.signal.aborted &&
+                        this.state.phase === 'dismissed' &&
+                        this.allowDismissedBaselineSync &&
+                        remote &&
+                        parseSubsecondTimestamp(remote.updatedAt)
+                    ) {
                         const remoteTs = remote.updatedAt.trim();
                         this.clock.observe(remoteTs);
                         this.onRemoteBaselineSync?.(remoteTs, bookId);
@@ -569,7 +588,19 @@ export class ProgressConflictController {
                     ? compareSubsecondTimestamps(parsedRemoteTs, localBaseline) > 0
                     : true;
 
-                if (!strictlyNewer || remotePage === this.state.localPage) {
+                if (!strictlyNewer) {
+                    return this.emit({ ...this.state, phase: 'clean', conflict: null });
+                }
+
+                if (remotePage === this.state.localPage) {
+                    // Same page with strictly newer remote timestamp: no banner needed,
+                    // but still advance the confirmed remote baseline so local saves pass §3.7 CAS.
+                    const remoteTs = remote.updatedAt.trim();
+                    this.clock.observe(remoteTs);
+                    this.onRemoteBaselineSync?.(remoteTs, bookId, {
+                        page: remotePage,
+                        completed: Boolean(remote.completed),
+                    });
                     return this.emit({ ...this.state, phase: 'clean', conflict: null });
                 }
 
@@ -604,7 +635,8 @@ export class ProgressConflictController {
         }
         const tick = this.clock.next();
         if (this.state.phase === 'conflict' || this.state.phase === 'probing') {
-            this.abortActiveProbe();
+            // Keep an in-flight same-book probe running so its late response advances
+            // the confirmed server baseline without surfacing the banner (aligned with Android).
             this.emit({
                 ...this.state,
                 localPage: nextPage,
@@ -622,11 +654,13 @@ export class ProgressConflictController {
             const dismissed = this.state.phase === 'conflict' && this.state.conflict
                 ? { ...this.state.conflict }
                 : null;
-            if (dismissed && options?.syncBaseline !== false) {
+            if (options?.syncBaseline === false) {
+                this.allowDismissedBaselineSync = false;
+            } else if (dismissed) {
                 this.clock.observe(dismissed.remoteUpdatedAt);
                 this.onRemoteBaselineSync?.(dismissed.remoteUpdatedAt, dismissed.bookId);
             }
-            this.abortActiveProbe();
+            // Do not abort an in-flight same-book probe; only book switches or dispose() abort it.
             this.emit({
                 ...this.state,
                 phase: 'dismissed',
@@ -641,7 +675,10 @@ export class ProgressConflictController {
         if (this.state.phase !== 'conflict' || !this.state.conflict) return null;
         const accepted = { ...this.state.conflict };
         this.clock.observe(accepted.remoteUpdatedAt);
-        this.onRemoteBaselineSync?.(accepted.remoteUpdatedAt, accepted.bookId);
+        this.onRemoteBaselineSync?.(accepted.remoteUpdatedAt, accepted.bookId, {
+            page: accepted.remotePage,
+            completed: accepted.remoteCompleted,
+        });
         this.emit({
             ...this.state,
             localPage: accepted.remotePage,

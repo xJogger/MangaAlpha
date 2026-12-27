@@ -262,9 +262,13 @@ test('CH-18: ProgressConflictController supports zero-wait local open, single ba
     localPage: 4,
     totalPages: 40,
     localUpdatedAt: '2026-12-27T08:00:00.100Z',
-    probe: () => {
+    probe: (signal) => {
       probeCalls += 1;
-      return new Promise((resolve) => { resolveProbe = resolve; });
+      return new Promise((resolve, reject) => {
+        if (signal.aborted) { reject(new DOMException('Aborted', 'AbortError')); return; }
+        signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+        resolveProbe = resolve;
+      });
     },
   });
 
@@ -381,7 +385,8 @@ test('CH-18: ProgressConflictController supports zero-wait local open, single ba
   assert.equal(ctrl.getState().localPage, 3);
   assert.equal(ctrl.getState().conflict, null);
 
-  // 7. Local page turn while probe is still in-flight aborts probe and ignores late response
+  // 7. Local page turn while probe is still in-flight MUST NOT abort same-book probe;
+  // late response advances clock/baseline silently without showing banner, while switching books DOES abort.
   let abortedFlag = false;
   let resolveLate;
   const latePromise = ctrl.enterBook({
@@ -389,17 +394,43 @@ test('CH-18: ProgressConflictController supports zero-wait local open, single ba
     localPage: 1,
     totalPages: 20,
     localUpdatedAt: '2026-12-27T08:00:00.000Z',
-    probe: (signal) => {
-      signal.addEventListener('abort', () => { abortedFlag = true; });
-      return new Promise((resolve) => { resolveLate = resolve; });
-    },
+    probe: (signal) => new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => {
+        abortedFlag = true;
+        reject(new DOMException('Aborted', 'AbortError'));
+      }, { once: true });
+      resolveLate = resolve;
+    }),
   });
   ctrl.onLocalPageTurn(2);
-  assert.equal(abortedFlag, true);
+  assert.equal(abortedFlag, false, 'same-book local page turn must NOT abort in-flight baseline probe');
   resolveLate({ page: 19, completed: false, updatedAt: '2026-12-27T09:00:00.000Z' });
   const settledLate = await latePromise;
   assert.equal(settledLate.phase, 'dismissed');
   assert.equal(settledLate.conflict, null);
+
+  let switchedAborted = false;
+  const switchPromise = ctrl.enterBook({
+    bookId: 'B9',
+    localPage: 1,
+    totalPages: 20,
+    localUpdatedAt: '2026-12-27T08:00:00.000Z',
+    probe: (signal) => new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => {
+        switchedAborted = true;
+        reject(new DOMException('Aborted', 'AbortError'));
+      }, { once: true });
+    }),
+  });
+  await ctrl.enterBook({
+    bookId: 'B10',
+    localPage: 1,
+    totalPages: 20,
+    localUpdatedAt: '2026-12-27T08:00:00.000Z',
+    probe: async () => null,
+  });
+  await switchPromise;
+  assert.equal(switchedAborted, true, 'switching bookId MUST abort previous book probe');
 });
 
 test('CH-18: ReaderHostI18n provides complete zh-CN and EN translations for conflict banner and bridge probeRemoteBookProgress works end-to-end', async () => {
@@ -887,21 +918,30 @@ test('P0-1(Web): dismissing conflict, turning page while conflicted, or preempti
   assert.equal(patchResults[1].baseline, '2026-12-27T09:30:00.000Z');
   assert.equal(serverPage, 7);
 
-  // 3. Probe preempted by local page turn -> late response still advances baseline without showing banner
+  // 3. Probe preempted by local page turn -> faithful fetch signal MUST NOT abort; late response advances baseline
   serverPage = 25;
   serverUpdatedAt = '2026-12-27T10:00:00.000Z';
   const ctrl3 = new ProgressConflictController({
     onRemoteBaselineSync: (remoteTs, bid) => KomgaHostBridge.syncProgressClock(remoteTs, bid),
   });
   let resolvePreempted;
+  let preemptedAborted = false;
   const p3 = ctrl3.enterBook({
     bookId: 'B_CAS',
     localPage: 7,
     totalPages: 40,
     localUpdatedAt: KomgaHostBridge.getBookProgressTimestamp('B_CAS'),
-    probe: () => new Promise((resolve) => { resolvePreempted = resolve; }),
+    probe: (signal) => new Promise((resolve, reject) => {
+      if (signal.aborted) { preemptedAborted = true; reject(new DOMException('Aborted', 'AbortError')); return; }
+      signal.addEventListener('abort', () => {
+        preemptedAborted = true;
+        reject(new DOMException('Aborted', 'AbortError'));
+      }, { once: true });
+      resolvePreempted = resolve;
+    }),
   });
   ctrl3.onLocalPageTurn(8);
+  assert.equal(preemptedAborted, false, 'local page turn must NOT abort same-book probe');
   resolvePreempted({ page: 25, completed: false, updatedAt: serverUpdatedAt });
   const settled3 = await p3;
   assert.equal(settled3.phase, 'dismissed');
@@ -1081,8 +1121,18 @@ test('P0-2 & P0-1(Web): ReaderProgressConflictBanner waits for isCurrentChapterR
     probeRemoteBookProgress: (bid, signal) => {
       probeCalls.push(bid);
       lastSignalAborted = false;
-      signal?.addEventListener('abort', () => { lastSignalAborted = true; });
-      return new Promise((resolve) => { pendingProbeResolve = resolve; });
+      return new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+          lastSignalAborted = true;
+          reject(new DOMException('Aborted', 'AbortError'));
+          return;
+        }
+        signal?.addEventListener('abort', () => {
+          lastSignalAborted = true;
+          reject(new DOMException('Aborted', 'AbortError'));
+        }, { once: true });
+        pendingProbeResolve = resolve;
+      });
     },
   };
 
@@ -1608,4 +1658,1078 @@ test('KM-8#8 regression: overriding an RTL series to LTR is preserved even when 
   });
   assert.equal(loader.storageMap.has(storageKey), false);
   assert.deepEqual(plain(deletedPayloads), [['webui.reader.series.SER_RTL']]);
+});
+
+// ============================================================================
+// Lane2-Core Microscope Regression Suite: S14-F01..F05, S15-F01..F03
+// ============================================================================
+
+test('S14-F01(P0): faithful-signal probe survives same-book page turn & dismiss to advance bookServerBaselines, and same-page strictly newer remote also advances baseline', async () => {
+  let serverPage = 5;
+  let serverUpdatedAt = '2026-12-27T08:00:00.000Z';
+  const patchResults = [];
+
+  const loader = createReaderModuleLoader({
+    fetch: async (url, init = {}) => {
+      const u = String(url);
+      const headers = new Headers(init.headers || {});
+      if (u === '/api/v2/users/me') {
+        return new Response(JSON.stringify({ id: 'u_s14f01' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'X-FK115-User-Id': 'u_s14f01' },
+        });
+      }
+      if (u === '/admin/api/me') {
+        return new Response(JSON.stringify({ user: { id: 'u_s14f01' }, preferences: { lowBandwidthMode: false, lowBandwidthPolicy: 'off', lowBandwidthEffective: false } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (u === '/api/v1/client-settings/user/list') {
+        return new Response('{}', { status: 200, headers: { 'content-type': 'application/json', 'X-FK115-User-Id': 'u_s14f01' } });
+      }
+      if (u === '/api/v1/series/S_F01') {
+        return new Response(JSON.stringify({ id: 'S_F01', name: 'F01 Series', booksCount: 1 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'X-FK115-User-Id': 'u_s14f01' },
+        });
+      }
+      if (u === '/api/v1/books/B_F01') {
+        return new Response(JSON.stringify({
+          id: 'B_F01',
+          seriesId: 'S_F01',
+          name: 'Vol 1',
+          number: 1,
+          media: { pagesCount: 40 },
+          readProgress: { page: serverPage, completed: false, lastModified: serverUpdatedAt },
+        }), {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'X-FK115-User-Id': 'u_s14f01' },
+        });
+      }
+      if (u === '/api/v1/books/B_F01/pages') {
+        return new Response(JSON.stringify(Array.from({ length: 40 }, (_, i) => ({ number: i + 1 }))), {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'X-FK115-User-Id': 'u_s14f01' },
+        });
+      }
+      if (u === '/api/v1/books/B_F01/read-progress' && init.method === 'PATCH') {
+        const baseline = headers.get('X-FK115-Progress-Baseline-Updated-At') || '';
+        const body = JSON.parse(String(init.body));
+        if (!baseline || Date.parse(baseline) < Date.parse(serverUpdatedAt)) {
+          patchResults.push({ page: body.page, baseline, stale: true });
+          return new Response(null, { status: 204, headers: { 'X-FK115-Progress-Stale': '1', Date: serverUpdatedAt } });
+        }
+        serverPage = body.page;
+        serverUpdatedAt = new Date(Date.parse(serverUpdatedAt) + 5000).toISOString();
+        patchResults.push({ page: body.page, baseline, stale: false });
+        return new Response(null, { status: 204, headers: { 'X-FK115-Progress-Updated-At': serverUpdatedAt } });
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    },
+  });
+
+  const { KomgaHostBridge } = loader.loadHost('KomgaHostBridge.ts');
+  const { ProgressConflictController, compareSubsecondTimestamps } = loader.loadHost('ReaderProgressConflict.ts');
+
+  await KomgaHostBridge.prepareEntry('S_F01', 'B_F01', undefined, false);
+  const chId = Array.from(KomgaHostBridge.chaptersById.keys())[0];
+
+  const makeAbortFaithfulProbe = () => {
+    let resolveFn = null;
+    let aborted = false;
+    const probe = (signal) => new Promise((resolve, reject) => {
+      if (signal.aborted) { aborted = true; reject(new DOMException('Aborted', 'AbortError')); return; }
+      signal.addEventListener('abort', () => {
+        aborted = true;
+        reject(new DOMException('Aborted', 'AbortError'));
+      }, { once: true });
+      resolveFn = resolve;
+    });
+    return { probe, resolve: (v) => resolveFn(v), isAborted: () => aborted };
+  };
+
+  // Path A1: local page turn while probe in-flight must NOT abort; late response advances baseline -> PATCH passes CAS
+  serverPage = 20;
+  serverUpdatedAt = '2026-12-27T09:00:00.000Z';
+  const ctrlA1 = new ProgressConflictController({
+    onRemoteBaselineSync: (ts, bid, snap) => KomgaHostBridge.syncProgressClock(ts, bid, snap),
+  });
+  const pA1 = makeAbortFaithfulProbe();
+  const waitA1 = ctrlA1.enterBook({
+    bookId: 'B_F01',
+    localPage: 5,
+    totalPages: 40,
+    localUpdatedAt: '2026-12-27T08:00:00.000Z',
+    probe: pA1.probe,
+  });
+  ctrlA1.onLocalPageTurn(6);
+  assert.equal(pA1.isAborted(), false);
+  pA1.resolve({ page: 20, completed: false, updatedAt: serverUpdatedAt });
+  const settledA1 = await waitA1;
+  assert.equal(settledA1.phase, 'dismissed');
+  assert.equal(settledA1.conflict, null);
+  assert.equal(KomgaHostBridge.bookServerBaselines.get('B_F01'), '2026-12-27T09:00:00.000Z');
+  assert.equal(compareSubsecondTimestamps(ctrlA1.clock.next(1_000).iso, serverUpdatedAt), 1);
+
+  KomgaHostBridge.recordViewportPage(chId, 5, false); // page 6
+  await KomgaHostBridge.flushAllProgressAndWait(500);
+  assert.equal(patchResults.length, 1);
+  assert.equal(patchResults[0].stale, false);
+
+  // Path A2: dismiss() while probe in-flight must NOT abort; late response still advances baseline
+  serverPage = 24;
+  serverUpdatedAt = '2026-12-27T10:00:00.000Z';
+  const ctrlA2 = new ProgressConflictController({
+    onRemoteBaselineSync: (ts, bid, snap) => KomgaHostBridge.syncProgressClock(ts, bid, snap),
+  });
+  const pA2 = makeAbortFaithfulProbe();
+  const waitA2 = ctrlA2.enterBook({
+    bookId: 'B_F01',
+    localPage: 6,
+    totalPages: 40,
+    localUpdatedAt: '2026-12-27T09:00:05.000Z',
+    probe: pA2.probe,
+  });
+  ctrlA2.dismiss();
+  assert.equal(pA2.isAborted(), false);
+  pA2.resolve({ page: 24, completed: false, updatedAt: serverUpdatedAt });
+  await waitA2;
+  assert.equal(KomgaHostBridge.bookServerBaselines.get('B_F01'), '2026-12-27T10:00:00.000Z');
+
+  // Path A3: dispose() DOES abort in-flight probe cleanly
+  const ctrlA3 = new ProgressConflictController();
+  const pA3 = makeAbortFaithfulProbe();
+  const waitA3 = ctrlA3.enterBook({
+    bookId: 'B_F01',
+    localPage: 6,
+    totalPages: 40,
+    localUpdatedAt: '2026-12-27T10:00:00.000Z',
+    probe: pA3.probe,
+  });
+  ctrlA3.dispose();
+  await waitA3;
+  assert.equal(pA3.isAborted(), true);
+
+  // Path B: strictly newer remote on SAME page (localPage === remotePage) returns 'clean' AND advances baseline -> CAS succeeds
+  serverPage = 6;
+  serverUpdatedAt = '2026-12-27T11:00:00.000Z';
+  const ctrlB = new ProgressConflictController({
+    onRemoteBaselineSync: (ts, bid, snap) => KomgaHostBridge.syncProgressClock(ts, bid, snap),
+  });
+  const settledB = await ctrlB.enterBook({
+    bookId: 'B_F01',
+    localPage: 6,
+    totalPages: 40,
+    localUpdatedAt: '2026-12-27T10:00:00.000Z',
+    probe: async () => ({ page: 6, completed: false, updatedAt: serverUpdatedAt }),
+  });
+  assert.equal(settledB.phase, 'clean');
+  assert.equal(settledB.conflict, null);
+  assert.equal(KomgaHostBridge.bookServerBaselines.get('B_F01'), '2026-12-27T11:00:00.000Z');
+  assert.equal(compareSubsecondTimestamps(ctrlB.clock.next(1_000).iso, serverUpdatedAt), 1);
+
+  KomgaHostBridge.recordViewportPage(chId, 6, false); // page 7
+  await KomgaHostBridge.flushAllProgressAndWait(500);
+  assert.equal(patchResults.length, 2);
+  assert.equal(patchResults[1].stale, false);
+  assert.equal(patchResults[1].baseline, '2026-12-27T11:00:00.000Z');
+});
+
+test('S14-F02(P1): per-series pruning honors LTR series, EPUB chapter hint, auto-webtoon/WEBTOON/long-strip tags, and initial viewport width across resize', async () => {
+  const makeFixture = (initialWidth, seriesMap, bookMap) => {
+    const serverRemote = {};
+    const deletedPayloads = [];
+    const loader = createReaderModuleLoader({
+      window: { innerWidth: initialWidth },
+      fetch: async (url, init = {}) => {
+        const u = String(url);
+        if (u === '/api/v2/users/me') {
+          return new Response(JSON.stringify({ id: 'u_f02' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json', 'X-FK115-User-Id': 'u_f02' },
+          });
+        }
+        if (u === '/api/v1/client-settings/user/list') {
+          const payload = Object.fromEntries(
+            Object.entries(serverRemote).map(([k, v]) => [k, { value: JSON.stringify(v) }]),
+          );
+          return new Response(JSON.stringify(payload), {
+            status: 200,
+            headers: { 'content-type': 'application/json', 'X-FK115-User-Id': 'u_f02' },
+          });
+        }
+        if (u === '/api/v1/client-settings/user' && init.method === 'PATCH') {
+          const body = JSON.parse(String(init.body));
+          for (const [k, spec] of Object.entries(body)) {
+            const cur = { ...(serverRemote[k] || {}) };
+            for (const [field, val] of Object.entries(spec.changes || {})) {
+              if (val === null) delete cur[field];
+              else cur[field] = val;
+            }
+            serverRemote[k] = cur;
+          }
+          return new Response(null, { status: 204 });
+        }
+        if (u === '/api/v1/client-settings/user' && init.method === 'DELETE') {
+          const keys = JSON.parse(String(init.body));
+          deletedPayloads.push(keys);
+          for (const k of keys) delete serverRemote[k];
+          return new Response(null, { status: 204 });
+        }
+        for (const [sid, sDto] of Object.entries(seriesMap)) {
+          if (u === `/api/v1/series/${sid}`) {
+            return new Response(JSON.stringify(sDto), {
+              status: 200,
+              headers: { 'content-type': 'application/json', 'X-FK115-User-Id': 'u_f02' },
+            });
+          }
+        }
+        for (const [bid, bDto] of Object.entries(bookMap)) {
+          if (u === `/api/v1/books/${bid}`) {
+            return new Response(JSON.stringify(bDto.dto), {
+              status: 200,
+              headers: {
+                'content-type': 'application/json',
+                'X-FK115-User-Id': 'u_f02',
+                ...(bDto.dirHeader ? { 'X-FK115-Reading-Direction': bDto.dirHeader } : {}),
+              },
+            });
+          }
+          if (u === `/api/v1/books/${bid}/pages`) {
+            return new Response(JSON.stringify([{ number: 1 }]), {
+              status: 200,
+              headers: {
+                'content-type': 'application/json',
+                'X-FK115-User-Id': 'u_f02',
+                ...(bDto.dirHeader ? { 'X-FK115-Reading-Direction': bDto.dirHeader } : {}),
+              },
+            });
+          }
+        }
+        return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+      },
+    });
+    const { KomgaHostBridge } = loader.loadHost('KomgaHostBridge.ts');
+    return { loader, KomgaHostBridge, serverRemote, deletedPayloads };
+  };
+
+  // Scenario 1 & 2 & 4 (Desktop initialWidth = 1280): LTR series, EPUB LTR hint, long-strip tag, and viewport resize across 900px
+  const desk = makeFixture(
+    1280,
+    {
+      SER_LTR: { id: 'SER_LTR', name: 'LTR Comic', booksCount: 1, metadata: { readingDirection: 'LEFT_TO_RIGHT' } },
+      SER_EPUB: { id: 'SER_EPUB', name: 'EPUB Vol', booksCount: 1, metadata: {} },
+      SER_TAG: { id: 'SER_TAG', name: 'Tagged Strip', booksCount: 1, metadata: { tags: ['条漫'] } },
+      SER_RESIZE: { id: 'SER_RESIZE', name: 'Normal Manga', booksCount: 1, metadata: {} },
+    },
+    {
+      B_LTR: { dto: { id: 'B_LTR', seriesId: 'SER_LTR', name: 'V1', media: { pagesCount: 10 }, readerSourceOrder: 1 } },
+      B_EPUB: { dto: { id: 'B_EPUB', seriesId: 'SER_EPUB', name: 'V1.epub', media: { pagesCount: 10 }, readerSourceOrder: 1 }, dirHeader: 'ltr' },
+      B_TAG: { dto: { id: 'B_TAG', seriesId: 'SER_TAG', name: 'V1', media: { pagesCount: 10 }, readerSourceOrder: 1 } },
+      B_RESIZE: { dto: { id: 'B_RESIZE', seriesId: 'SER_RESIZE', name: 'V1', media: { pagesCount: 10 }, readerSourceOrder: 1 } },
+    },
+  );
+
+  // 1. LTR series with globalMeta === {} (system default is RTL '1'): overriding to RTL '1' MUST be preserved!
+  const ltrEntry = await desk.KomgaHostBridge.prepareEntry('SER_LTR', 'B_LTR');
+  const ltrKey = 'fk115_reader_series_meta_v2:u:u_f02:SER_LTR';
+  await desk.KomgaHostBridge.executeOperation('UPDATE_MANGA_METADATA', {
+    hasUpdates: true,
+    updateInput: { metas: [{ mangaId: ltrEntry.mangaId, key: 'webUI_readingDirection', value: '1' }] },
+  });
+  assert.deepEqual(JSON.parse(desk.loader.storageMap.get(ltrKey)), { webUI_readingDirection: '1' });
+  // Reverting LTR series to LTR '0' physically deletes the key!
+  await desk.KomgaHostBridge.executeOperation('UPDATE_MANGA_METADATA', {
+    hasUpdates: true,
+    updateInput: { metas: [{ mangaId: ltrEntry.mangaId, key: 'webUI_readingDirection', value: '0' }] },
+  });
+  assert.equal(desk.loader.storageMap.has(ltrKey), false);
+
+  // 2. EPUB chapter with LTR hint: overriding to RTL '1' MUST be preserved; reverting to '0' deletes!
+  const epubEntry = await desk.KomgaHostBridge.prepareEntry('SER_EPUB', 'B_EPUB');
+  const epubKey = 'fk115_reader_series_meta_v2:u:u_f02:SER_EPUB';
+  await desk.KomgaHostBridge.executeOperation('UPDATE_MANGA_METADATA', {
+    hasUpdates: true,
+    updateInput: { metas: [{ mangaId: epubEntry.mangaId, key: 'webUI_readingDirection', value: '1' }] },
+  });
+  assert.deepEqual(JSON.parse(desk.loader.storageMap.get(epubKey)), { webUI_readingDirection: '1' });
+  await desk.KomgaHostBridge.executeOperation('UPDATE_MANGA_METADATA', {
+    hasUpdates: true,
+    updateInput: { metas: [{ mangaId: epubEntry.mangaId, key: 'webUI_readingDirection', value: '0' }] },
+  });
+  assert.equal(desk.loader.storageMap.has(epubKey), false);
+
+  // 2b. Tagged long-strip series ('条漫'): automaticMode is WEBTOON ('4') and implicit scale is WIDTH ('0').
+  // Overriding readingMode to '1' (desktop DOUBLE_PAGE) MUST be preserved, NOT pruned against desktop '1'!
+  const tagEntry = await desk.KomgaHostBridge.prepareEntry('SER_TAG', 'B_TAG');
+  const tagKey = 'fk115_reader_series_meta_v2:u:u_f02:SER_TAG';
+  await desk.KomgaHostBridge.executeOperation('UPDATE_MANGA_METADATA', {
+    hasUpdates: true,
+    updateInput: { metas: [{ mangaId: tagEntry.mangaId, key: 'webUI_readingMode', value: '1' }] },
+  });
+  assert.deepEqual(JSON.parse(desk.loader.storageMap.get(tagKey)), { webUI_readingMode: '1' });
+  await desk.KomgaHostBridge.executeOperation('UPDATE_MANGA_METADATA', {
+    hasUpdates: true,
+    updateInput: { metas: [{ mangaId: tagEntry.mangaId, key: 'webUI_readingMode', value: '4' }] },
+  });
+  assert.equal(desk.loader.storageMap.has(tagKey), false);
+
+  // 4. Viewport resize across 900px (1280 -> 700): pruning MUST stay locked to module-load 1280px baseline ('1' DOUBLE_PAGE)!
+  const resizeEntry = await desk.KomgaHostBridge.prepareEntry('SER_RESIZE', 'B_RESIZE');
+  const resizeKey = 'fk115_reader_series_meta_v2:u:u_f02:SER_RESIZE';
+  desk.loader.win.innerWidth = 700;
+  await desk.KomgaHostBridge.executeOperation('UPDATE_MANGA_METADATA', {
+    hasUpdates: true,
+    updateInput: { metas: [{ mangaId: resizeEntry.mangaId, key: 'webUI_readingMode', value: '0' }] },
+  });
+  assert.deepEqual(
+    JSON.parse(desk.loader.storageMap.get(resizeKey)),
+    { webUI_readingMode: '0' },
+    'resizing window < 900px must NOT prune SINGLE_PAGE override when module-load baseline is DOUBLE_PAGE',
+  );
+  await desk.KomgaHostBridge.executeOperation('UPDATE_MANGA_METADATA', {
+    hasUpdates: true,
+    updateInput: { metas: [{ mangaId: resizeEntry.mangaId, key: 'webUI_readingMode', value: '1' }] },
+  });
+  assert.equal(desk.loader.storageMap.has(resizeKey), false);
+
+  // Scenario 3 (Mobile initialWidth = 390): auto-webtoon detected & WEBTOON series overridden to single page '0' MUST be preserved!
+  const mob = makeFixture(
+    390,
+    {
+      SER_WT: { id: 'SER_WT', name: 'Webtoon Meta', booksCount: 1, metadata: { readingDirection: 'WEBTOON' } },
+      SER_AUTO: { id: 'SER_AUTO', name: 'Auto Webtoon', booksCount: 1, metadata: {} },
+    },
+    {
+      B_WT: { dto: { id: 'B_WT', seriesId: 'SER_WT', name: 'V1', media: { pagesCount: 10 }, readerSourceOrder: 1 } },
+      B_AUTO: { dto: { id: 'B_AUTO', seriesId: 'SER_AUTO', name: 'V1', media: { pagesCount: 10 }, readerSourceOrder: 1 } },
+    },
+  );
+  const wtEntry = await mob.KomgaHostBridge.prepareEntry('SER_WT', 'B_WT');
+  const wtKey = 'fk115_reader_series_meta_v2:u:u_f02:SER_WT';
+  await mob.KomgaHostBridge.executeOperation('UPDATE_MANGA_METADATA', {
+    hasUpdates: true,
+    updateInput: { metas: [{ mangaId: wtEntry.mangaId, key: 'webUI_readingMode', value: '0' }] },
+  });
+  assert.deepEqual(JSON.parse(mob.loader.storageMap.get(wtKey)), { webUI_readingMode: '0' });
+  await mob.KomgaHostBridge.executeOperation('UPDATE_MANGA_METADATA', {
+    hasUpdates: true,
+    updateInput: { metas: [{ mangaId: wtEntry.mangaId, key: 'webUI_readingMode', value: '4' }] },
+  });
+  assert.equal(mob.loader.storageMap.has(wtKey), false);
+
+  const autoEntry = await mob.KomgaHostBridge.prepareEntry('SER_AUTO', 'B_AUTO');
+  mob.KomgaHostBridge.markAutoWebtoonDetected(autoEntry.mangaId);
+  const autoKey = 'fk115_reader_series_meta_v2:u:u_f02:SER_AUTO';
+  await mob.KomgaHostBridge.executeOperation('UPDATE_MANGA_METADATA', {
+    hasUpdates: true,
+    updateInput: { metas: [{ mangaId: autoEntry.mangaId, key: 'webUI_readingMode', value: '0' }] },
+  });
+  assert.equal(JSON.parse(mob.loader.storageMap.get(autoKey)).webUI_readingMode, '0');
+  await mob.KomgaHostBridge.executeOperation('UPDATE_MANGA_METADATA', {
+    hasUpdates: true,
+    updateInput: { metas: [{ mangaId: autoEntry.mangaId, key: 'webUI_readingMode', value: '4' }] },
+  });
+  assert.equal(JSON.parse(mob.loader.storageMap.get(autoKey)).webUI_readingMode, undefined);
+});
+
+test('S14-F03(P1): ReaderPreloadWindow.markReady releases replaced cleanup leases (deferring if pinned), protects owned leases from unowned calls, and SpinnerImage unmount leaves zero dead blob URLs', async () => {
+  // 1. Direct ReaderPreloadWindowController lease-replacement & ownership checks
+  const { loadHost } = createReaderModuleLoader();
+  const { ReaderPreloadWindowController } = loadHost('ReaderPreloadWindow.ts');
+
+  const cleaned = [];
+  const ctl = new ReaderPreloadWindowController({ maxCacheEntries: 8 });
+  const k1 = 'http://127.0.0.1:25600/api/v1/books/B1/pages/1?u=u1';
+  const k2 = 'http://127.0.0.1:25600/api/v1/books/B1/pages/2?u=u1';
+
+  // Replacing an unpinned owned entry MUST immediately invoke existing.cleanup()
+  ctl.markReady(k1, 'blob:old-1', () => cleaned.push('old-1'));
+  ctl.markReady(k1, 'blob:new-1', () => cleaned.push('new-1'));
+  assert.deepEqual(cleaned, ['old-1'], 'replaced unpinned entry must run existing.cleanup()');
+  assert.equal(ctl.getPageState(k1).url, 'blob:new-1');
+
+  // Unowned transient markReady (no cleanup) MUST NOT overwrite or destroy owned entry!
+  ctl.markReady(k1, 'blob:spinner-transient');
+  assert.equal(ctl.getPageState(k1).url, 'blob:new-1');
+  assert.deepEqual(cleaned, ['old-1']);
+
+  // Replacing a PINNED owned entry defers existing.cleanup() until final unpinPage()
+  ctl.pinPage(k2);
+  ctl.markReady(k2, 'blob:pinned-old', () => cleaned.push('pinned-old'));
+  ctl.markReady(k2, 'blob:pinned-new', () => cleaned.push('pinned-new'));
+  assert.equal(cleaned.includes('pinned-old'), false, 'pinned old blob must not be revoked while pinned');
+  assert.equal(ctl.getPageState(k2).url, 'blob:pinned-new');
+  ctl.unpinPage(k2);
+  assert.equal(cleaned.includes('pinned-old'), true, 'deferred old cleanup must run on final unpin');
+
+  // 2. End-to-end SpinnerImage mount -> blob load -> unmount MUST NOT leave revoked dead blob: URL in readerPreloadWindow
+  const hookStates = [];
+  const hookEffects = [];
+  let hookCursor = 0;
+  const ReactMock = {
+    Fragment: 'Fragment',
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+    useState: (init) => {
+      const idx = hookCursor++;
+      if (hookStates.length <= idx) hookStates.push(typeof init === 'function' ? init() : init);
+      return [hookStates[idx], (v) => { hookStates[idx] = typeof v === 'function' ? v(hookStates[idx]) : v; }];
+    },
+    useRef: (init) => {
+      const idx = hookCursor++;
+      if (hookStates.length <= idx) hookStates.push({ current: init });
+      return hookStates[idx];
+    },
+    useCallback: (fn) => fn,
+    useEffect: (fn, deps) => {
+      const idx = hookCursor++;
+      const prev = hookEffects[idx];
+      const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length ||
+        deps.some((d, i) => !Object.is(d, prev.deps[i]));
+      if (changed) hookEffects[idx] = { fn, deps, cleanup: prev?.cleanup, dirty: true };
+    },
+  };
+
+  const revokedSpinnerBlobs = new Set();
+  const pageUrl = 'http://127.0.0.1:25600/api/v1/books/B_SPIN/pages/1?u=u1';
+  let spinnerBlobIdx = 0;
+  const spinnerLoader = createReaderModuleLoader({
+    globals: { React: ReactMock },
+    moduleMocks: {
+      react: { default: ReactMock, ...ReactMock },
+      '@/base/Base.constants.ts': { STABLE_EMPTY_OBJECT: {} },
+      '@mui/material/Box': { default: 'Box' },
+      '@mui/material/Stack': { default: 'Stack' },
+      '@mui/material/Button': { default: 'Button' },
+      '@mui/icons-material/BrokenImage': { default: 'BrokenImage' },
+      '@mui/icons-material/Refresh': { default: 'Refresh' },
+      '@mui/icons-material/Image': { default: 'Image' },
+      '@lingui/react/macro': { useLingui: () => ({ t: (s) => String(s) }) },
+      '@mantine/hooks': { usePrevious: (v) => v },
+      '@/lib/requests/RequestManager.ts': {
+        requestManager: {
+          requestImage: async () => {
+            const url = `blob:spinner-temp-${++spinnerBlobIdx}`;
+            return {
+              response: Promise.resolve(url),
+              fromCache: false,
+              abortRequest: () => {},
+              cleanup: () => { revokedSpinnerBlobs.add(url); },
+            };
+          },
+        },
+      },
+      '@/base/utils/ApplyStyles.ts': { applyStyles: () => ({}) },
+      '@/base/hooks/useIntersectionObserver.tsx': { useIntersectionObserver: () => {} },
+      '@/lib/HelperFunctions.ts': { noOp: () => {} },
+      '@/lib/mui/MUI.util.ts': { MUIUtil: { mergeSx: (...args) => args } },
+      '@/host/StreamingLoadStatus.tsx': {
+        PageLoadProgress: 'PageLoadProgress',
+        useReaderPageURL: (u) => u,
+      },
+      '@/host/patches/SpinnerImageHostHook.ts': {
+        useSpinnerImageHost: () => ({ setImgNode: () => {}, handleImgLoad: () => {} }),
+      },
+    },
+  });
+
+  const { readerPreloadWindow } = spinnerLoader.loadHost('ReaderPreloadWindow.ts');
+  const { SpinnerImage } = spinnerLoader.loadHost('patches/SpinnerImage.tsx');
+
+  // Seed a window-owned entry first
+  let windowOwnedCleaned = false;
+  readerPreloadWindow.markReady(pageUrl, 'blob:window-owned-live', () => { windowOwnedCleaned = true; });
+
+  hookCursor = 0;
+  SpinnerImage({ src: pageUrl, alt: 'p1', shouldLoad: true });
+  for (const eff of hookEffects) {
+    if (eff && eff.dirty) { eff.dirty = false; eff.cleanup = eff.fn(); }
+  }
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  // Unmount SpinnerImage -> triggers imageRequest.cleanup() -> revokes spinner's blob: URL
+  for (const eff of hookEffects) {
+    if (eff && typeof eff.cleanup === 'function') eff.cleanup();
+  }
+  assert.equal(revokedSpinnerBlobs.has('blob:spinner-temp-1'), true);
+  assert.equal(windowOwnedCleaned, false);
+  const afterUnmount = readerPreloadWindow.getPageState(pageUrl);
+  assert.equal(afterUnmount.url, 'blob:window-owned-live', 'window-owned live URL must remain intact');
+  assert.equal(revokedSpinnerBlobs.has(afterUnmount.url), false, 'preload window must never hold a revoked dead URL');
+});
+
+test('S15-F01(P1): cropCache LRU eviction notifies evicted off-screen page to fall back to original src with zero off-screen re-crop storm, and re-crops on viewport re-entry', async () => {
+  const revokedBlobs = [];
+  let blobSeq = 0;
+  let cropCountBySrc = new Map();
+  class MockURL extends URL {
+    static createObjectURL() { return `blob:crop-evict-${++blobSeq}`; }
+    static revokeObjectURL(u) { revokedBlobs.push(u); }
+  }
+  class MockImage {
+    constructor() { this.naturalWidth = 800; this.naturalHeight = 1200; this.complete = false; this.onload = null; this._src = ''; }
+    set src(v) { this._src = v; if (v) { this.complete = true; queueMicrotask(() => this.onload && this.onload()); } }
+    get src() { return this._src; }
+  }
+
+  // Multi-component React hook runtime supporting targeted re-renders when setState fires
+  let activeInstance = null;
+  const instances = new Map();
+  const makeInstance = (id) => {
+    const inst = { id, states: [], effects: [], prevMap: new Map(), cursor: 0, dirty: false };
+    instances.set(id, inst);
+    return inst;
+  };
+  const ReactMock = {
+    useState: (init) => {
+      const inst = activeInstance;
+      const idx = inst.cursor++;
+      if (inst.states.length <= idx) inst.states.push(typeof init === 'function' ? init() : init);
+      const setter = (val) => {
+        const next = typeof val === 'function' ? val(inst.states[idx]) : val;
+        if (!Object.is(next, inst.states[idx])) {
+          inst.states[idx] = next;
+          inst.dirty = true;
+        }
+      };
+      return [inst.states[idx], setter];
+    },
+    useRef: (init) => {
+      const inst = activeInstance;
+      const idx = inst.cursor++;
+      if (inst.states.length <= idx) inst.states.push({ current: init });
+      return inst.states[idx];
+    },
+    useEffect: (fn, deps) => {
+      const inst = activeInstance;
+      const idx = inst.cursor++;
+      const prev = inst.effects[idx];
+      const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length ||
+        deps.some((d, i) => !Object.is(d, prev.deps[i]));
+      if (changed) inst.effects[idx] = { fn, deps, cleanup: prev?.cleanup, dirty: true };
+    },
+    useSyncExternalStore: (_sub, getSnap) => getSnap(),
+  };
+
+  const pinned = new Set();
+  const loader = createReaderModuleLoader({
+    globals: { URL: MockURL, Image: MockImage },
+    moduleMocks: {
+      react: { default: ReactMock, ...ReactMock },
+      '@mantine/hooks': { usePrevious: (v) => v },
+      '@/lib/requests/RequestManager.ts': {
+        requestManager: {
+          requestImage: async (url) => ({
+            response: Promise.resolve(url),
+            fromCache: false,
+            abortRequest: () => {},
+            cleanup: () => {},
+          }),
+        },
+      },
+      '@/lib/ControlledPromise.ts': {
+        ControlledPromise: class ControlledPromise {
+          constructor() {
+            this.promise = new Promise((resolve, reject) => { this.resolve = resolve; this.reject = reject; });
+          }
+        },
+      },
+      '@/lib/DefaultPromiseErrorHandler.ts': { defaultPromiseErrorHandler: () => () => {} },
+      '@/host/KomgaHostBridge.ts': { KomgaHostBridge: { subscribeLowBandwidthInvalidation: () => () => {} } },
+      '@/host/ReaderPreloadWindow.ts': { isReaderPagePinned: (k) => pinned.has(k) },
+    },
+  });
+
+  const { createReaderAutoCropHost } = loader.loadHost('patches/ReaderAutoCropPatch.ts');
+  const host = createReaderAutoCropHost({
+    maxCacheSize: 2,
+    getDetectionDimensions: () => ({ width: 100, height: 150 }),
+    createDownscaledImageData: () => ({ width: 100, height: 150 }),
+    detectCropBounds: () => ({ left: 5, top: 5, width: 90, height: 140 }),
+    scaleBoundsToOriginal: () => ({ left: 40, top: 40, width: 720, height: 1120 }),
+    generateCroppedBlob: async (_img) => {
+      cropCountBySrc.set(_img.src, (cropCountBySrc.get(_img.src) ?? 0) + 1);
+      return new Blob([new Uint8Array([1, 2, 3])]);
+    },
+  });
+
+  const p1 = 'http://127.0.0.1:25600/api/v1/books/B_CROP/pages/1?u=u1';
+  const p2 = 'http://127.0.0.1:25600/api/v1/books/B_CROP/pages/2?u=u1';
+  const p3 = 'http://127.0.0.1:25600/api/v1/books/B_CROP/pages/3?u=u1';
+  const inst1 = makeInstance('p1');
+  const inst2 = makeInstance('p2');
+  const inst3 = makeInstance('p3');
+
+  const renderPage = (inst, src, inViewport) => {
+    activeInstance = inst;
+    inst.cursor = 0;
+    inst.dirty = false;
+    const out = host.useReaderAutoCropState(src, true, undefined, inViewport);
+    for (const eff of inst.effects) {
+      if (eff && eff.dirty) {
+        eff.dirty = false;
+        if (typeof eff.cleanup === 'function') eff.cleanup();
+        eff.cleanup = eff.fn();
+      }
+    }
+    activeInstance = null;
+    return out;
+  };
+
+  // 1. Page 1 enters viewport, pins & crops to blob:crop-evict-1
+  pinned.add(p1);
+  renderPage(inst1, p1, true);
+  await new Promise((r) => setTimeout(r, 15));
+  const p1Ready = renderPage(inst1, p1, true);
+  assert.equal(p1Ready.src, 'blob:crop-evict-1');
+  assert.equal(cropCountBySrc.get(p1), 1);
+
+  // 2. Scroll down: Page 1 leaves viewport (unpinned); Page 2 & Page 3 enter & crop -> evicts Page 1 (maxCacheSize = 2)
+  pinned.delete(p1);
+  renderPage(inst1, p1, false);
+  pinned.add(p2);
+  renderPage(inst2, p2, true);
+  await new Promise((r) => setTimeout(r, 15));
+  pinned.delete(p2);
+  pinned.add(p3);
+  renderPage(inst3, p3, true);
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.ok(revokedBlobs.includes('blob:crop-evict-1'), 'page 1 blob must be evicted & revoked');
+  assert.equal(inst1.dirty, true, 'evicted page 1 must receive targeted eviction notification');
+
+  // 3. Re-render still-mounted off-screen Page 1 -> MUST fall back to original p1 with ZERO off-screen re-crop!
+  const p1AfterEvict = renderPage(inst1, p1, false);
+  assert.equal(p1AfterEvict.src, p1, 'evicted page must never hold dead revoked blob: URL');
+  assert.equal(p1AfterEvict.pending, false);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(cropCountBySrc.get(p1), 1, 'off-screen evicted page must NOT trigger re-crop thrashing loop');
+
+  // 4. Scroll back up: Page 1 re-enters viewport (inViewport = true) -> re-crops cleanly to a fresh live blob: URL!
+  pinned.add(p1);
+  renderPage(inst1, p1, true);
+  await new Promise((r) => setTimeout(r, 20));
+  const p1ReEntered = renderPage(inst1, p1, true);
+  assert.equal(cropCountBySrc.get(p1), 2, 're-entering viewport must re-crop on demand');
+  assert.ok(p1ReEntered.src.startsWith('blob:crop-evict-') && p1ReEntered.src !== 'blob:crop-evict-1');
+});
+
+test('S15-F02(P1): SpinnerImage invokes onError() once when adopting preload window terminal failed state so desktop Retry button unlocks', async () => {
+  const hookStates = [];
+  const hookEffects = [];
+  let hookCursor = 0;
+  const prevValues = [];
+  let prevCursor = 0;
+  const ReactMock = {
+    Fragment: 'Fragment',
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+    useState: (init) => {
+      const idx = hookCursor++;
+      if (hookStates.length <= idx) hookStates.push(typeof init === 'function' ? init() : init);
+      return [hookStates[idx], (v) => { hookStates[idx] = typeof v === 'function' ? v(hookStates[idx]) : v; }];
+    },
+    useRef: (init) => {
+      const idx = hookCursor++;
+      if (hookStates.length <= idx) hookStates.push({ current: init });
+      return hookStates[idx];
+    },
+    useCallback: (fn) => fn,
+    useEffect: (fn, deps) => {
+      const idx = hookCursor++;
+      const prev = hookEffects[idx];
+      const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length ||
+        deps.some((d, i) => !Object.is(d, prev.deps[i]));
+      if (changed) hookEffects[idx] = { fn, deps, cleanup: prev?.cleanup, dirty: true };
+    },
+  };
+
+  let requestCount = 0;
+  const pageUrl = 'http://127.0.0.1:25600/api/v1/books/B_ERR/pages/3?u=u1';
+  const loader = createReaderModuleLoader({
+    globals: { React: ReactMock },
+    moduleMocks: {
+      react: { default: ReactMock, ...ReactMock },
+      '@/base/Base.constants.ts': { STABLE_EMPTY_OBJECT: {} },
+      '@mui/material/Box': { default: 'Box' },
+      '@mui/material/Stack': { default: 'Stack' },
+      '@mui/material/Button': { default: 'Button' },
+      '@mui/icons-material/BrokenImage': { default: 'BrokenImage' },
+      '@mui/icons-material/Refresh': { default: 'Refresh' },
+      '@mui/icons-material/Image': { default: 'Image' },
+      '@lingui/react/macro': { useLingui: () => ({ t: (s) => String(s) }) },
+      '@mantine/hooks': {
+        usePrevious: (v) => {
+          const idx = prevCursor++;
+          const prev = prevValues[idx];
+          prevValues[idx] = v;
+          return prev;
+        },
+      },
+      '@/lib/requests/RequestManager.ts': {
+        requestManager: {
+          requestImage: async (url) => {
+            requestCount += 1;
+            return { response: Promise.resolve(url), fromCache: false, abortRequest: () => {}, cleanup: () => {} };
+          },
+        },
+      },
+      '@/base/utils/ApplyStyles.ts': { applyStyles: () => ({}) },
+      '@/base/hooks/useIntersectionObserver.tsx': { useIntersectionObserver: () => {} },
+      '@/lib/HelperFunctions.ts': { noOp: () => {} },
+      '@/lib/mui/MUI.util.ts': { MUIUtil: { mergeSx: (...args) => args } },
+      '@/host/StreamingLoadStatus.tsx': { PageLoadProgress: 'PageLoadProgress', useReaderPageURL: (u) => u },
+      '@/host/patches/SpinnerImageHostHook.ts': {
+        useSpinnerImageHost: () => ({ setImgNode: () => {}, handleImgLoad: () => {} }),
+      },
+    },
+  });
+
+  const { readerPreloadWindow } = loader.loadHost('ReaderPreloadWindow.ts');
+  const { SpinnerImage } = loader.loadHost('patches/SpinnerImage.tsx');
+  readerPreloadWindow.markFailed(pageUrl, new Error('502'));
+
+  let errorCount = 0;
+  let loadCount = 0;
+  const renderSpin = (retryKeyPrefix = '0') => {
+    hookCursor = 0;
+    prevCursor = 0;
+    SpinnerImage({
+      src: pageUrl,
+      alt: 'p3',
+      shouldLoad: true,
+      retryKeyPrefix,
+      onError: () => { errorCount += 1; },
+      onLoad: () => { loadCount += 1; },
+    });
+    for (const eff of hookEffects) {
+      if (eff && eff.dirty) {
+        eff.dirty = false;
+        if (typeof eff.cleanup === 'function') eff.cleanup();
+        eff.cleanup = eff.fn();
+      }
+    }
+  };
+
+  // Mount adopts preload 'failed' terminal state WITHOUT firing implicit network retry, and MUST notify onError() once!
+  renderSpin('0');
+  assert.equal(requestCount, 0);
+  assert.equal(errorCount, 1, 'adopting preload failed state must call onError() once');
+
+  // Re-rendering with unchanged props MUST NOT call onError() again (no loop)
+  renderSpin('0');
+  assert.equal(errorCount, 1);
+
+  // Explicit global retry (retryKeyPrefix changes) clears terminal failure and reloads cleanly
+  renderSpin('1');
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(requestCount, 1);
+  assert.equal(loadCount, 1);
+});
+
+test('S14-F05(P2): handleJump resets jump suppression on landing so subsequent manual turn fires, and syncProgressClock updates localBookSnapshots.page', async () => {
+  // 1. ReaderProgressConflictBanner handleJump -> landing on remotePage -> first manual turn fires onLocalPageTurn!
+  const hookStates = [];
+  const hookEffects = [];
+  let hookCursor = 0;
+  const ReactMock = {
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+    useState: (init) => {
+      const idx = hookCursor++;
+      if (hookStates.length <= idx) hookStates.push(typeof init === 'function' ? init() : init);
+      return [hookStates[idx], (v) => { hookStates[idx] = typeof v === 'function' ? v(hookStates[idx]) : v; }];
+    },
+    useRef: (init) => {
+      const idx = hookCursor++;
+      if (hookStates.length <= idx) hookStates.push({ current: init });
+      return hookStates[idx];
+    },
+    useCallback: (fn) => fn,
+    useEffect: (fn, deps) => {
+      const idx = hookCursor++;
+      const prev = hookEffects[idx];
+      const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length ||
+        deps.some((d, i) => !Object.is(d, prev.deps[i]));
+      if (changed) hookEffects[idx] = { fn, deps, cleanup: prev?.cleanup, dirty: true };
+    },
+  };
+
+  let chapterState = { currentChapter: { id: 42, pageCount: 40 }, isCurrentChapterReady: true };
+  let pagesState = { currentPageIndex: 4, totalPages: 40 }; // page 5
+  const openedPages = [];
+  const syncCalls = [];
+  const pageTurnCalls = [];
+  let pendingProbeResolve = null;
+
+  const loader = createReaderModuleLoader({
+    moduleMocks: {
+      react: { default: ReactMock, ...ReactMock },
+      '@mui/material/Box': { default: 'Box' },
+      '@mui/material/Button': { default: 'Button' },
+      '@mui/material/Paper': { default: 'Paper' },
+      '@mui/material/Stack': { default: 'Stack' },
+      '@mui/material/Typography': { default: 'Typography' },
+      '@/features/reader/services/ReaderControls.ts': {
+        ReaderControls: { openPage: (idx) => openedPages.push(idx) },
+      },
+      '@/features/reader/stores/ReaderStore.ts': {
+        useReaderChaptersStore: (k) => chapterState[k],
+        useReaderPagesStore: (k) => pagesState[k],
+      },
+      '@/host/KomgaHostBridge.ts': {
+        KomgaHostBridge: {
+          isIncognito: () => false,
+          getBookIdForChapter: () => 'B_JUMP',
+          getBookProgressTimestamp: () => '2026-12-27T08:00:00.000Z',
+          syncProgressClock: (ts, bid, snap) => syncCalls.push({ ts, bid, snap }),
+          setLivePage: () => {},
+          probeRemoteBookProgress: () => new Promise((resolve) => { pendingProbeResolve = resolve; }),
+        },
+      },
+      '@/host/useReaderHostI18n.ts': {
+        useReaderHostI18n: () => ({ rt: (k, v) => (v ? k.replace('{page}', String(v.page)) : k) }),
+      },
+    },
+  });
+
+  const conflictMod = loader.loadHost('ReaderProgressConflict.ts');
+  const origOnTurn = conflictMod.ProgressConflictController.prototype.onLocalPageTurn;
+  conflictMod.ProgressConflictController.prototype.onLocalPageTurn = function (p) {
+    pageTurnCalls.push(p);
+    return origOnTurn.call(this, p);
+  };
+
+  const { ReaderProgressConflictBanner } = loader.loadHost('ReaderProgressConflictBanner.tsx');
+  const renderBanner = () => {
+    hookCursor = 0;
+    const tree = ReaderProgressConflictBanner({});
+    for (const eff of hookEffects) {
+      if (eff && eff.dirty) {
+        eff.dirty = false;
+        if (typeof eff.cleanup === 'function') eff.cleanup();
+        eff.cleanup = eff.fn();
+      }
+    }
+    return tree;
+  };
+  const findNode = (tree, pred) => {
+    if (!tree || typeof tree !== 'object') return null;
+    if (pred(tree)) return tree;
+    for (const child of tree.children || []) {
+      const hit = findNode(child, pred);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  renderBanner();
+  pendingProbeResolve({ page: 18, completed: false, updatedAt: '2026-12-27T09:00:00.000Z' });
+  await new Promise((r) => setImmediate(r));
+  const tree = renderBanner();
+  const jumpBtn = findNode(tree, (n) => n.props?.['data-progress-conflict-action'] === 'jump');
+  assert.ok(jumpBtn);
+
+  // Click Jump -> jumps to page 18 (index 17) and passes snapshot { page: 18, completed: false }
+  jumpBtn.props.onClick({ stopPropagation() {} });
+  assert.deepEqual(openedPages, [17]);
+  assert.ok(syncCalls.some((c) => c.bid === 'B_JUMP' && c.snap?.page === 18));
+
+  // Landing on page 18 (index 17) MUST consume jump suppression cleanly (no spurious onLocalPageTurn)
+  pagesState = { currentPageIndex: 17, totalPages: 40 };
+  renderBanner();
+  assert.deepEqual(pageTurnCalls, []);
+
+  // User's VERY FIRST manual page turn after jump (page 18 -> 19) MUST NOT be swallowed!
+  pagesState = { currentPageIndex: 18, totalPages: 40 };
+  renderBanner();
+  assert.deepEqual(pageTurnCalls, [19], 'first manual page turn after jump must invoke onLocalPageTurn(19)');
+
+  // 2. KomgaHostBridge.syncProgressClock updates localBookSnapshots.page both in memory and persisted LocalBookSnapshotStore
+  const bridgeLoader = createReaderModuleLoader({
+    fetch: async (url) => {
+      const u = String(url);
+      if (u === '/api/v2/users/me') {
+        return new Response(JSON.stringify({ id: 'u_jump' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'X-FK115-User-Id': 'u_jump' },
+        });
+      }
+      if (u === '/admin/api/me') {
+        return new Response(JSON.stringify({ user: { id: 'u_jump' }, preferences: { lowBandwidthMode: false, lowBandwidthPolicy: 'off', lowBandwidthEffective: false } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (u === '/api/v1/client-settings/user/list') {
+        return new Response('{}', { status: 200, headers: { 'content-type': 'application/json', 'X-FK115-User-Id': 'u_jump' } });
+      }
+      if (u === '/api/v1/series/S_JUMP') {
+        return new Response(JSON.stringify({ id: 'S_JUMP', name: 'Jump', booksCount: 1 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'X-FK115-User-Id': 'u_jump' },
+        });
+      }
+      if (u === '/api/v1/books/B_JUMP') {
+        return new Response(JSON.stringify({
+          id: 'B_JUMP',
+          seriesId: 'S_JUMP',
+          name: 'V1',
+          media: { pagesCount: 40 },
+          readProgress: { page: 5, completed: false, lastModified: '2026-12-27T08:00:00.000Z' },
+        }), {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'X-FK115-User-Id': 'u_jump' },
+        });
+      }
+      if (u === '/api/v1/books/B_JUMP/pages') {
+        return new Response(JSON.stringify(Array.from({ length: 40 }, (_, i) => ({ number: i + 1 }))), {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'X-FK115-User-Id': 'u_jump' },
+        });
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    },
+  });
+  const { KomgaHostBridge } = bridgeLoader.loadHost('KomgaHostBridge.ts');
+  await KomgaHostBridge.prepareEntry('S_JUMP', 'B_JUMP', undefined, false);
+  assert.equal(KomgaHostBridge.getLocalBookSnapshot('B_JUMP').page, 5);
+
+  KomgaHostBridge.syncProgressClock('2026-12-27T09:00:00.000Z', 'B_JUMP', { page: 18, completed: false });
+  const updatedSnap = KomgaHostBridge.getLocalBookSnapshot('B_JUMP');
+  assert.equal(updatedSnap.page, 18, 'syncProgressClock must update localBookSnapshots.page on jump');
+  assert.equal(updatedSnap.updatedAt, '2026-12-27T09:00:00.000Z');
+});
+
+test('S15-F03(P2): auto-crop blob: URLs never occupy readerPreloadWindow 24-page slots or pinCounts', async () => {
+  let activeHooks = { states: [], effects: [], cursor: 0 };
+  const pageHostHooks = { states: [], effects: [], cursor: 0 };
+  const spinnerHooks = { states: [], effects: [], cursor: 0 };
+  const ReactMock = {
+    Fragment: 'Fragment',
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+    useState: (init) => {
+      const hooks = activeHooks;
+      const idx = hooks.cursor++;
+      if (hooks.states.length <= idx) hooks.states.push(typeof init === 'function' ? init() : init);
+      return [hooks.states[idx], (v) => { hooks.states[idx] = typeof v === 'function' ? v(hooks.states[idx]) : v; }];
+    },
+    useRef: (init) => {
+      const hooks = activeHooks;
+      const idx = hooks.cursor++;
+      if (hooks.states.length <= idx) hooks.states.push({ current: init });
+      return hooks.states[idx];
+    },
+    useCallback: (fn) => fn,
+    useMemo: (fn) => fn(),
+    useEffect: (fn, deps) => {
+      const hooks = activeHooks;
+      const idx = hooks.cursor++;
+      const prev = hooks.effects[idx];
+      const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length ||
+        deps.some((d, i) => !Object.is(d, prev.deps[i]));
+      if (changed) hooks.effects[idx] = { fn, deps, cleanup: prev?.cleanup, dirty: true };
+    },
+  };
+
+  const loader = createReaderModuleLoader({
+    globals: { React: ReactMock },
+    moduleMocks: {
+      react: { default: ReactMock, ...ReactMock },
+      '@/base/Base.constants.ts': { STABLE_EMPTY_OBJECT: {} },
+      '@mui/material/Box': { default: 'Box' },
+      '@mui/material/Stack': { default: 'Stack' },
+      '@mui/material/Button': { default: 'Button' },
+      '@mui/icons-material/BrokenImage': { default: 'BrokenImage' },
+      '@mui/icons-material/Refresh': { default: 'Refresh' },
+      '@mui/icons-material/Image': { default: 'Image' },
+      '@lingui/react/macro': { useLingui: () => ({ t: (s) => String(s) }) },
+      '@mantine/hooks': { usePrevious: (v) => v },
+      '@/lib/requests/RequestManager.ts': {
+        requestManager: {
+          requestImage: async (url) => ({
+            response: Promise.resolve(url),
+            fromCache: false,
+            abortRequest: () => {},
+            cleanup: () => {},
+          }),
+        },
+      },
+      '@/base/utils/ApplyStyles.ts': { applyStyles: () => ({}) },
+      '@/base/hooks/useIntersectionObserver.tsx': { useIntersectionObserver: () => {} },
+      '@/lib/HelperFunctions.ts': { noOp: () => {} },
+      '@/lib/mui/MUI.util.ts': { MUIUtil: { mergeSx: (...args) => args } },
+      '@/host/StreamingLoadStatus.tsx': { PageLoadProgress: 'PageLoadProgress', useReaderPageURL: (u) => u },
+      '@/host/patches/SpinnerImageHostHook.ts': {
+        useSpinnerImageHost: () => ({ setImgNode: () => {}, handleImgLoad: () => {} }),
+      },
+      '@/features/reader/Reader.types.ts': { ReadingMode: { SINGLE_PAGE: 0, DOUBLE_PAGE: 1, CONTINUOUS_VERTICAL: 2, CONTINUOUS_HORIZONTAL: 3, WEBTOON: 4 } },
+      '@/features/reader/services/ReaderAutoCropService.ts': {
+        useReaderAutoCropState: (src) => ({ src: `blob:http://127.0.0.1:25600/crop-${src.split('/').pop()}`, pending: false }),
+      },
+      '@/features/reader/stores/ReaderStore.ts': {
+        useReaderSettingsStore: (sel) => sel({ shouldCropBorders: { value: true }, bubbleMagnifier: { value: { enabled: false } } }),
+      },
+      '@/host/ReaderImageFilterService.ts': {
+        computeTargetFilterSize: () => undefined,
+        measureSafeAreaInsets: () => ({ horizontal: 0, vertical: 0 }),
+        useReaderFilterViewport: () => ({ width: 1280, height: 800, devicePixelRatio: 1, pinchZoomed: false }),
+        useReaderImageFilter: () => ({ advancedActive: false, bakedSrc: undefined }),
+      },
+    },
+  });
+
+  const { readerPreloadWindow, DEFAULT_PRELOAD_CACHE_LIMIT } = loader.loadHost('ReaderPreloadWindow.ts');
+  const { SpinnerImage } = loader.loadHost('patches/SpinnerImage.tsx');
+  const { useReaderPageHost } = loader.loadHost('patches/ReaderPageHostHook.ts');
+
+  // Fill all 24 real network page slots
+  for (let i = 1; i <= DEFAULT_PRELOAD_CACHE_LIMIT; i += 1) {
+    const netUrl = `http://127.0.0.1:25600/api/v1/books/B_CAP/pages/${i}?u=u1`;
+    readerPreloadWindow.markReady(netUrl, netUrl);
+  }
+  assert.equal(readerPreloadWindow.getCachedKeys().length, DEFAULT_PRELOAD_CACHE_LIMIT);
+
+  // Mount ReaderPageHost + SpinnerImage for page 1 with auto-crop blob: URL
+  const page1Net = 'http://127.0.0.1:25600/api/v1/books/B_CAP/pages/1?u=u1';
+  activeHooks = pageHostHooks;
+  activeHooks.cursor = 0;
+  const pageHost = useReaderPageHost({
+    src: page1Net,
+    display: true,
+    shouldLoad: true,
+    isLoaded: true,
+    isPrimaryPage: true,
+    doublePage: false,
+    customFilter: { brightness: { value: 100, enabled: false }, contrast: { value: 100, enabled: false }, saturate: { value: 100, enabled: false }, hue: { value: 0, enabled: false }, rgba: { value: { red: 0, green: 0, blue: 0, alpha: 0, blendMode: 'normal' }, enabled: false }, sepia: false, grayscale: false, invert: false, mangaFilter: {} },
+    pageScaleMode: 0,
+    readingMode: 0,
+    readerWidth: { value: 50, enabled: false },
+    shouldStretchPage: false,
+    safeAreaInset: { top: false, right: false, bottom: false, left: false },
+    readerNavBarWidth: 0,
+    scrollbar: null,
+    updateRef: () => {},
+  });
+  for (const eff of pageHostHooks.effects) {
+    if (eff && eff.dirty) { eff.dirty = false; eff.cleanup = eff.fn(); }
+  }
+  assert.ok(pageHost.baseSrc.startsWith('blob:'), 'auto-crop should supply blob: baseSrc');
+  activeHooks = spinnerHooks;
+  activeHooks.cursor = 0;
+  SpinnerImage({ src: pageHost.baseSrc, alt: 'p1', shouldLoad: true });
+  for (const eff of spinnerHooks.effects) {
+    if (eff && eff.dirty) { eff.dirty = false; eff.cleanup = eff.fn(); }
+  }
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  // Verify blob: URL NEVER polluted preload window slots or pinCounts, and all 24 network pages remain cached!
+  assert.equal(readerPreloadWindow.isPinned(page1Net), true, 'network page URL must remain pinned');
+  assert.equal(readerPreloadWindow.isPinned(pageHost.baseSrc), false, 'auto-crop blob: URL must NOT be pinned');
+  assert.equal(readerPreloadWindow.getPageState(pageHost.baseSrc).status, 'idle', 'auto-crop blob: URL must NOT enter preload window');
+  assert.equal(readerPreloadWindow.getCachedKeys().length, DEFAULT_PRELOAD_CACHE_LIMIT);
+  assert.equal(readerPreloadWindow.getCachedKeys().some((k) => k.startsWith('blob:')), false);
+  // All 24 network pages (including page 1 and page 24) survived without capacity halving!
+  assert.equal(readerPreloadWindow.getPageState('http://127.0.0.1:25600/api/v1/books/B_CAP/pages/24?u=u1').status, 'ready');
 });

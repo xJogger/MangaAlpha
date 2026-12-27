@@ -223,6 +223,7 @@ interface MACoreNamespace {
   stopPolling: (expectedSeq?: any) => void;
   schedulePoll: (fn: (...args: any[]) => any, delayMs: number, expectedSeq?: any) => void;
   api: (url: string, opts?: any) => Promise<any>;
+  fetchAuthenticatedBlob: (url: string, opts?: any) => Promise<{ blob: Blob; resp: Response }>;
   startOfflineDownload: (url: string, filename?: string) => Promise<any>;
   recoverUserContext: () => any;
   recoverUnauthorized: (data?: any) => any;

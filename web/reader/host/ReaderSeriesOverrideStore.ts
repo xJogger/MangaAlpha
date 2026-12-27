@@ -33,20 +33,21 @@ const DEFAULT_CUSTOM_FILTER_META_OBJ = Object.freeze({
     mangaFilter: DEFAULT_MANGA_FILTER,
 });
 
+// Captured once at module load to match DEFAULT_READER_SETTINGS / HOST_DEFAULT_READER_SETTINGS_OVERRIDES
+// so resizing the viewport across 900px never drifts pruning baselines from active reader defaults.
+const INITIAL_VIEWPORT_WIDTH: number | undefined =
+    typeof window !== 'undefined' && typeof window.innerWidth === 'number' && Number.isFinite(window.innerWidth)
+        ? window.innerWidth
+        : undefined;
+
 /**
  * Builds serialized `webUI_*` per-series system defaults aligned 1:1 with
  * `DEFAULT_READER_SETTINGS` in `ReaderSettings.constants.tsx` plus
- * `HOST_DEFAULT_READER_SETTINGS_OVERRIDES`. Ensures reverting a per-series
- * override back to the system default physically deletes the key even when
- * `globalMeta` is `{}`.
+ * `HOST_DEFAULT_READER_SETTINGS_OVERRIDES`. Defaults to the module-load
+ * viewport width so window resizes never cause baseline drift.
  */
-export function buildWebUISystemDefaultMeta(viewportWidth?: number): OverrideMap {
-    const width =
-        typeof viewportWidth === 'number' && Number.isFinite(viewportWidth)
-            ? viewportWidth
-            : typeof window !== 'undefined' && typeof window.innerWidth === 'number'
-              ? window.innerWidth
-              : undefined;
+export function buildWebUISystemDefaultMeta(viewportWidth: number | undefined = INITIAL_VIEWPORT_WIDTH): OverrideMap {
+    const width = typeof viewportWidth === 'number' && Number.isFinite(viewportWidth) ? viewportWidth : undefined;
     const isWide = typeof width === 'number' && width >= 900;
     const isNarrow = typeof width === 'number' && width < 900;
     return {
@@ -65,7 +66,7 @@ export function buildWebUISystemDefaultMeta(viewportWidth?: number): OverrideMap
     };
 }
 
-export const WEBUI_SYSTEM_DEFAULT_META: OverrideMap = Object.freeze(buildWebUISystemDefaultMeta());
+export const WEBUI_SYSTEM_DEFAULT_META: OverrideMap = Object.freeze(buildWebUISystemDefaultMeta(INITIAL_VIEWPORT_WIDTH));
 
 export interface SeriesOverrideStorageAdapter {
     get(key: string): string | null;

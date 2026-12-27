@@ -26,7 +26,7 @@ import { useIntersectionObserver } from '@/base/hooks/useIntersectionObserver.ts
 import { noOp } from '@/lib/HelperFunctions.ts';
 import { MUIUtil } from '@/lib/mui/MUI.util.ts';
 import { PageLoadProgress, useReaderPageURL } from '@/host/StreamingLoadStatus.tsx';
-import { readerPreloadWindow, type PageLoadStatus } from '@/host/ReaderPreloadWindow.ts';
+import { isPreloadWindowKey, readerPreloadWindow, type PageLoadStatus } from '@/host/ReaderPreloadWindow.ts';
 import { useSpinnerImageHost, type SpinnerImageHostProps } from '@/host/patches/SpinnerImageHostHook.ts';
 
 type SpinnerImageLoadState =
@@ -122,6 +122,7 @@ export const SpinnerImage = ({ ref, ...props }: SpinnerImageProps) => {
 
     useEffect(() => {
         const didSrcChange = previousSrc !== src;
+        const canTrackPreloadWindow = isPreloadWindowKey(src);
         const isLoadedAndSrcUnchanged = Boolean(imageSourceUrl) && !didSrcChange;
         const isLocalRetry =
             hasError && previousImgLoadRetryKey !== undefined && previousImgLoadRetryKey !== imgLoadRetryKey;
@@ -132,7 +133,9 @@ export const SpinnerImage = ({ ref, ...props }: SpinnerImageProps) => {
 
         if (!shouldLoad && hasError && !isExplicitRetry) {
             // Reset terminal failure once the page leaves the preload window so re-entry reloads.
-            readerPreloadWindow.clearFailed(src);
+            if (canTrackPreloadWindow) {
+                readerPreloadWindow.clearFailed(src);
+            }
             setLoadState({ status: 'idle', src });
             return () => {};
         }
@@ -142,11 +145,15 @@ export const SpinnerImage = ({ ref, ...props }: SpinnerImageProps) => {
         }
 
         if (isExplicitRetry) {
-            readerPreloadWindow.clearFailed(src);
-        } else if (readerPreloadWindow.getPageState(src).status === 'failed') {
+            if (canTrackPreloadWindow) {
+                readerPreloadWindow.clearFailed(src);
+            }
+        } else if (canTrackPreloadWindow && readerPreloadWindow.getPageState(src).status === 'failed') {
             // Honor narrow-enum terminal failure state from the preload window without
-            // triggering implicit retry loops until explicit user retry or window re-entry.
+            // triggering implicit retry loops until explicit user retry or window re-entry,
+            // while still propagating onError so upstream retry controls unlock.
             setLoadState({ status: 'failed', src });
+            onError?.();
             return () => {};
         }
 
@@ -187,7 +194,14 @@ export const SpinnerImage = ({ ref, ...props }: SpinnerImageProps) => {
                 if (activeImageRequestRef.current === imageRequest) activeImageRequestRef.current = null;
                 if (isAborted) return;
 
-                readerPreloadWindow.markReady(src, image);
+                if (canTrackPreloadWindow) {
+                    if (image.startsWith('blob:')) {
+                        // Do not hand SpinnerImage's unmount-revoked blob: URL to the preload window.
+                        readerPreloadWindow.clearFailed(src);
+                    } else {
+                        readerPreloadWindow.markReady(src, image);
+                    }
+                }
                 setLoadState({ status: 'ready', src, url: image });
                 onLoad?.();
             } catch (e) {
@@ -198,7 +212,9 @@ export const SpinnerImage = ({ ref, ...props }: SpinnerImageProps) => {
                 if (wasAborted) {
                     setLoadState({ status: 'idle', src });
                 } else {
-                    readerPreloadWindow.markFailed(src, e);
+                    if (canTrackPreloadWindow) {
+                        readerPreloadWindow.markFailed(src, e);
+                    }
                     setLoadState({ status: 'failed', src });
                     onError?.();
                 }

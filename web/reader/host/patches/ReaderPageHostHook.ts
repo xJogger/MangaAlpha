@@ -16,7 +16,7 @@ import { ReadingMode } from '@/features/reader/Reader.types.ts';
 import { useReaderAutoCropState } from '@/features/reader/services/ReaderAutoCropService.ts';
 import { useReaderSettingsStore } from '@/features/reader/stores/ReaderStore.ts';
 import { useReaderPageURL } from '@/host/StreamingLoadStatus.tsx';
-import { attachViewportPinObserver, readerPreloadWindow } from '@/host/ReaderPreloadWindow.ts';
+import { attachViewportPinObserver, isPreloadWindowKey, readerPreloadWindow } from '@/host/ReaderPreloadWindow.ts';
 import {
     computeTargetFilterSize,
     measureSafeAreaInsets,
@@ -71,16 +71,18 @@ export function useReaderPageHost(params: UseReaderPageHostParams) {
     const resolvedSrc = useReaderPageURL(src);
     const shouldCropBorders = useReaderSettingsStore((state) => state.shouldCropBorders.value);
     const bubbleEnabled = useReaderSettingsStore((state) => Boolean(state.bubbleMagnifier?.value?.enabled));
-    const { src: autoCroppedSrc, pending: autoCropPending } = useReaderAutoCropState(
-        resolvedSrc,
-        Boolean(shouldCropBorders && (shouldLoad || isLoaded)),
-        priority,
-    );
-    const baseSrc = autoCroppedSrc ?? resolvedSrc;
     const isContinuous =
         readingMode === ReadingMode.WEBTOON ||
         readingMode === ReadingMode.CONTINUOUS_VERTICAL ||
         readingMode === ReadingMode.CONTINUOUS_HORIZONTAL;
+    const [isInViewport, setIsInViewport] = useState<boolean>(!isContinuous);
+    const { src: autoCroppedSrc, pending: autoCropPending } = useReaderAutoCropState(
+        resolvedSrc,
+        Boolean(shouldCropBorders && (shouldLoad || isLoaded)),
+        priority,
+        isContinuous ? isInViewport : display,
+    );
+    const baseSrc = autoCroppedSrc ?? resolvedSrc;
 
     const mangaFilter = sanitizeMangaFilter(customFilter.mangaFilter);
     const advancedFilterEnabled = hasActiveAdvancedFilter(mangaFilter);
@@ -92,18 +94,32 @@ export function useReaderPageHost(params: UseReaderPageHostParams) {
     // continuous/webtoon modes (where every page has `display === true`) observe
     // the persistently mounted `<img>` via IntersectionObserver so off-screen pages
     // unpin cleanly and cropCache LRU revokes stale blob: URLs (AT-06).
+    // Pin ONLY the network page URL (resolvedSrc), never local auto-crop blob: URLs.
     useEffect(() => {
-        if (!display || !resolvedSrc) return undefined;
-        const keys = baseSrc && baseSrc !== resolvedSrc ? [resolvedSrc, baseSrc] : [resolvedSrc];
-        if (isContinuous) {
-            if (!observedElement) return undefined;
-            return attachViewportPinObserver(observedElement, keys, readerPreloadWindow);
+        if (!display || !resolvedSrc || !isPreloadWindowKey(resolvedSrc)) {
+            setIsInViewport(false);
+            return undefined;
         }
+        const keys = [resolvedSrc];
+        if (isContinuous) {
+            if (!observedElement) {
+                setIsInViewport(false);
+                return undefined;
+            }
+            return attachViewportPinObserver(
+                observedElement,
+                keys,
+                readerPreloadWindow,
+                undefined,
+                (visible) => setIsInViewport(visible),
+            );
+        }
+        setIsInViewport(true);
         for (const key of keys) readerPreloadWindow.pinPage(key);
         return () => {
             for (const key of keys) readerPreloadWindow.unpinPage(key);
         };
-    }, [isContinuous, display, observedElement, resolvedSrc, baseSrc]);
+    }, [isContinuous, display, observedElement, resolvedSrc]);
 
     const viewport = useReaderFilterViewport();
     const safeAreaOffsets = useMemo(

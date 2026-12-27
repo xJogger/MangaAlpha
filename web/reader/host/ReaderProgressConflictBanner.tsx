@@ -45,14 +45,14 @@ export const ReaderProgressConflictBanner: React.FC = () => {
     const trackedBookRef = useRef<string>('');
     const trackedChapterIdRef = useRef<number | null>(null);
     const lastObservedPageRef = useRef<number>(-1);
-    const suppressNextPageTurnRef = useRef<boolean>(false);
+    const pendingJumpTargetPageRef = useRef<number | null>(null);
 
     if (!controllerRef.current) {
         controllerRef.current = new ProgressConflictController({
             onChange: (next) => setConflictState(next),
-            onRemoteBaselineSync: (remoteUpdatedAt, targetBookId) => {
+            onRemoteBaselineSync: (remoteUpdatedAt, targetBookId, snapshot) => {
                 if (!KomgaHostBridge.isIncognito()) {
-                    KomgaHostBridge.syncProgressClock(remoteUpdatedAt, targetBookId);
+                    KomgaHostBridge.syncProgressClock(remoteUpdatedAt, targetBookId, snapshot);
                 }
             },
         });
@@ -67,6 +67,7 @@ export const ReaderProgressConflictBanner: React.FC = () => {
             trackedBookRef.current = '';
             trackedChapterIdRef.current = null;
             lastObservedPageRef.current = -1;
+            pendingJumpTargetPageRef.current = null;
             controller.dismiss({ syncBaseline: false });
             return undefined;
         }
@@ -75,6 +76,7 @@ export const ReaderProgressConflictBanner: React.FC = () => {
                 trackedBookRef.current = '';
                 trackedChapterIdRef.current = null;
                 lastObservedPageRef.current = -1;
+                pendingJumpTargetPageRef.current = null;
                 controller.dismiss({ syncBaseline: false });
             }
             return undefined;
@@ -85,6 +87,7 @@ export const ReaderProgressConflictBanner: React.FC = () => {
         trackedChapterIdRef.current = chapterId;
         const initialPage = Math.max(1, (currentPageIndex ?? 0) + 1);
         lastObservedPageRef.current = initialPage;
+        pendingJumpTargetPageRef.current = null;
         const localUpdatedAt = KomgaHostBridge.getBookProgressTimestamp(bookId);
 
         // Zero-wait local open: lock initialPage only after isCurrentChapterReady
@@ -112,13 +115,17 @@ export const ReaderProgressConflictBanner: React.FC = () => {
         const nextPage = Math.max(1, (currentPageIndex ?? 0) + 1);
         if (lastObservedPageRef.current === -1) {
             lastObservedPageRef.current = nextPage;
+            pendingJumpTargetPageRef.current = null;
             return;
         }
         if (nextPage === lastObservedPageRef.current) return;
         lastObservedPageRef.current = nextPage;
-        if (suppressNextPageTurnRef.current) {
-            suppressNextPageTurnRef.current = false;
-            return;
+        if (pendingJumpTargetPageRef.current !== null) {
+            const expectedTarget = pendingJumpTargetPageRef.current;
+            pendingJumpTargetPageRef.current = null;
+            if (nextPage === expectedTarget) {
+                return;
+            }
         }
         controllerRef.current?.onLocalPageTurn(nextPage);
     }, [bookId, chapterId, isCurrentChapterReady, currentPageIndex]);
@@ -135,10 +142,17 @@ export const ReaderProgressConflictBanner: React.FC = () => {
             e.stopPropagation();
             const accepted = controllerRef.current?.acceptJump();
             if (!accepted) return;
-            KomgaHostBridge.syncProgressClock(accepted.remoteUpdatedAt, accepted.bookId);
+            if (!KomgaHostBridge.isIncognito()) {
+                KomgaHostBridge.syncProgressClock(accepted.remoteUpdatedAt, accepted.bookId, {
+                    page: accepted.remotePage,
+                    completed: accepted.remoteCompleted,
+                });
+            }
             const targetIndex = Math.max(0, accepted.remotePage - 1);
-            suppressNextPageTurnRef.current = true;
-            lastObservedPageRef.current = accepted.remotePage;
+            // Keep lastObservedPageRef at the pre-jump page so landing on remotePage
+            // consumes pendingJumpTargetPageRef cleanly without swallowing the next manual turn.
+            pendingJumpTargetPageRef.current =
+                lastObservedPageRef.current === accepted.remotePage ? null : accepted.remotePage;
             if (chapterId !== undefined) {
                 KomgaHostBridge.setLivePage(chapterId, targetIndex);
             }
