@@ -29,3 +29,10 @@
 ## 关键守卫单测
 
 - `OriginWebRequestsTest`、`ReaderPageStoreHttpDeduplicationTest`、`NativeReaderLifecycleTest`、`ReaderProgressTest`、`ReaderReturnScriptTest`、`TlsAndTofuTrustManagerTest`、`EinkRefreshHelperTest`、`EinkDeviceProbeTest`、`EinkPlatformCookieStoreTest`
+
+## 明确不做边界与编码红线
+
+- **Deliberately Out of Scope（明确不做）**：严禁实现或提议 `Peek` 无痕试读 / 翻满 N 页才记阅读进度、首页「继续阅读」按活跃时间窗自动隐藏陈年老书、内置重型文字型轻小说阅读器。
+- **先查源码再断言**：断言 AndroidX / Compose / OkHttp / JDK 底层行为前必先查源码，严禁凭记忆臆断。
+- **弹性排版与源头节流**：UI 与双语按钮/图标坚持弹性流式布局，严禁硬钉死像素宽高遮丑；下载/扫库/搜索等高频进度在数据源头节流至 `<= 10 Hz` 且必保首帧与完成帧。
+- **状态收口与可退役兼容**：互斥状态强制用窄枚举替代多布尔变量，禁静默强转或吞异常；单系列局部覆写改回全局默认即物理删键并按 MRU 封顶裁剪；临时兼容层注明 `// BESTBEFORE: <触发条件>`（不做按日历炸断编译的定时炸弹）。

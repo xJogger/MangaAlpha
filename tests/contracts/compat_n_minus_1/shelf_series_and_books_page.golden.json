@@ -1,0 +1,507 @@
+{
+  "contract": "shelf_series_and_books_page",
+  "endpoints": {
+    "libraries": "/api/v1/libraries",
+    "seriesPage": "/api/v1/series",
+    "bookshelfSeriesPage": "/admin/api/bookshelf/series",
+    "seriesBooksPage": "/api/v1/series/{seriesId}/books",
+    "continueReadingBooks": "/api/v1/books?sort=readDate,desc&read_status=IN_PROGRESS"
+  },
+  "strictRequestContract": {
+    "bookshelfSeriesAllowedQueryParams": [
+      "sort",
+      "page",
+      "size",
+      "library_id",
+      "merge_bangumi",
+      "search"
+    ],
+    "allowedSortValues": [
+      "lastModifiedDate,desc",
+      "createdDate,desc",
+      "metadata.titleSort,asc",
+      "bgmRank,asc"
+    ],
+    "continueReadingAllowedQueryParams": [
+      "sort",
+      "read_status",
+      "page",
+      "size",
+      "search"
+    ],
+    "requiredReadHeaders": [
+      "Accept",
+      "X-FK115-UI"
+    ]
+  },
+  "v4_10_baseline": {
+    "libraries": [
+      {
+        "id": "0LIB000000001",
+        "name": "Compat Local Library",
+        "root": "",
+        "unavailable": false,
+        "providerType": "local",
+        "requiresRemoteTrafficPrompt": false,
+        "scanCbx": true,
+        "scanPdf": true,
+        "scanEpub": true
+      },
+      {
+        "id": "0LIB000000002",
+        "name": "Compat Union Library",
+        "root": "",
+        "unavailable": false,
+        "providerType": "union",
+        "requiresRemoteTrafficPrompt": false,
+        "scanCbx": true,
+        "scanPdf": true,
+        "scanEpub": true
+      }
+    ],
+    "seriesPage": {
+      "content": [
+        {
+          "id": "0SER000000001",
+          "libraryId": "0LIB000000001",
+          "name": "Sample Adventure",
+          "url": "",
+          "created": "2026-01-10T08:00:00Z",
+          "lastModified": "2026-06-15T12:30:00Z",
+          "fileLastModified": "2026-06-15T12:00:00Z",
+          "booksCount": 12,
+          "booksReadCount": 4,
+          "booksUnreadCount": 7,
+          "booksInProgressCount": 1,
+          "bgmSubjectId": 10042,
+          "bgmScore": 8.4,
+          "bgmRank": 215,
+          "scrapeStatus": "matched",
+          "scrapeCandidates": [],
+          "coverSource": "bgm",
+          "isNsfw": false,
+          "metadata": {
+            "status": "ONGOING",
+            "statusLock": false,
+            "created": "2026-01-10T08:00:00Z",
+            "lastModified": "2026-06-15T12:30:00Z",
+            "title": "Sample Adventure Complete",
+            "titleLock": false,
+            "titleSort": "Sample Adventure Complete",
+            "titleSortLock": false,
+            "summary": "Synthetic contract series summary.",
+            "summaryLock": false,
+            "readingDirection": "RIGHT_TO_LEFT",
+            "readingDirectionLock": false,
+            "publisher": "Example Press",
+            "publisherLock": false,
+            "ageRating": 13,
+            "ageRatingLock": false,
+            "language": "zh",
+            "languageLock": false,
+            "genres": [
+              "Adventure",
+              "Action"
+            ],
+            "genresLock": false,
+            "tags": [
+              "Weekly"
+            ],
+            "tagsLock": false,
+            "totalBookCount": 12,
+            "totalBookCountLock": false,
+            "sharingLabels": [],
+            "sharingLabelsLock": false,
+            "links": [],
+            "linksLock": false,
+            "alternateTitles": [],
+            "alternateTitlesLock": false,
+            "isNsfw": false,
+            "nsfwLock": false
+          },
+          "booksMetadata": {
+            "authors": [
+              {
+                "name": "Contract Author",
+                "role": "writer"
+              }
+            ],
+            "tags": [],
+            "releaseDate": "2025-05-01",
+            "summary": "",
+            "summaryNumber": "",
+            "created": "2026-01-10T08:00:00Z",
+            "lastModified": "2026-06-15T12:30:00Z"
+          },
+          "deleted": false,
+          "oneshot": false
+        }
+      ],
+      "pageable": {
+        "sort": {
+          "empty": false,
+          "sorted": true,
+          "unsorted": false
+        },
+        "offset": 0,
+        "pageNumber": 0,
+        "pageSize": 20,
+        "paged": true,
+        "unpaged": false
+      },
+      "totalElements": 1,
+      "totalPages": 1,
+      "last": true,
+      "size": 20,
+      "number": 0,
+      "sort": {
+        "empty": false,
+        "sorted": true,
+        "unsorted": false
+      },
+      "numberOfElements": 1,
+      "first": true,
+      "empty": false
+    },
+    "booksPage": {
+      "content": [
+        {
+          "id": "0BOK000000001",
+          "seriesId": "0SER000000001",
+          "seriesTitle": "Sample Adventure Complete",
+          "libraryId": "0LIB000000001",
+          "name": "Vol.01.cbz",
+          "url": "",
+          "number": 1,
+          "created": "2026-01-10T08:00:00Z",
+          "lastModified": "2026-06-15T12:30:00Z",
+          "fileLastModified": "2026-06-15T12:00:00Z",
+          "sizeBytes": 52428800,
+          "size": "50.0 MB",
+          "fileHash": "0123456789abcdef0123456789abcdef01234567",
+          "media": {
+            "status": "READY",
+            "mediaType": "application/zip",
+            "pagesCount": 180,
+            "comment": "",
+            "mediaProfile": "DIVINA",
+            "epubDivinaCompatible": false,
+            "epubIsKepub": false
+          },
+          "metadata": {
+            "title": "Volume 01",
+            "titleLock": false,
+            "summary": "First volume summary.",
+            "summaryLock": false,
+            "number": "1",
+            "numberLock": false,
+            "numberSort": 1,
+            "numberSortLock": false,
+            "releaseDate": "2025-05-01",
+            "releaseDateLock": false,
+            "authors": [
+              {
+                "name": "Contract Author",
+                "role": "writer"
+              }
+            ],
+            "authorsLock": false,
+            "tags": [],
+            "tagsLock": false,
+            "isbn": "",
+            "isbnLock": false,
+            "links": [],
+            "linksLock": false,
+            "created": "2026-01-10T08:00:00Z",
+            "lastModified": "2026-06-15T12:30:00Z"
+          },
+          "readProgress": {
+            "completed": false,
+            "page": 42,
+            "readDate": "2026-06-16T10:00:00Z",
+            "created": "2026-06-16T10:00:00Z",
+            "lastModified": "2026-06-16T10:00:00Z",
+            "deviceId": "",
+            "deviceName": ""
+          },
+          "deleted": false,
+          "oneshot": false,
+          "epubLayout": "",
+          "epubModeOverride": "",
+          "readingDirectionHint": "rtl",
+          "fileDownloadUrl": "/api/v1/books/0BOK000000001/file"
+        }
+      ],
+      "pageable": {
+        "sort": {
+          "empty": true,
+          "sorted": false,
+          "unsorted": true
+        },
+        "offset": 0,
+        "pageNumber": 0,
+        "pageSize": 20,
+        "paged": true,
+        "unpaged": false
+      },
+      "totalElements": 1,
+      "totalPages": 1,
+      "last": true,
+      "size": 20,
+      "number": 0,
+      "sort": {
+        "empty": true,
+        "sorted": false,
+        "unsorted": true
+      },
+      "numberOfElements": 1,
+      "first": true,
+      "empty": false
+    },
+    "continueReadingPage": {
+      "content": [
+        {
+          "id": "0BOK000000001",
+          "seriesId": "0SER000000001",
+          "seriesTitle": "Sample Adventure Complete",
+          "libraryId": "0LIB000000001",
+          "name": "Vol.01.cbz",
+          "media": {
+            "status": "READY",
+            "mediaType": "application/zip",
+            "pagesCount": 180,
+            "mediaProfile": "DIVINA"
+          },
+          "metadata": {
+            "title": "Volume 01",
+            "number": "1",
+            "numberSort": 1
+          },
+          "readProgress": {
+            "completed": false,
+            "page": 42,
+            "readDate": "2026-06-16T10:00:00Z",
+            "created": "2026-06-16T10:00:00Z",
+            "lastModified": "2026-06-16T10:00:00Z",
+            "deviceId": "",
+            "deviceName": ""
+          },
+          "epubLayout": "",
+          "fileDownloadUrl": "/api/v1/books/0BOK000000001/file"
+        }
+      ],
+      "totalElements": 1,
+      "totalPages": 1,
+      "number": 0,
+      "size": 10
+    }
+  },
+  "v4_9_legacy_minimal": {
+    "libraries": [
+      {
+        "id": "0LIB000000001",
+        "name": "Legacy Local Library"
+      }
+    ],
+    "seriesPage": {
+      "content": [
+        {
+          "id": "0SER000000001",
+          "libraryId": "0LIB000000001",
+          "name": "Legacy Minimal Series",
+          "booksCount": 3,
+          "metadata": {
+            "status": "ONGOING",
+            "title": "Legacy Minimal Series"
+          }
+        }
+      ],
+      "totalElements": 1,
+      "totalPages": 1,
+      "number": 0,
+      "size": 20
+    },
+    "booksPage": {
+      "content": [
+        {
+          "id": "0BOK000000001",
+          "seriesId": "0SER000000001",
+          "name": "Legacy_Vol01.cbz",
+          "media": {
+            "pagesCount": 96,
+            "mediaProfile": "DIVINA"
+          },
+          "metadata": {
+            "title": "Legacy Vol 01",
+            "number": "1"
+          },
+          "readProgress": null
+        }
+      ],
+      "totalElements": 1,
+      "totalPages": 1,
+      "number": 0,
+      "size": 20
+    },
+    "continueReadingPage": {
+      "content": [
+        {
+          "id": "0BOK000000001",
+          "seriesId": "0SER000000001",
+          "name": "Legacy_Vol01.cbz",
+          "media": {
+            "pagesCount": 96,
+            "mediaProfile": "DIVINA"
+          },
+          "readProgress": {
+            "page": 15,
+            "completed": false
+          }
+        }
+      ],
+      "totalElements": 1,
+      "totalPages": 1,
+      "number": 0,
+      "size": 10
+    }
+  },
+  "v5_future_extended": {
+    "futureSortParam": "futureRank,desc",
+    "libraries": [
+      {
+        "id": "0LIB000000001",
+        "name": "Future Cloud Library",
+        "providerType": "future_cloud_v9",
+        "futureRegion": "mars-east-1",
+        "nestedExtra": {
+          "a": 1
+        }
+      }
+    ],
+    "seriesPage": {
+      "content": [
+        {
+          "id": "0SER000000001",
+          "libraryId": "0LIB000000001",
+          "name": "Future Horizon",
+          "booksCount": 24,
+          "booksReadCount": 10,
+          "booksInProgressCount": 2,
+          "oneshot": false,
+          "futureHighlightScore": 99.7,
+          "experimentalTags": [
+            "hdr-manga",
+            "spatial-panel"
+          ],
+          "nestedExtra": {
+            "a": 1,
+            "rankTier": "S+"
+          },
+          "metadata": {
+            "status": "FUTURE_STATE_99",
+            "title": "Future Horizon Definitive",
+            "summary": "Future series with unknown metadata keys and enums.",
+            "readingDirection": "SCROLL_3D_FUTURE",
+            "readingDirectionLock": false,
+            "futureEditorialBadge": "picks-2029",
+            "nestedExtra": {
+              "a": 1
+            }
+          }
+        }
+      ],
+      "totalElements": 1,
+      "totalPages": 1,
+      "number": 0,
+      "size": 20,
+      "futureHighlightScore": 98.5,
+      "experimentalTags": [
+        "v5-envelope"
+      ],
+      "nestedExtra": {
+        "a": 1
+      }
+    },
+    "booksPage": {
+      "content": [
+        {
+          "id": "0BOK000000001",
+          "seriesId": "0SER000000001",
+          "seriesTitle": "Future Horizon Definitive",
+          "libraryId": "0LIB000000001",
+          "name": "Future_Vol01.cbz",
+          "sizeBytes": 104857600,
+          "futureHighlightScore": 88.2,
+          "experimentalTags": [
+            "16bit-gray"
+          ],
+          "nestedExtra": {
+            "a": 1
+          },
+          "media": {
+            "status": "READY",
+            "mediaType": "application/x-future-comic",
+            "pagesCount": 210,
+            "mediaProfile": "FUTURE_HOLO",
+            "futureColorSpace": "display-p3"
+          },
+          "metadata": {
+            "title": "Future Volume 01",
+            "number": "1",
+            "numberSort": 1,
+            "futureRevisionTag": "rev-5"
+          },
+          "readProgress": {
+            "completed": false,
+            "page": 77,
+            "lastModified": "2027-02-01T14:22:33.123456789Z",
+            "futureSyncState": "FUTURE_MERGED_V5"
+          },
+          "epubLayout": "",
+          "readingDirectionHint": "SCROLL_3D_FUTURE",
+          "fileDownloadUrl": "/api/v1/books/0BOK000000001/file"
+        }
+      ],
+      "totalElements": 1,
+      "totalPages": 1,
+      "number": 0,
+      "size": 20,
+      "nestedExtra": {
+        "a": 1
+      }
+    },
+    "continueReadingPage": {
+      "content": [
+        {
+          "id": "0BOK000000001",
+          "seriesId": "0SER000000001",
+          "seriesTitle": "Future Horizon Definitive",
+          "name": "Future_Vol01.cbz",
+          "media": {
+            "pagesCount": 210,
+            "mediaProfile": "DIVINA",
+            "futureCodec": "jxl2"
+          },
+          "metadata": {
+            "title": "Future Volume 01",
+            "number": "1"
+          },
+          "readProgress": {
+            "completed": false,
+            "page": 77,
+            "lastModified": "2027-02-01T14:22:33.123456789Z",
+            "futureSyncVersion": 5
+          },
+          "futureHighlightScore": 95.1
+        }
+      ],
+      "totalElements": 1,
+      "totalPages": 1,
+      "number": 0,
+      "size": 10,
+      "experimentalTags": [
+        "continue-v5"
+      ]
+    }
+  }
+}

@@ -6,7 +6,7 @@
 
 ## 五道防线契约闭环（必读）
 
-1. **改前必查不变量**：修改任意子系统前，**必须**先查阅总纲 [docs/INVARIANTS.md](docs/INVARIANTS.md)、对应 `docs/invariants/` B 树活页故障域分册（`01-shelf-http-and-auth.md`、`02-sqlite-tx-and-multi-db-schemas.md`、`03-union-archive-and-watch.md`、`04-kobo-feedback-and-ops.md`、`05-scrape-cjk-extmeta-and-netguard.md`、`06-webui-eink-and-android-shell.md`、`07-bubble-ai-and-filters.md`），以及当前目录的就近 `AGENTS.md`（`internal/database/AGENTS.md`、`internal/httpserver/AGENTS.md`、`internal/bangumi/AGENTS.md`、`internal/extmeta/AGENTS.md`、`web/reader/AGENTS.md`、`android/AGENTS.md`、`android/app/src/main/jni/AGENTS.md`、`scripts/AGENTS.md`）。
+1. **改前必查不变量**：修改任意子系统前，**必须**先查阅总纲 [docs/INVARIANTS.md](docs/INVARIANTS.md)、对应 `docs/invariants/` B 树活页故障域分册（`01-shelf-http-and-auth.md`、`02-sqlite-tx-and-multi-db-schemas.md`、`03-union-archive-and-watch.md`、`04-kobo-feedback-and-ops.md`、`05-scrape-cjk-extmeta-and-netguard.md`、`06-webui-eink-and-android-shell.md`、`07-bubble-ai-and-filters.md`），以及当前目录的就近 `AGENTS.md`（`internal/database/AGENTS.md`、`internal/httpserver/AGENTS.md`、`internal/httpserver/static/ui/AGENTS.md`、`internal/bangumi/AGENTS.md`、`internal/extmeta/AGENTS.md`、`web/reader/AGENTS.md`、`android/AGENTS.md`、`android/app/src/main/jni/AGENTS.md`、`scripts/AGENTS.md`）。
 2. **新增隐藏假设与高危注释双向挂牌**：若改动引入新的隐藏假设（缓存键格式、触发器列集合、只读路径懒写回、连接池并发预算、联合库属性传播、全局锁序、跨层事件或桥接钩子），**必须在同一提交**原地演进对应 `docs/invariants/*.md` B 树活页分册（总纲 `<= 24 KB`、单册 `<= 40 KB` 超限按 `05a`/`05b` 裂变、单节 `<= 8.5 KB`、标题严禁版本号与临时波次/评审代号），并在生产源码对应高危避坑注释块挂载 `// INVARIANT(§X.Y)`（多节逗号分隔，受 `TestInvariantSourceCommentAnchorsGate` 双向强校验），同时补齐可执行门禁单测（Go 门禁见 `internal/httpserver/invariants_gate_test.go`，前端门禁见 `scripts/invariants-gate.test.cjs`）。
 3. **跨层回归验证**：涉及阅读器、详情页、电纸书、手势或 Kobo 的改动，除单元测试外须在本地或 `Extended Verification` 工作流验证 `web/reader/*.e2e.py` 全套 5 项 Playwright 端到端用例；涉及 `android/`、`mobile/` 或 `android/app/src/main/jni/` 的改动，除 JVM/Robolectric 单测外须在真实 Android 运行时/模拟器通过 `bash scripts/verify-android-emu-smoke.sh` 验证装包与渲染。
 4. **非叙事源码注释纪律**：源码注释只写函数契约、锁前提、不变量边界与 `// INVARIANT(§X.Y)`（历史兼容桩使用 `// BESTBEFORE(vX.Y.Z): <清理条件>`），**严禁**写“之前这里…/现在改成了…/v4.x 修复了…”等叙事历史。
@@ -38,6 +38,24 @@
 - **响应缓存边界**：受保护页图仅在 `?u=<userId>` 匹配的非 `/raw` 请求启用浏览器私有缓存；裸页图、`/raw`、占位回退图与 `u` 不匹配请求必须 `Cache-Control: private, no-store`；未登录态与公开接口不得暴露版本号或代号（详见 `SECURITY.md`）。
 - **前端样式与轮询**：全部颜色走 `static/ui/app.css` 双主题 CSS 变量，复用既有组件，不引入外部 UI 库/CDN，保证桌面与 `360px ~ 390px` 竖屏双主题无横向溢出；空闲状态严禁无条件轮询。
 
+## Deliberately Out of Scope（明确不做边界）
+
+以下特性经维护者明确否决，**严禁**私自实现、镀金或反复提议：
+- **延迟记进度与 `Peek` 无痕试读**：严禁实现「翻满 N 页才记阅读进度」或 `Peek` 无痕试读按钮，保持现有即读即记机制。
+- **首页「继续阅读」按近期时间窗隐式隐藏老书**：「继续阅读」是完整阅读时间线，严禁按活跃时间窗自动隐藏陈年旧书。
+- **内置重型文字型轻小说阅读器**：严禁投入文字型 EPUB 排版、字体/换肤引擎开发，保持漫画与图集阅读器核心定位。
+
+## AI 编码 8 条硬禁令
+
+1. **反胶布补丁**：终态架构纯度优先于最小 diff；发现结构缺陷须重构抽清，严禁叠加局部特判、补偿布尔开关或 `sleep`（不做无人审核自动重构 PR）。
+2. **严守不做边界**：未获维护者明确批准，严禁实现 `Deliberately Out of Scope` 条目或擅自镀金。
+3. **先查源码再下断言**：断言标准库或第三方库底层行为前必须查阅其真实源码，严禁凭记忆臆断。
+4. **临时兼容层可退役**：所有临时兼容桩必须写明 `// BESTBEFORE: <具体版本或退役触发条件>`，严禁做成按日历自动炸断编译的定时炸弹。
+5. **封死隐式逃生舱与多布尔状态**：严禁静默强转、吞异常或业务层裸 `panic`；互斥状态强制用窄枚举替代多布尔变量组合。
+6. **弹性排版禁硬钉像素遮丑**：UI 排版（尤其双语按钮、图标与窄屏组件）严禁硬钉死像素宽高遮丑，坚持弹性流式布局。
+7. **高频进度源头节流**：扫库、下载、搜索、解压等高频进度回调必须在数据源头节流至 `<= 10 Hz`，且必保首帧与完成帧。
+8. **局部覆写归位删键与 MRU 封顶**：单系列或局部覆写设置改回与全局默认一致时立即物理删除该覆写键，并按 MRU 容量封顶裁剪防状态膨胀。
+
 ## 开发与验证命令
 
 ```bash
@@ -66,6 +84,6 @@ CGO_ENABLED=0 go build -o /tmp/perfseed ./cmd/perfseed
 - `internal/oneonefive` / `internal/localfs` / `internal/webdav` / `internal/scanner` / `internal/pipeline`：四类存储源遍历、限速、扫库与流水线。
 - `internal/bangumi`（含就近 `AGENTS.md`）/ `internal/extmeta`（含就近 `AGENTS.md`）/ `internal/cjk` / `internal/netguard`：Bangumi 离线/实时检索与追踪、多源元数据市场/Sidecar、OpenCC/Unicode 繁简折叠与 SSRF 安全下载底座。
 - `internal/thumbnail` / `internal/kobo` / `internal/maintenance` / `internal/diagnostics` / `internal/updater`：封面服务与单飞池、Kobo 同步与纯 Go KePub 转换、维护任务、脱敏诊断与自升级。
-- `internal/httpserver`（含就近 `AGENTS.md`）：鉴权与 CSRF、模块化书架 SPA（`static/ui/src/`）、电纸书静态指引页与算力卸载/探测（`eink*.go`）、管理/Agent/Komga/OPDS/Kobo 接口。
+- `internal/httpserver`（含就近 `AGENTS.md` 及 `static/ui/AGENTS.md`）：鉴权与 CSRF、模块化书架 SPA（`static/ui/src/`）、电纸书静态指引页与算力卸载/探测（`eink*.go`）、管理/Agent/Komga/OPDS/Kobo 接口。
 - `web/reader`（含就近 `AGENTS.md`）：基于 `Suwayomi-WebUI` 的简体中文 `/reader/*` 宿主适配与 5 套 Playwright E2E 脚本。
 - `mobile` + `android`（含就近 `AGENTS.md` 及 `android/app/src/main/jni/AGENTS.md`）：官方 Android 客户端（远端/本机 `gomobile` 双模式、SAF、WebView 代理、Mihon Compose 原生阅读器与零 STL C++17 气泡/滤镜内核）。

@@ -1,0 +1,79 @@
+{
+  "contractVersion": "v1.0",
+  "schemaVersion": "1.0",
+  "frozenFromBaseline": "v4.10.0",
+  "policy": {
+    "responses": "tolerant_decode",
+    "requests": "strict_emit"
+  },
+  "requiredFields": {
+    "book_manifest.golden.json": [
+      "endpoints.pages",
+      "endpoints.manifest",
+      "v4_10_baseline.pages",
+      "v4_10_baseline.manifest.readingOrder",
+      "v4_9_legacy_minimal.pages",
+      "v4_9_legacy_minimal.manifest.readingOrder",
+      "v5_future_extended.pages",
+      "v5_future_extended.manifest.readingOrder"
+    ],
+    "eink_offload_rev2.golden.json": [
+      "endpoints.authStatus",
+      "strictRequestContract.forbiddenQueryParamsWhenOffloadActive",
+      "strictRequestContract.requiredQueryParamsWhenOffloadActive",
+      "v4_10_baseline.authStatus.capabilities.eink_offload_v1.pipeline_rev",
+      "v4_10_baseline.fallbackHeaders.X-MA-Offload-Fallback",
+      "v4_9_legacy_rev1.authStatus.capabilities.eink_offload_v1.version",
+      "v5_future_rev3_extended.authStatus.capabilities.eink_offload_v1.pipeline_rev",
+      "v5_future_rev3_extended.futureConfigJson.preset"
+    ],
+    "kobo_sync.golden.json": [
+      "endpoints.librarySync",
+      "endpoints.readingState",
+      "v4_10_baseline.syncEntries",
+      "v4_10_baseline.stateUpdateRequest.ReadingStates",
+      "v4_9_legacy_minimal.syncEntries",
+      "v5_future_extended.syncEntries"
+    ],
+    "read_progress.golden.json": [
+      "endpoints.patchReadProgress",
+      "endpoints.beaconReadProgress",
+      "headers.orderHeader",
+      "headers.orderPattern",
+      "strictRequestContract.patchReadProgress.allowedBodyFields",
+      "strictRequestContract.beaconReadProgress.allowedBodyFields",
+      "v4_10_baseline.progress.page",
+      "v4_9_legacy_minimal.progress.page",
+      "v5_future_extended.progress.page"
+    ],
+    "remotemount_snapshot.golden.json": [
+      "endpoints.libraries",
+      "endpoints.snapshot",
+      "endpoints.bookPages",
+      "strictRequestContract.mountChainHeader",
+      "v4_10_baseline.libraries.libraries",
+      "v4_10_baseline.snapshot.series",
+      "v4_9_legacy_minimal.snapshot.series",
+      "v5_future_extended.snapshot.series"
+    ],
+    "shelf_series_and_books_page.golden.json": [
+      "endpoints.seriesPage",
+      "endpoints.seriesBooksPage",
+      "strictRequestContract.allowedSortValues",
+      "v4_10_baseline.seriesPage.content",
+      "v4_10_baseline.booksPage.content",
+      "v4_9_legacy_minimal.seriesPage.content",
+      "v4_9_legacy_minimal.booksPage.content",
+      "v5_future_extended.seriesPage.content",
+      "v5_future_extended.booksPage.content"
+    ]
+  },
+  "files": {
+    "book_manifest.golden.json": "f00fa78ce381ee67cd17059df2507f9c1e06a69a064742100aebfb093cd5a5fc",
+    "eink_offload_rev2.golden.json": "ab34448f3998b83480a9794ab802321d53aab021ba3e6a882427ab0922013398",
+    "kobo_sync.golden.json": "fd1ac1bd2af6fe9db2e18db5ad71fda8d9a91e0b568517317853d9a4905e08cb",
+    "read_progress.golden.json": "1d0c4f31a8b4c43d566fffa82899082708985b3d73b3a9e4d354049744ab8787",
+    "remotemount_snapshot.golden.json": "1d61964f3b4128d026f605291eae2a0fa26b7ff78d7e8b089562ab91c187c6b7",
+    "shelf_series_and_books_page.golden.json": "4b426fbc1d46eaa9205e1a7eda480a695610e44772c4744148b3504db803cee4"
+  }
+}

@@ -1,0 +1,404 @@
+{
+  "contract": "remotemount_snapshot",
+  "endpoints": {
+    "libraries": "/api/v1/mount/libraries",
+    "snapshot": "/api/v1/mount/libraries/{libraryId}/snapshot",
+    "events": "/api/v1/mount/libraries/{libraryId}/events",
+    "bookPages": "/api/v1/books/{bookId}/pages",
+    "bookManifest": "/api/v1/books/{bookId}/manifest"
+  },
+  "strictRequestContract": {
+    "mountChainHeader": "X-MA-Mount-Chain",
+    "instanceIdResponseHeader": "X-MA-Instance-ID",
+    "allowedAuthHeaders": [
+      "X-API-Key",
+      "Authorization"
+    ],
+    "requiredControlHeaders": [
+      "Accept",
+      "X-MA-Mount-Chain"
+    ],
+    "snapshotAllowedQueryParams": [
+      "cursor",
+      "limit"
+    ],
+    "librariesAllowedQueryParams": [],
+    "bookPagesAllowedQueryParams": []
+  },
+  "v4_10_baseline": {
+    "instanceId": "11111111-2222-4333-8444-555555555555",
+    "libraries": {
+      "instanceId": "11111111-2222-4333-8444-555555555555",
+      "libraries": [
+        {
+          "id": "0MLIB00000001",
+          "name": "Upstream Local Archive",
+          "providerType": "local",
+          "seriesCount": 2,
+          "bookCount": 3,
+          "catalogRevision": 108
+        }
+      ]
+    },
+    "snapshot": {
+      "instanceId": "11111111-2222-4333-8444-555555555555",
+      "libraryId": "0MLIB00000001",
+      "libraryName": "Upstream Local Archive",
+      "cursor": "rev:108",
+      "nextCursor": "",
+      "catalogRevision": 108,
+      "fullSnapshot": true,
+      "cursorReset": false,
+      "unchanged": false,
+      "hasMore": false,
+      "series": [
+        {
+          "id": "0MSER00000001",
+          "name": "Starlight Chronicles",
+          "relativePath": "Upstream Local Archive/Starlight Chronicles",
+          "oneShot": false,
+          "coverRevision": "a1b2c3d4e5f60708",
+          "updatedAt": "2026-06-15T12:30:00Z",
+          "metadata": {
+            "title": "Starlight Chronicles",
+            "summary": "Synthetic remote mount series.",
+            "status": "ONGOING",
+            "publisher": "Example Books",
+            "language": "ja",
+            "ageRating": 12,
+            "isNsfw": false,
+            "bgmSubjectId": 20088,
+            "genres": [
+              "Sci-Fi",
+              "Adventure"
+            ],
+            "tags": [
+              "Space"
+            ],
+            "authors": [
+              {
+                "name": "Contract Creator",
+                "role": "writer"
+              }
+            ]
+          },
+          "books": [
+            {
+              "id": "0MBOK00000001",
+              "name": "Vol.01.cbz",
+              "title": "Vol.01",
+              "size": 31457280,
+              "sha1": "abcdef0123456789abcdef0123456789abcdef01",
+              "numberSort": 1,
+              "pageCount": 144,
+              "fileCreatedAt": "2026-01-10T08:00:00Z",
+              "fileModifiedAt": "2026-06-15T12:00:00Z",
+              "updatedAt": "2026-06-15T12:30:00Z",
+              "readingDirHint": "rtl"
+            }
+          ]
+        }
+      ],
+      "deletedSeriesIds": []
+    },
+    "bookPages": [
+      {
+        "number": 1,
+        "fileName": "001.png",
+        "mediaType": "image/png",
+        "width": 1280,
+        "height": 1920,
+        "sizeBytes": 300000,
+        "size": "293.0 KB"
+      },
+      {
+        "number": 2,
+        "fileName": "002.jpg",
+        "mediaType": "image/jpeg",
+        "width": 1280,
+        "height": 1920,
+        "sizeBytes": 260000,
+        "size": "253.9 KB"
+      }
+    ],
+    "sseEvents": [
+      {
+        "event": "LibraryChanged",
+        "data": {
+          "libraryId": "0MLIB00000001",
+          "catalogRevision": 109
+        }
+      },
+      {
+        "event": "MetadataChanged",
+        "data": {
+          "libraryId": "0MLIB00000001",
+          "seriesId": "0MSER00000001",
+          "catalogRevision": 110
+        }
+      }
+    ],
+    "errorEnvelopes": {
+      "cycle": {
+        "status": 400,
+        "body": {
+          "code": "REMOTE_MOUNT_CYCLE_DETECTED",
+          "error": "REMOTE_MOUNT_CYCLE_DETECTED",
+          "message": "Mount chain cycle detected."
+        }
+      },
+      "selfLoop": {
+        "status": 400,
+        "body": {
+          "code": "REMOTE_SELF_MOUNT_LOOP",
+          "error": "REMOTE_SELF_MOUNT_LOOP",
+          "message": "Self-mount loop detected."
+        }
+      },
+      "passwordRequired": {
+        "status": 423,
+        "body": {
+          "code": "ARCHIVE_PASSWORD_REQUIRED",
+          "error": "ARCHIVE_PASSWORD_REQUIRED",
+          "message": "Archive password required."
+        }
+      },
+      "passwordInvalid": {
+        "status": 422,
+        "body": {
+          "code": "ARCHIVE_PASSWORD_INVALID",
+          "error": "ARCHIVE_PASSWORD_INVALID",
+          "message": "Archive password invalid."
+        }
+      },
+      "epubUnsupported": {
+        "status": 422,
+        "body": {
+          "code": "EPUB_DRM_UNSUPPORTED",
+          "error": "EPUB_DRM_UNSUPPORTED",
+          "message": "DRM EPUB unsupported."
+        }
+      }
+    }
+  },
+  "v4_9_legacy_minimal": {
+    "instanceId": "11111111-2222-4333-8444-555555555555",
+    "libraries": {
+      "instanceId": "11111111-2222-4333-8444-555555555555",
+      "libraries": [
+        {
+          "id": "0MLIB00000001",
+          "name": "Legacy Upstream"
+        }
+      ]
+    },
+    "snapshot": {
+      "instanceId": "11111111-2222-4333-8444-555555555555",
+      "libraryId": "0MLIB00000001",
+      "cursor": "rev:12",
+      "fullSnapshot": true,
+      "unchanged": false,
+      "hasMore": false,
+      "series": [
+        {
+          "id": "0MSER00000001",
+          "name": "Legacy Remote Series",
+          "books": [
+            {
+              "id": "0MBOK00000001",
+              "name": "Vol01.cbz",
+              "size": 1024000,
+              "numberSort": 1
+            }
+          ]
+        }
+      ]
+    },
+    "bookPages": [
+      {
+        "number": 1,
+        "fileName": "page01.webp"
+      }
+    ],
+    "sseEvents": [
+      {
+        "event": "SeriesChanged",
+        "data": {
+          "libraryId": "0MLIB00000001",
+          "seriesId": "0MSER00000001"
+        }
+      }
+    ],
+    "errorEnvelopes": {
+      "cycle": {
+        "status": 400,
+        "body": {
+          "error": "REMOTE_MOUNT_CYCLE_DETECTED"
+        }
+      },
+      "passwordRequired": {
+        "status": 423,
+        "body": {
+          "error": "ARCHIVE_PASSWORD_REQUIRED"
+        }
+      }
+    }
+  },
+  "v5_future_extended": {
+    "instanceId": "11111111-2222-4333-8444-555555555555",
+    "libraries": {
+      "instanceId": "11111111-2222-4333-8444-555555555555",
+      "futureProtocolVersion": 5,
+      "nestedExtra": {
+        "federatedCluster": true
+      },
+      "libraries": [
+        {
+          "id": "0MLIB00000001",
+          "name": "Future Federated Archive",
+          "providerType": "future_cloud_v9",
+          "seriesCount": 5,
+          "bookCount": 18,
+          "catalogRevision": 9001,
+          "futureCapabilities": [
+            "delta-zstd",
+            "jxl-stream"
+          ],
+          "nestedExtra": {
+            "a": 1
+          }
+        }
+      ]
+    },
+    "snapshot": {
+      "instanceId": "11111111-2222-4333-8444-555555555555",
+      "libraryId": "0MLIB00000001",
+      "libraryName": "Future Federated Archive",
+      "cursor": "rev:9001",
+      "nextCursor": "",
+      "catalogRevision": 9001,
+      "fullSnapshot": true,
+      "cursorReset": false,
+      "unchanged": false,
+      "hasMore": false,
+      "futureSnapshotDigest": "sha256-future",
+      "nestedExtra": {
+        "compression": "zstd"
+      },
+      "series": [
+        {
+          "id": "0MSER00000001",
+          "name": "Starlight Chronicles V5",
+          "relativePath": "Future Federated Archive/Starlight Chronicles V5",
+          "oneShot": false,
+          "coverRevision": "f0e1d2c3b4a59687",
+          "updatedAt": "2027-02-01T14:22:33Z",
+          "futureSeriesTier": "featured",
+          "nestedExtra": {
+            "a": 1
+          },
+          "metadata": {
+            "title": "Starlight Chronicles V5",
+            "summary": "Future remote mount series with unknown fields and enums.",
+            "status": "FUTURE_HIATUS_99",
+            "publisher": "Example Books",
+            "language": "ja",
+            "ageRating": 15,
+            "isNsfw": false,
+            "bgmSubjectId": 20088,
+            "genres": [
+              "Sci-Fi"
+            ],
+            "tags": [
+              "HDR"
+            ],
+            "authors": [
+              {
+                "name": "Contract Creator",
+                "role": "writer",
+                "futureContributorId": "auth-999"
+              }
+            ],
+            "readingDirection": "DIAGONAL_FUTURE",
+            "futureQualityScore": 9.9,
+            "nestedExtra": {
+              "a": 1
+            }
+          },
+          "books": [
+            {
+              "id": "0MBOK00000001",
+              "name": "Vol.01.cbz",
+              "title": "Vol.01 Future",
+              "size": 62914560,
+              "sha1": "0123456789abcdef0123456789abcdef01234567",
+              "numberSort": 1,
+              "pageCount": 160,
+              "fileCreatedAt": "2027-01-01T00:00:00Z",
+              "fileModifiedAt": "2027-02-01T14:00:00Z",
+              "updatedAt": "2027-02-01T14:22:33Z",
+              "readingDirHint": "DIAGONAL_FUTURE",
+              "futureArchiveFormat": "CBX_FUTURE",
+              "nestedExtra": {
+                "pagesCompressed": true
+              }
+            }
+          ]
+        }
+      ],
+      "deletedSeriesIds": [
+        "0MSER00000099"
+      ]
+    },
+    "bookPages": [
+      {
+        "number": 1,
+        "fileName": "001.jxl",
+        "mediaType": "image/future-jxl2",
+        "width": 1600,
+        "height": 2400,
+        "sizeBytes": 450000,
+        "futureTileHint": "quadtree",
+        "nestedExtra": {
+          "hdr": true
+        }
+      }
+    ],
+    "sseEvents": [
+      {
+        "event": "FutureSeriesPinned",
+        "data": {
+          "libraryId": "0MLIB00000001",
+          "seriesId": "0MSER00000001",
+          "catalogRevision": 9002,
+          "futurePayload": {
+            "priority": 1
+          }
+        }
+      }
+    ],
+    "errorEnvelopes": {
+      "cycle": {
+        "status": 400,
+        "body": {
+          "code": "REMOTE_MOUNT_CYCLE_DETECTED",
+          "error": "REMOTE_MOUNT_CYCLE_DETECTED",
+          "message": "Mount chain cycle detected.",
+          "futureTraceId": "trace-future-001",
+          "nestedExtra": {
+            "hop": 4
+          }
+        }
+      },
+      "epubReflow": {
+        "status": 422,
+        "body": {
+          "code": "EPUB_REFLOW_UNSUPPORTED",
+          "error": "EPUB_REFLOW_UNSUPPORTED",
+          "message": "Reflow EPUB unsupported.",
+          "futureHint": "download-original"
+        }
+      }
+    }
+  }
+}

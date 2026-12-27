@@ -1,0 +1,147 @@
+{
+  "contract": "book_manifest",
+  "endpoints": {
+    "pages": "/api/v1/books/{bookId}/pages",
+    "manifest": "/api/v1/books/{bookId}/manifest"
+  },
+  "v4_10_baseline": {
+    "headers": {
+      "X-FK115-Reading-Direction": "rtl"
+    },
+    "pages": [
+      {
+        "number": 1,
+        "fileName": "001.png",
+        "mediaType": "image/png",
+        "width": 1200,
+        "height": 1800,
+        "sizeBytes": 412890,
+        "size": "403.2 KB"
+      },
+      {
+        "number": 2,
+        "fileName": "002.jpg",
+        "mediaType": "image/jpeg",
+        "width": 1200,
+        "height": 1800,
+        "sizeBytes": 358400,
+        "size": "350.0 KB"
+      }
+    ],
+    "manifest": {
+      "metadata": {
+        "title": "Volume 01",
+        "readingProgression": "rtl"
+      },
+      "readingOrder": [
+        {
+          "href": "/api/v1/books/0BOK000000001/pages/1",
+          "type": "image/png",
+          "title": "001.png",
+          "width": 1200,
+          "height": 1800
+        },
+        {
+          "href": "/api/v1/books/0BOK000000001/pages/2",
+          "type": "image/jpeg",
+          "title": "002.jpg",
+          "width": 1200,
+          "height": 1800
+        }
+      ]
+    }
+  },
+  "v4_9_legacy_minimal": {
+    "headers": {},
+    "pages": [
+      {
+        "number": 1,
+        "fileName": "001.webp"
+      },
+      {
+        "number": 2,
+        "fileName": "002.jpg",
+        "width": null,
+        "height": null
+      }
+    ],
+    "manifest": {
+      "readingOrder": [
+        {
+          "href": "/api/v1/books/0BOK000000001/pages/001.webp"
+        },
+        {
+          "href": "/api/v1/books/0BOK000000001/pages/002.jpg"
+        }
+      ]
+    }
+  },
+  "v5_future_extended": {
+    "headers": {
+      "X-FK115-Reading-Direction": "SCROLL_3D_FUTURE",
+      "X-MA-Future-Manifest-Rev": "5"
+    },
+    "pages": [
+      {
+        "number": 1,
+        "fileName": "001.jxl",
+        "mediaType": "image/future-jxl2",
+        "format": "FORMAT_FUTURE_3D",
+        "width": 1600,
+        "height": 2400,
+        "sizeBytes": 512000,
+        "size": "500.0 KB",
+        "futureColorProfile": "display-p3-hdr",
+        "aiPanelCount": 6,
+        "nestedExtra": {
+          "layer": 2,
+          "hasTextOverlay": true
+        }
+      },
+      {
+        "number": 2,
+        "fileName": "002.png",
+        "mediaType": "image/png",
+        "format": "FORMAT_FUTURE_3D",
+        "width": 1600,
+        "height": 2400,
+        "sizeBytes": 490000,
+        "size": "478.5 KB",
+        "futureColorProfile": "srgb",
+        "aiPanelCount": 5
+      }
+    ],
+    "manifest": {
+      "metadata": {
+        "title": "Future Volume 01",
+        "readingProgression": "SCROLL_3D_FUTURE",
+        "futureSchema": "rwpm-v3"
+      },
+      "futureTopLevelHint": "prefetch-all",
+      "nestedExtra": {
+        "a": 1
+      },
+      "readingOrder": [
+        {
+          "href": "/api/v1/books/0BOK000000001/pages/1",
+          "type": "image/future-jxl2",
+          "title": "001.jxl",
+          "width": 1600,
+          "height": 2400,
+          "futureFormat": "FORMAT_FUTURE_3D",
+          "nestedExtra": {
+            "hdr": true
+          }
+        },
+        {
+          "href": "/api/v1/books/0BOK000000001/pages/2",
+          "type": "image/png",
+          "title": "002.png",
+          "width": 1600,
+          "height": 2400,
+          "futureFormat": "FORMAT_FUTURE_3D"
+        }
+      ]
+    }
+  }
+}
