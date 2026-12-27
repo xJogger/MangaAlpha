@@ -309,3 +309,13 @@ func decryptZIPEntryPayload(ciphertext []byte, entry PageEntry, password string)
 func isArchivePasswordError(err error) bool {
 	return errors.Is(err, ErrArchivePasswordRequired) || errors.Is(err, ErrArchivePasswordInvalid)
 }
+
+func archivePasswordExhaustedError(hasExplicit, hasDirect bool) error {
+	if hasExplicit {
+		return ErrArchivePasswordInvalid
+	}
+	if hasDirect {
+		return ErrArchivePasswordBindingInvalid
+	}
+	return ErrArchivePasswordRequired
+}

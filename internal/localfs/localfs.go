@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -61,7 +62,7 @@ func CleanRoot(raw string) (string, error) {
 
 func ResolveSafePath(rootPath, relSlash string) (string, error) {
 	rootClean := filepath.Clean(rootPath)
-	relSlash = strings.TrimSpace(strings.ReplaceAll(relSlash, "\\", "/"))
+	relSlash = strings.ReplaceAll(relSlash, "\\", "/")
 	if relSlash == "" || relSlash == "." || relSlash == "/" {
 		return rootClean, nil
 	}
@@ -109,7 +110,7 @@ func ListDirectory(rootPath, relDir string) ([]Entry, error) {
 			info, err = os.Stat(fullPath)
 		}
 		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
+			if isSkippableEntryStatError(err) {
 				continue
 			}
 			return nil, fmt.Errorf("stat %s: %w", name, err)
@@ -207,6 +208,17 @@ func listWindowsDrives() []BrowserFolder {
 // __MACOSX, etc.) that must be skipped during scanning and filesystem watching. INVARIANT(§2.6, §5.1)
 func IsIgnoredSystemName(name string) bool {
 	return isIgnoredSystemName(name)
+}
+
+func isSkippableEntryStatError(err error) bool {
+	if errors.Is(err, fs.ErrNotExist) ||
+		errors.Is(err, fs.ErrPermission) ||
+		errors.Is(err, syscall.ELOOP) ||
+		errors.Is(err, syscall.ENOTDIR) {
+		return true
+	}
+	const winErrCantResolveFilename = syscall.Errno(1921)
+	return runtime.GOOS == "windows" && errors.Is(err, winErrCantResolveFilename)
 }
 
 func isIgnoredSystemName(name string) bool {

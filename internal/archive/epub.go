@@ -1228,6 +1228,13 @@ func readEntriesCoalesced(
 	return docs, err
 }
 
+func epubEntryExceedsBudget(f *zip.File, maxPerEntry int64, totalUncomp, totalComp, maxTotalUncomp, maxTotalComp uint64) bool {
+	if f.UncompressedSize64 > uint64(maxPerEntry) || f.CompressedSize64 > uint64(maxPerEntry)*2+1024 {
+		return true
+	}
+	return totalUncomp+f.UncompressedSize64 > maxTotalUncomp || totalComp+f.CompressedSize64 > maxTotalComp
+}
+
 func readEntriesCoalescedOptional(
 	dir epubDirectory,
 	readerAt io.ReaderAt,
@@ -1249,7 +1256,8 @@ func readEntriesCoalescedOptional(
 	}
 	seen := make(map[int]struct{}, len(required)+len(optional))
 	reqs := make([]reqEntry, 0, len(required)+len(optional))
-	var totalUncomp uint64
+	var totalUncomp, totalComp uint64
+	maxTotalComp := uint64(maxTotalBytes)*2 + 4096
 	canCoalesce := len(dir.localHeaderOffsets) == len(dir.reader.File)
 
 	appendIndices := func(indices []int, isOptional bool) error {
@@ -1270,13 +1278,7 @@ func readEntriesCoalescedOptional(
 			if isOptional && f.Method != zip.Store && f.Method != zip.Deflate {
 				continue
 			}
-			if f.UncompressedSize64 > uint64(maxPerEntry) || f.CompressedSize64 > uint64(maxPerEntry)*2+1024 {
-				if isOptional {
-					continue
-				}
-				return ErrPageTooLarge
-			}
-			if totalUncomp+f.UncompressedSize64 > uint64(maxTotalBytes) {
+			if epubEntryExceedsBudget(f, maxPerEntry, totalUncomp, totalComp, uint64(maxTotalBytes), maxTotalComp) {
 				if isOptional {
 					continue
 				}
@@ -1303,6 +1305,7 @@ func readEntriesCoalescedOptional(
 			}
 			seen[idx] = struct{}{}
 			totalUncomp += f.UncompressedSize64
+			totalComp += f.CompressedSize64
 			reqs = append(reqs, reqEntry{idx: idx, file: f, lhOff: lhOff, estEnd: estEnd, optional: isOptional})
 		}
 		return nil

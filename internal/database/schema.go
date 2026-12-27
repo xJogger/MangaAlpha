@@ -162,6 +162,13 @@ CREATE TABLE IF NOT EXISTS remote_accounts (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS remote_series_cover_revs (
+  series_id TEXT PRIMARY KEY,
+  cover_rev TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(series_id) REFERENCES series(id) ON DELETE CASCADE
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS libraries (
   id TEXT PRIMARY KEY,
   short_id TEXT NOT NULL DEFAULT '',

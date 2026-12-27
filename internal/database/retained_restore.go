@@ -963,6 +963,38 @@ func applyRetainedBookMeta(dst *BookMetadata, src *RetainedBookMetaSnapshot, old
 	}
 }
 
+func restoreRetainedSeriesMetaTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	series Series,
+	rec RetainedUserRecord,
+	payload RetainedPayload,
+	now string,
+) error {
+	current, err := readSeriesMetadata(ctx, tx, series)
+	if err != nil {
+		return err
+	}
+	oldSeriesName := firstNonEmpty(strings.TrimSpace(payload.OrigSeriesName), strings.TrimSpace(rec.OrigName))
+	applyRetainedSeriesMeta(&current, payload.SeriesMeta, series.Name, oldSeriesName)
+	if err := enforceSeriesNSFWForExistingBooksTx(ctx, tx, &current); err != nil {
+		return err
+	}
+	if err := upsertSeriesMetadataAndTaxonomyTx(ctx, tx, current, now); err != nil {
+		return err
+	}
+	if payload.SeriesMeta.OneShotOverride && !series.OneShot && series.BooksCount == 1 {
+		if _, err := tx.ExecContext(ctx, `UPDATE series SET one_shot_override=1, updated_at=? WHERE id=?`, now, series.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func isSkippableRetainedBatchRestoreErr(err error) bool {
+	return errors.Is(err, ErrRetainedNoTarget) || errors.Is(err, ErrBookBangumiNSFWConflict)
+}
+
 func (s *Store) restoreRetainedRecordAdminTx(ctx context.Context, tx *sql.Tx, rec RetainedUserRecord, targetID string) (RetainedRestoreResult, error) {
 	now := nowText()
 	payload := parseRetainedPayload(rec.PayloadJSON)
@@ -991,19 +1023,8 @@ WHERE s.id=?`, targetID).Scan(&series.ID, &series.ShortID, &series.LibraryID, &s
 		res.TargetSeriesID = series.ID
 
 		if payload.SeriesMeta != nil {
-			current, err := readSeriesMetadata(ctx, tx, series)
-			if err != nil {
+			if err := restoreRetainedSeriesMetaTx(ctx, tx, series, rec, payload, now); err != nil {
 				return RetainedRestoreResult{}, err
-			}
-			oldSeriesName := firstNonEmpty(strings.TrimSpace(payload.OrigSeriesName), strings.TrimSpace(rec.OrigName))
-			applyRetainedSeriesMeta(&current, payload.SeriesMeta, series.Name, oldSeriesName)
-			if err := upsertSeriesMetadataAndTaxonomyTx(ctx, tx, current, now); err != nil {
-				return RetainedRestoreResult{}, err
-			}
-			if payload.SeriesMeta.OneShotOverride && !series.OneShot && series.BooksCount == 1 {
-				if _, err := tx.ExecContext(ctx, `UPDATE series SET one_shot_override=1, updated_at=? WHERE id=?`, now, series.ID); err != nil {
-					return RetainedRestoreResult{}, err
-				}
 			}
 			res.MetaRestored = true
 		}
@@ -1356,7 +1377,7 @@ LIMIT ?`, kind, retainedRestoreBatchSize)
 								return err
 							}
 							r, err := s.restoreRetainedRecordAdminTx(ctx, tx, fresh, item.targetID)
-							if errors.Is(err, ErrRetainedNoTarget) {
+							if isSkippableRetainedBatchRestoreErr(err) {
 								batchSkipped++
 								continue
 							}

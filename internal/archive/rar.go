@@ -23,6 +23,7 @@ import (
 	"github.com/nwaples/rardecode/v2"
 
 	"github.com/xJogger/fake-komga-115/internal/cache"
+	"github.com/xJogger/fake-komga-115/internal/cryptwrap"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"github.com/xJogger/fake-komga-115/internal/gdrive"
@@ -230,10 +231,7 @@ func (r *RARService) ListPages(ctx context.Context, book database.Book) ([]PageE
 				r.recordRARError(book, started, "parse_rar", parseErr)
 				return nil, parseErr
 			}
-			if hasExplicit || hasDirect {
-				return nil, ErrArchivePasswordInvalid
-			}
-			return nil, ErrArchivePasswordRequired
+			return nil, archivePasswordExhaustedError(hasExplicit, hasDirect)
 		}
 	}
 
@@ -303,10 +301,7 @@ func (r *RARService) ensureEncryptedPagesUnlocked(ctx context.Context, book data
 			return err
 		}
 	}
-	if hasExplicit || hasDirect {
-		return ErrArchivePasswordInvalid
-	}
-	return ErrArchivePasswordRequired
+	return archivePasswordExhaustedError(hasExplicit, hasDirect)
 }
 
 func rarPageEntries(files []*rardecode.File) ([]PageEntry, error) {
@@ -429,10 +424,7 @@ func (r *RARService) readIndexedPage(ctx context.Context, book database.Book, en
 				return nil, err
 			}
 		}
-		if hasExplicit || hasDirect {
-			return nil, ErrArchivePasswordInvalid
-		}
-		return nil, ErrArchivePasswordRequired
+		return nil, archivePasswordExhaustedError(hasExplicit, hasDirect)
 	}
 	if hasExplicit || skipsPageCache(ctx) {
 		data, err := loader(ctx)
@@ -627,7 +619,10 @@ func mapRARErrorWithPassword(err error, hasPassword bool) error {
 	if err == nil {
 		return nil
 	}
-	if isTransportOrContextError(err) {
+	if isTransportOrContextError(err) || isCryptDecryptionError(err) || errors.Is(err, cryptwrap.ErrEncryptedFileTooShort) {
+		return err
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "authenticate decrypted block") {
 		return err
 	}
 	switch {
@@ -695,7 +690,7 @@ func (t *rarReadTracker) recordReadErr(err error) {
 	if t == nil || err == nil || errors.Is(err, io.EOF) {
 		return
 	}
-	if isTransportOrContextError(err) {
+	if isTransportOrContextError(err) || isCryptDecryptionError(err) {
 		t.mu.Lock()
 		if t.ioErr == nil {
 			t.ioErr = err

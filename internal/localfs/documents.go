@@ -129,7 +129,7 @@ func listDocuments(root, rel string) ([]Entry, error) {
 	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return nil, errors.New("invalid Android document folder")
 	}
-	if rel == "." {
+	if rel == "" || rel == "." || rel == "/" {
 		rel = ""
 	} else if !validDocumentRel(rel) {
 		return nil, ErrPathOutsideRoot

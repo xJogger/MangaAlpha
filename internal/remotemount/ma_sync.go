@@ -107,7 +107,7 @@ func (m *Manager) syncRemoteMA(ctx context.Context, lib database.Library) (SyncC
 		}
 		next := strings.TrimSpace(snap.NextCursor)
 		if next == "" || next == reqCursor {
-			break
+			return SyncCounts{}, fmt.Errorf("%w: remote_ma snapshot indicated hasMore=true without advancing nextCursor (%q)", ErrTransientUpstream, next)
 		}
 		if _, dup := seenCursors[next]; dup {
 			return SyncCounts{}, fmt.Errorf("remote_ma snapshot pagination cursor repeated: %q", next)

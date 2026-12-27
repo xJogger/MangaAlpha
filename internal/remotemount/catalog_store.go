@@ -191,7 +191,12 @@ func (m *Manager) commitRemoteCatalog(
 			if err != nil {
 				return err
 			}
+			existingBooksBySeries := indexExistingBooksBySeries(existingBooksByFile)
 			existingZipByBook, err := loadExistingZipSummariesTx(ctx, tx, lib.ID)
+			if err != nil {
+				return err
+			}
+			existingCoverRevs, err := loadExistingRemoteCoverRevsTx(ctx, tx, lib.ID)
 			if err != nil {
 				return err
 			}
@@ -215,6 +220,7 @@ func (m *Manager) commitRemoteCatalog(
 			zipSummaryChanged := false
 			desiredSeriesCIDs := make(map[string]struct{}, len(batch.Series))
 			desiredBookFileIDs := make(map[string]struct{})
+			updatedSeriesKeepFiles := make(map[string]map[string]struct{}, len(batch.Series))
 			touchedSeriesIDs := make(map[string]struct{}, len(batch.Series))
 			var (
 				deleteBookIDs   []string
@@ -291,21 +297,18 @@ WHERE id=?`,
 				}
 				if coverRev := strings.TrimSpace(ds.CoverRevision); coverRev != "" {
 					updatedCoverRevs[cid] = coverRev
-					if hasSeries {
-						prevRev, seen := m.getSeriesCoverRev(lib.ID, cid)
-						if seen && prevRev != coverRev {
-							if err := enterBulk(); err != nil {
-								return err
-							}
-							catalogChanged = true
-							changedCoverCIDs = append(changedCoverCIDs, cid)
-						} else if !seen {
-							changedCoverCIDs = append(changedCoverCIDs, cid)
-						}
+					revChanged, err := syncRemoteCoverRevTx(ctx, tx, seriesID, cid, coverRev, hasSeries, existingCoverRevs, m.getSeriesCoverRev, lib.ID, now, enterBulk)
+					if err != nil {
+						return err
+					}
+					if revChanged {
+						catalogChanged = true
+						changedCoverCIDs = append(changedCoverCIDs, cid)
 					}
 				}
 
 				seriesBookFileIDs := make(map[string]struct{}, len(ds.Books))
+				updatedSeriesKeepFiles[seriesID] = seriesBookFileIDs
 				for _, dbBook := range ds.Books {
 					fid := strings.TrimSpace(dbBook.FileID)
 					if fid == "" {
@@ -380,6 +383,7 @@ INSERT INTO books(
 							SortCreatedAt:    sortCre,
 							SortModifiedAt:   sortMod,
 						}
+						setSeriesBookIndex(existingBooksBySeries, "", seriesID, fid, bookID)
 					} else {
 						bookID = exBook.ID
 						existingCreated := database.NormalizeStoredBatchMillis(exBook.CreatedAt, batchTime)
@@ -430,6 +434,24 @@ WHERE id=?`,
 							}
 							catalogChanged = true
 							touchedSeriesIDs[seriesID] = struct{}{}
+							prevSeriesID := exBook.SeriesID
+							exBook.SeriesID = seriesID
+							exBook.ParentCID = parentCID
+							exBook.Name = dbBook.Name
+							exBook.Size = dbBook.Size
+							exBook.RawSize = 0
+							exBook.NeedSizeCalibration = false
+							exBook.PickCode = dbBook.PickCode
+							exBook.SHA1 = dbBook.SHA1
+							exBook.FileCreatedAt = nullableText(fCre)
+							exBook.FileModifiedAt = nullableText(fMod)
+							exBook.NumberSort = dbBook.NumberSort
+							exBook.ReadingDirHint = readDir
+							exBook.ContentUpdatedAt = contentUpdatedAt
+							exBook.SortCreatedAt = sortCre
+							exBook.SortModifiedAt = sortMod
+							existingBooksByFile[fid] = exBook
+							setSeriesBookIndex(existingBooksBySeries, prevSeriesID, seriesID, fid, bookID)
 						}
 						liveBook = database.Book{
 							ID:        bookID,
@@ -448,28 +470,14 @@ WHERE id=?`,
 						}
 					}
 
-					// Write lightweight zip_indexes summary only when upstream already knows pageCount > 0.
-					if dbBook.PageCount > 0 {
-						ver := virtualBookVersion(liveBook)
-						exZip, hasZip := existingZipByBook[bookID]
-						if !hasZip || exZip.Version != ver || exZip.PageCount != dbBook.PageCount {
-							if err := enterBulk(); err != nil {
-								return err
-							}
-							if _, err := tx.ExecContext(ctx, `
-INSERT INTO zip_indexes(book_id,version,page_count,index_json,index_duration_ns,created_at,updated_at)
-VALUES(?,?,?,'[]',0,?,?)
-ON CONFLICT(book_id) DO UPDATE SET
- version=excluded.version,
- page_count=excluded.page_count,
- index_json=CASE WHEN zip_indexes.version=excluded.version AND zip_indexes.index_json<>'[]' THEN zip_indexes.index_json ELSE '[]' END,
- updated_at=excluded.updated_at`,
-								bookID, ver, dbBook.PageCount, now, now); err != nil {
-								return err
-							}
-							existingZipByBook[bookID] = existingZipSummary{Version: ver, PageCount: dbBook.PageCount}
-							zipSummaryChanged = true
-						}
+					// Sync lightweight zip_indexes summary, clearing stale rows if upstream replaced
+					// the archive and its pageCount returned to cold 0.
+					zipChanged, err := syncRemoteBookZipSummaryTx(ctx, tx, bookID, liveBook, dbBook.PageCount, existingZipByBook, now, enterBulk)
+					if err != nil {
+						return err
+					}
+					if zipChanged {
+						zipSummaryChanged = true
 					}
 
 					titleChanged, err := upsertRemoteBookTitleTx(
@@ -483,22 +491,6 @@ ON CONFLICT(book_id) DO UPDATE SET
 					}
 				}
 
-				// In incremental delta mode, collect books removed from an updated series for retention-aware deletion.
-				if !batch.FullSnapshot {
-					for fid, eb := range existingBooksByFile {
-						if eb.SeriesID != seriesID {
-							continue
-						}
-						if _, keep := seriesBookFileIDs[fid]; keep {
-							continue
-						}
-						deleteBookIDs = append(deleteBookIDs, eb.ID)
-						delete(existingBooksByFile, fid)
-						catalogChanged = true
-						touchedSeriesIDs[seriesID] = struct{}{}
-					}
-				}
-
 				if ds.Metadata.HasMetadata {
 					metaChanged, err := upsertRemoteSeriesMetadataTx(
 						ctx, tx, seriesID, ds.Name, ds.Metadata, batch.PreserveLocalScrape, now, enterBulk,
@@ -509,6 +501,16 @@ ON CONFLICT(book_id) DO UPDATE SET
 					if metaChanged {
 						catalogChanged = true
 					}
+				}
+			}
+
+			// In incremental delta mode, collect removed books AFTER all series/book moves
+			// have updated existingBooksBySeries so cross-series moves never delete or collide.
+			if !batch.FullSnapshot {
+				incDeletes, incChanged := collectIncrementalDeletedBooks(updatedSeriesKeepFiles, existingBooksBySeries, desiredBookFileIDs, touchedSeriesIDs)
+				deleteBookIDs = append(deleteBookIDs, incDeletes...)
+				if incChanged {
+					catalogChanged = true
 				}
 			}
 
@@ -631,6 +633,155 @@ ON CONFLICT(book_id) DO UPDATE SET
 		}
 	}
 	return result, nil
+}
+
+func indexExistingBooksBySeries(booksByFile map[string]existingBookRow) map[string]map[string]string {
+	out := make(map[string]map[string]string)
+	for fid, eb := range booksByFile {
+		setSeriesBookIndex(out, "", eb.SeriesID, fid, eb.ID)
+	}
+	return out
+}
+
+func setSeriesBookIndex(bySeries map[string]map[string]string, prevSeriesID, newSeriesID, fid, bookID string) {
+	if prevSeriesID != "" && prevSeriesID != newSeriesID {
+		if oldBucket := bySeries[prevSeriesID]; oldBucket != nil {
+			delete(oldBucket, fid)
+		}
+	}
+	if newSeriesID == "" {
+		return
+	}
+	bucket := bySeries[newSeriesID]
+	if bucket == nil {
+		bucket = make(map[string]string)
+		bySeries[newSeriesID] = bucket
+	}
+	bucket[fid] = bookID
+}
+
+func collectIncrementalDeletedBooks(
+	updatedSeriesKeepFiles map[string]map[string]struct{},
+	booksBySeries map[string]map[string]string,
+	desiredBookFileIDs map[string]struct{},
+	touchedSeriesIDs map[string]struct{},
+) ([]string, bool) {
+	var deleteIDs []string
+	changed := false
+	for seriesID, keepFiles := range updatedSeriesKeepFiles {
+		for fid, bookID := range booksBySeries[seriesID] {
+			if _, keep := keepFiles[fid]; keep {
+				continue
+			}
+			if _, moved := desiredBookFileIDs[fid]; moved {
+				continue
+			}
+			deleteIDs = append(deleteIDs, bookID)
+			changed = true
+			touchedSeriesIDs[seriesID] = struct{}{}
+		}
+	}
+	return deleteIDs, changed
+}
+
+func loadExistingRemoteCoverRevsTx(ctx context.Context, tx *sql.Tx, libraryID string) (map[string]string, error) {
+	rows, err := tx.QueryContext(ctx, `
+SELECT s.cid, r.cover_rev
+FROM series s
+JOIN remote_series_cover_revs r ON r.series_id=s.id
+WHERE s.library_id=?`, libraryID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]string)
+	for rows.Next() {
+		var cid, rev string
+		if err := rows.Scan(&cid, &rev); err != nil {
+			return nil, err
+		}
+		out[cid] = rev
+	}
+	return out, rows.Err()
+}
+
+func syncRemoteCoverRevTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	seriesID, cid, coverRev string,
+	hasSeries bool,
+	persisted map[string]string,
+	memLookup func(string, string) (string, bool),
+	libraryID, now string,
+	enterBulk func() error,
+) (bool, error) {
+	prevRev, seen := persisted[cid]
+	if !seen && memLookup != nil {
+		prevRev, seen = memLookup(libraryID, cid)
+	}
+	changed := hasSeries && seen && prevRev != coverRev
+	if changed {
+		if err := enterBulk(); err != nil {
+			return false, err
+		}
+	}
+	if !seen || prevRev != coverRev || persisted[cid] != coverRev {
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO remote_series_cover_revs(series_id,cover_rev,updated_at)
+VALUES(?,?,?)
+ON CONFLICT(series_id) DO UPDATE SET cover_rev=excluded.cover_rev, updated_at=excluded.updated_at`,
+			seriesID, coverRev, now); err != nil {
+			return false, err
+		}
+		persisted[cid] = coverRev
+	}
+	return changed, nil
+}
+
+func syncRemoteBookZipSummaryTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	bookID string,
+	liveBook database.Book,
+	pageCount int,
+	existingZipByBook map[string]existingZipSummary,
+	now string,
+	enterBulk func() error,
+) (bool, error) {
+	ver := virtualBookVersion(liveBook)
+	exZip, hasZip := existingZipByBook[bookID]
+	if pageCount > 0 {
+		if hasZip && exZip.Version == ver && exZip.PageCount == pageCount {
+			return false, nil
+		}
+		if err := enterBulk(); err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO zip_indexes(book_id,version,page_count,index_json,index_duration_ns,created_at,updated_at)
+VALUES(?,?,?,'[]',0,?,?)
+ON CONFLICT(book_id) DO UPDATE SET
+ version=excluded.version,
+ page_count=excluded.page_count,
+ index_json=CASE WHEN zip_indexes.version=excluded.version AND zip_indexes.index_json<>'[]' THEN zip_indexes.index_json ELSE '[]' END,
+ updated_at=excluded.updated_at`,
+			bookID, ver, pageCount, now, now); err != nil {
+			return false, err
+		}
+		existingZipByBook[bookID] = existingZipSummary{Version: ver, PageCount: pageCount}
+		return true, nil
+	}
+	if hasZip && exZip.Version != ver {
+		if err := enterBulk(); err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM zip_indexes WHERE book_id=?`, bookID); err != nil {
+			return false, err
+		}
+		delete(existingZipByBook, bookID)
+		return true, nil
+	}
+	return false, nil
 }
 
 func loadExistingRemoteSeriesTx(ctx context.Context, tx *sql.Tx, libraryID string) (map[string]existingSeriesRow, error) {

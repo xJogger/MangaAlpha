@@ -153,28 +153,26 @@ func parseLinuxMountInfo(content string) []linuxMountInfoEntry {
 	lines := strings.Split(content, "\n")
 	entries := make([]linuxMountInfoEntry, 0, len(lines))
 	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" {
+		line = strings.TrimRight(line, "\r")
+		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		fields := strings.Fields(line)
-		if len(fields) < 9 {
+		before, after, ok := strings.Cut(line, " - ")
+		if !ok {
 			continue
 		}
-		sep := -1
-		for i := 6; i < len(fields); i++ {
-			if fields[i] == "-" {
-				sep = i
-				break
-			}
+		beforeFields := strings.Fields(before)
+		if len(beforeFields) < 6 {
+			continue
 		}
-		if sep < 0 || sep+2 >= len(fields) {
+		afterFields := strings.Split(after, " ")
+		if len(afterFields) < 2 || afterFields[0] == "" {
 			continue
 		}
 		entries = append(entries, linuxMountInfoEntry{
-			MountPoint:  unescapeMountInfoField(fields[4]),
-			FSType:      unescapeMountInfoField(fields[sep+1]),
-			MountSource: unescapeMountInfoField(fields[sep+2]),
+			MountPoint:  unescapeMountInfoField(beforeFields[4]),
+			FSType:      unescapeMountInfoField(afterFields[0]),
+			MountSource: unescapeMountInfoField(afterFields[1]),
 		})
 	}
 	return entries

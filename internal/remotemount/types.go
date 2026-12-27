@@ -46,6 +46,7 @@ const (
 
 	controlHTTPTimeout     = 30 * time.Second
 	mediaReadIdleTimeout   = 45 * time.Second
+	sseReadIdleTimeout     = 90 * time.Second
 	maxControlResponseSize = 32 << 20
 	maxRemoteImageBytes    = 64 << 20
 	maxVirtualPageEntries  = 2048
@@ -181,6 +182,7 @@ type managerConfig struct {
 	sseBackoffMin            time.Duration
 	sseBackoffMax            time.Duration
 	sseEventDebounce         time.Duration
+	sseReadIdleTimeout       time.Duration
 	maxPageConcurrency       int
 	unlockRateLimitPerMinute int
 	hooks                    LocalServerHooks
@@ -196,6 +198,7 @@ func defaultManagerConfig() managerConfig {
 		sseBackoffMin:            DefaultSSEBackoffMin,
 		sseBackoffMax:            DefaultSSEBackoffMax,
 		sseEventDebounce:         sseEventSyncDebounce,
+		sseReadIdleTimeout:       sseReadIdleTimeout,
 		maxPageConcurrency:       DefaultMaxPageConcurrency,
 		unlockRateLimitPerMinute: DefaultUnlockRateLimitPerMinute,
 	}
@@ -205,6 +208,15 @@ func defaultManagerConfig() managerConfig {
 func WithAllowLoopbackForTest(allow bool) Option {
 	return func(c *managerConfig) {
 		c.allowLoopbackForTest = allow
+	}
+}
+
+// WithSSEReadIdleTimeoutForTest overrides the SSE body idle timeout for deterministic unit tests.
+func WithSSEReadIdleTimeoutForTest(d time.Duration) Option {
+	return func(c *managerConfig) {
+		if d > 0 {
+			c.sseReadIdleTimeout = d
+		}
 	}
 }
 
@@ -560,6 +572,11 @@ func resolveRelativeOrPinnedURL(baseURL, rawPath string) (string, error) {
 	ref, err := url.Parse(p)
 	if err != nil {
 		return "", err
+	}
+	basePrefix := strings.TrimRight(baseParsed.Path, "/")
+	if basePrefix != "" && basePrefix != "/" &&
+		ref.Path != basePrefix && !strings.HasPrefix(ref.Path, basePrefix+"/") {
+		ref.Path = basePrefix + ref.Path
 	}
 	return baseParsed.ResolveReference(ref).String(), nil
 }

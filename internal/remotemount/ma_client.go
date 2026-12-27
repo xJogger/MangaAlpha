@@ -88,6 +88,7 @@ type maSnapshotBook struct {
 }
 
 type maSSEEvent struct {
+	ID    string
 	Event string
 	Data  string
 }
@@ -776,10 +777,88 @@ func (m *Manager) maOpenBookFileStream(
 	}, nil
 }
 
+type sseEventBuilder struct {
+	id    string
+	event string
+	data  strings.Builder
+}
+
+func (b *sseEventBuilder) applyLine(line string) {
+	if strings.HasPrefix(line, ":") {
+		return
+	}
+	field, value, hasColon := strings.Cut(line, ":")
+	if !hasColon {
+		return
+	}
+	value = strings.TrimPrefix(value, " ")
+	switch field {
+	case "id":
+		if !strings.ContainsRune(value, 0) {
+			b.id = value
+		}
+	case "event":
+		b.event = value
+	case "data":
+		if b.data.Len() > 0 {
+			b.data.WriteByte('\n')
+		}
+		b.data.WriteString(value)
+	}
+}
+
+func (b *sseEventBuilder) flush(ctx context.Context, eventCh chan<- maSSEEvent) error {
+	if b.id == "" && b.event == "" && b.data.Len() == 0 {
+		return nil
+	}
+	ev := maSSEEvent{
+		ID:    strings.TrimSpace(b.id),
+		Event: strings.TrimSpace(b.event),
+		Data:  strings.TrimSpace(b.data.String()),
+	}
+	b.id = ""
+	b.event = ""
+	b.data.Reset()
+	if isSSEHeartbeatEvent(ev) && ev.ID == "" {
+		return nil
+	}
+	select {
+	case eventCh <- ev:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func readSSEEventStream(ctx context.Context, r io.Reader, eventCh chan<- maSSEEvent) error {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 16<<10), 256<<10)
+
+	var builder sseEventBuilder
+	for scanner.Scan() {
+		line := strings.TrimRight(scanner.Text(), "\r")
+		if line == "" {
+			if err := builder.flush(ctx, eventCh); err != nil {
+				return err
+			}
+			continue
+		}
+		builder.applyLine(line)
+	}
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	if err := builder.flush(ctx, eventCh); err != nil {
+		return err
+	}
+	return io.EOF
+}
+
 func (m *Manager) streamRemoteMAEvents(
 	ctx context.Context,
-	accountID, targetID string,
+	accountID, targetID, lastEventID string,
 	eventCh chan<- maSSEEvent,
+	onConnected func(),
 ) error {
 	acct, rt, err := m.loadAccountRuntime(ctx, accountID)
 	if err != nil {
@@ -793,14 +872,20 @@ func (m *Manager) streamRemoteMAEvents(
 		return err
 	}
 
+	streamCtx, streamCancel := context.WithCancel(ctx)
+	defer streamCancel()
+
 	endpoint := strings.TrimRight(acct.BaseURL, "/") + "/api/v1/mount/libraries/" +
 		url.PathEscape(strings.TrimSpace(targetID)) + "/events"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Cache-Control", "no-cache")
+	if trimmed := strings.TrimSpace(lastEventID); trimmed != "" {
+		req.Header.Set("Last-Event-ID", trimmed)
+	}
 	applyMAAuthHeaders(req, acct, localID)
 
 	resp, err := rt.streamClient.Do(req)
@@ -816,66 +901,16 @@ func (m *Manager) streamRemoteMAEvents(
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		return classifyMAHTTPError(resp.StatusCode, body)
 	}
-
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 16<<10), 256<<10)
-
-	var (
-		curEvent string
-		curData  strings.Builder
-	)
-	flush := func() error {
-		if curEvent == "" && curData.Len() == 0 {
-			return nil
-		}
-		ev := maSSEEvent{
-			Event: strings.TrimSpace(curEvent),
-			Data:  strings.TrimSpace(curData.String()),
-		}
-		curEvent = ""
-		curData.Reset()
-		if strings.EqualFold(ev.Event, "ping") || strings.EqualFold(ev.Event, "heartbeat") {
-			return nil
-		}
-		select {
-		case eventCh <- ev:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+	if onConnected != nil {
+		onConnected()
 	}
 
-	for scanner.Scan() {
-		line := strings.TrimRight(scanner.Text(), "\r")
-		if line == "" {
-			if err := flush(); err != nil {
-				return err
-			}
-			continue
-		}
-		if strings.HasPrefix(line, ":") {
-			continue
-		}
-		field, value, hasColon := strings.Cut(line, ":")
-		if !hasColon {
-			continue
-		}
-		value = strings.TrimPrefix(value, " ")
-		switch field {
-		case "event":
-			curEvent = value
-		case "data":
-			if curData.Len() > 0 {
-				curData.WriteByte('\n')
-			}
-			curData.WriteString(value)
-		}
+	idleTimeout := m.cfg.sseReadIdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = sseReadIdleTimeout
 	}
-	if err := scanner.Err(); err != nil {
-		return err
-	}
-	if err := flush(); err != nil {
-		return err
-	}
-	return io.EOF
+	idleReader := netguard.NewIdleTimeoutReader(resp.Body, idleTimeout, streamCancel)
+	defer idleReader.Close()
+
+	return readSSEEventStream(ctx, idleReader, eventCh)
 }

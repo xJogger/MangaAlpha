@@ -449,6 +449,23 @@ func (m *Manager) reconcileWatchers(ctx context.Context) {
 	}
 }
 
+func (m *Manager) triggerRemoteMASync(ctx context.Context, libraryID string) {
+	if ctx.Err() != nil {
+		return
+	}
+	freshLib, err := m.store.LibraryBasic(ctx, libraryID)
+	if err != nil || !freshLib.Enabled {
+		return
+	}
+	if _, syncErr := m.SyncLibrary(ctx, freshLib); syncErr != nil && ctx.Err() == nil && !errors.Is(syncErr, context.Canceled) {
+		m.logger.Warn("remote_ma SSE triggered sync failed", "library", libraryID, "error", syncErr)
+	}
+}
+
+func isSSEHeartbeatEvent(ev maSSEEvent) bool {
+	return strings.EqualFold(ev.Event, "ping") || strings.EqualFold(ev.Event, "heartbeat")
+}
+
 func (m *Manager) runRemoteMASSEWatcher(ctx context.Context, accountID string, lib database.Library) {
 	defer m.wg.Done()
 	ctx = netlimit.WithLowPriority(ctx)
@@ -461,15 +478,33 @@ func (m *Manager) runRemoteMASSEWatcher(ctx context.Context, accountID string, l
 		maxBackoff = backoff
 	}
 
+	var (
+		lastEventID  string
+		hadConnected bool
+		needCatchUp  bool
+	)
+
 	for ctx.Err() == nil {
 		connectedAt := time.Now()
-		streamErr := m.runRemoteMASSEOnce(ctx, accountID, lib)
+		var connected bool
+		nextEventID, streamErr := m.runRemoteMASSEOnce(ctx, accountID, lib, lastEventID, needCatchUp, func() {
+			connected = true
+		})
+		if nextEventID != "" {
+			lastEventID = nextEventID
+		}
 		if ctx.Err() != nil {
 			return
 		}
 		if errors.Is(streamErr, ErrSelfMountLoop) || errors.Is(streamErr, ErrMountCycleDetected) {
 			m.logger.Warn("remote_ma SSE watcher halted on mount loop error", "library", lib.ID, "error", streamErr)
 			return
+		}
+		if connected {
+			hadConnected = true
+			needCatchUp = lastEventID == ""
+		} else if hadConnected {
+			needCatchUp = lastEventID == ""
 		}
 		if time.Since(connectedAt) >= 30*time.Second {
 			backoff = m.cfg.sseBackoffMin
@@ -486,27 +521,95 @@ func (m *Manager) runRemoteMASSEWatcher(ctx context.Context, accountID string, l
 	}
 }
 
-func (m *Manager) runRemoteMASSEOnce(ctx context.Context, accountID string, lib database.Library) error {
-	var (
-		debounceTimer *time.Timer
-		debounceC     <-chan time.Time
-	)
-	stopDebounce := func() {
-		if debounceTimer != nil {
-			debounceTimer.Stop()
-			debounceTimer = nil
-			debounceC = nil
+type sseSessionState struct {
+	delay       time.Duration
+	timer       *time.Timer
+	ch          <-chan time.Time
+	pendingSync bool
+	lastEventID string
+}
+
+func (s *sseSessionState) stop() {
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+		s.ch = nil
+	}
+}
+
+func (s *sseSessionState) arm() {
+	s.pendingSync = true
+	if s.timer == nil {
+		s.timer = time.NewTimer(s.delay)
+		s.ch = s.timer.C
+		return
+	}
+	s.timer.Reset(s.delay)
+}
+
+func (s *sseSessionState) observeEvent(ev maSSEEvent) {
+	if ev.ID != "" {
+		s.lastEventID = ev.ID
+	}
+	if !isSSEHeartbeatEvent(ev) {
+		s.arm()
+	}
+}
+
+func (s *sseSessionState) drainEvents(eventCh <-chan maSSEEvent) {
+	for {
+		select {
+		case ev, ok := <-eventCh:
+			if !ok {
+				return
+			}
+			if ev.ID != "" {
+				s.lastEventID = ev.ID
+			}
+			if !isSSEHeartbeatEvent(ev) {
+				s.pendingSync = true
+			}
+		default:
+			return
 		}
 	}
-	defer stopDebounce()
+}
 
+func isMountLoopErr(err error) bool {
+	return errors.Is(err, ErrSelfMountLoop) || errors.Is(err, ErrMountCycleDetected)
+}
+
+func (m *Manager) runRemoteMASSEOnce(
+	ctx context.Context,
+	accountID string,
+	lib database.Library,
+	lastEventID string,
+	catchUpOnConnect bool,
+	onConnected func(),
+) (string, error) {
+	delay := m.cfg.sseEventDebounce
+	if delay <= 0 {
+		delay = sseEventSyncDebounce
+	}
+	st := &sseSessionState{delay: delay, lastEventID: lastEventID}
+	defer st.stop()
+
+	connectedCh := make(chan struct{}, 1)
 	eventCh := make(chan maSSEEvent, 8)
 	streamCtx, streamCancel := context.WithCancel(ctx)
 	defer streamCancel()
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- m.streamRemoteMAEvents(streamCtx, accountID, lib.RemoteTargetID, eventCh)
+		errCh <- m.streamRemoteMAEvents(streamCtx, accountID, lib.RemoteTargetID, lastEventID, eventCh, func() {
+			if onConnected != nil {
+				onConnected()
+			}
+			select {
+			case connectedCh <- struct{}{}:
+			default:
+			}
+		})
 	}()
 
 	for {
@@ -514,33 +617,30 @@ func (m *Manager) runRemoteMASSEOnce(ctx context.Context, accountID string, lib 
 		case <-ctx.Done():
 			streamCancel()
 			if err := <-errCh; err != nil {
-				return err
+				return st.lastEventID, err
 			}
-			return ctx.Err()
-		case _, ok := <-eventCh:
-			if !ok {
-				continue
+			return st.lastEventID, ctx.Err()
+		case <-connectedCh:
+			if catchUpOnConnect {
+				catchUpOnConnect = false
+				st.arm()
 			}
-			delay := m.cfg.sseEventDebounce
-			if delay <= 0 {
-				delay = sseEventSyncDebounce
+		case ev, ok := <-eventCh:
+			if ok {
+				st.observeEvent(ev)
 			}
-			if debounceTimer == nil {
-				debounceTimer = time.NewTimer(delay)
-				debounceC = debounceTimer.C
-			} else {
-				debounceTimer.Reset(delay)
-			}
-		case <-debounceC:
-			stopDebounce()
-			freshLib, err := m.store.LibraryBasic(ctx, lib.ID)
-			if err == nil && freshLib.Enabled {
-				if _, syncErr := m.SyncLibrary(ctx, freshLib); syncErr != nil && ctx.Err() == nil && !errors.Is(syncErr, context.Canceled) {
-					m.logger.Warn("remote_ma SSE triggered sync failed", "library", lib.ID, "error", syncErr)
-				}
-			}
+		case <-st.ch:
+			st.stop()
+			st.pendingSync = false
+			m.triggerRemoteMASync(ctx, lib.ID)
 		case streamErr := <-errCh:
-			return streamErr
+			st.drainEvents(eventCh)
+			st.stop()
+			if st.pendingSync && ctx.Err() == nil && !isMountLoopErr(streamErr) {
+				st.pendingSync = false
+				m.triggerRemoteMASync(ctx, lib.ID)
+			}
+			return st.lastEventID, streamErr
 		}
 	}
 }

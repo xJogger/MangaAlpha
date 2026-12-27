@@ -23,13 +23,23 @@ type GalleryTitleUpdate struct {
 
 // Check the configured priority against both current bindings and legacy projections.
 // A higher match can own the title even when the legacy external pointer names this gallery.
+// ?1 is the gallery sourceID; ?2 is the JSON array of source IDs ranked ahead of ?1 in
+// settings.metadata_default_chain (or ["bangumi"] when unset) for libraries without custom chains.
 const galleryTitleSnapshot = `
 SELECT s.id,p.entry_id,s.name,COALESCE(sm.title,''),COALESCE(sm.title_sort,''),
        COALESCE(sm.alternate_titles_json,'[]'),COALESCE(sm.updated_at,''),sm.series_id IS NOT NULL,
        COALESCE(sm.title_source_projection,''),
        COALESCE(sm.title_lock,0),COALESCE(sm.title_sort_lock,0),COALESCE(sm.alternate_titles_lock,0),
-       (COALESCE(sm.bgm_subject_id,0)>0 AND NOT EXISTS (
+       (NOT EXISTS (
          SELECT 1 FROM library_metadata_sources WHERE library_id=s.library_id
+       ) AND EXISTS (
+         SELECT 1 FROM json_each(?2) dh
+         LEFT JOIN metadata_sources dsrc ON dsrc.id=dh.value
+         WHERE COALESCE(dsrc.enabled,1)=1
+           AND ((COALESCE(sm.bgm_subject_id,0)>0 AND (dh.value='bangumi' OR dsrc.kind='bangumi_archive'))
+                OR (sm.ext_source_id=dh.value AND sm.ext_entry_id<>'')
+                OR EXISTS (SELECT 1 FROM series_source_bindings
+                           WHERE series_id=s.id AND source_id=dh.value AND entry_id<>''))
        )) OR EXISTS (
          SELECT 1 FROM library_metadata_sources high
          LEFT JOIN metadata_sources hsrc ON hsrc.id=high.source_id
@@ -48,32 +58,68 @@ JOIN libraries l ON l.id=s.library_id AND l.enabled=1
 LEFT JOIN series_metadata sm ON sm.series_id=s.id
 ORDER BY s.id`
 
+func (s *Store) defaultHigherSourcesJSON(ctx context.Context, sourceID string) (string, error) {
+	chain, err := s.GetDefaultMetadataChain(ctx)
+	if err != nil {
+		return "", err
+	}
+	var higher []string
+	if len(chain) == 0 {
+		if sourceID != builtinBangumiSourceID {
+			higher = []string{builtinBangumiSourceID}
+		}
+	} else {
+		for _, id := range chain {
+			if id == sourceID {
+				break
+			}
+			higher = append(higher, id)
+		}
+	}
+	if len(higher) == 0 {
+		return "[]", nil
+	}
+	raw, err := json.Marshal(higher)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
 // ListGalleryTitleRows prefers a current binding over the legacy pointer.
 func (s *Store) ListGalleryTitleRows(ctx context.Context, sourceID, after string) ([]GalleryTitleRow, error) {
+	defaultHigher, err := s.defaultHigherSourcesJSON(ctx, sourceID)
+	if err != nil {
+		return nil, err
+	}
 	return s.listGalleryTitleRows(ctx, `
 WITH bound AS (
   SELECT b.series_id,b.entry_id FROM series_source_bindings b
   CROSS JOIN series s ON s.id=b.series_id
   JOIN libraries l ON l.id=s.library_id AND l.enabled=1
-  WHERE b.source_id=?1 AND b.series_id>?2 AND b.entry_id<>''
-  ORDER BY b.series_id LIMIT ?3
+  WHERE b.source_id=?1 AND b.series_id>?3 AND b.entry_id<>''
+  ORDER BY b.series_id LIMIT ?4
 ), legacy AS (
   SELECT sm.series_id,sm.ext_entry_id AS entry_id FROM series_metadata sm
   CROSS JOIN series s ON s.id=sm.series_id
   JOIN libraries l ON l.id=s.library_id AND l.enabled=1
-  WHERE sm.ext_source_id=?1 AND sm.ext_source_id<>'' AND sm.ext_entry_id<>'' AND sm.series_id>?2
+  WHERE sm.ext_source_id=?1 AND sm.ext_source_id<>'' AND sm.ext_entry_id<>'' AND sm.series_id>?3
     AND NOT EXISTS (SELECT 1 FROM series_source_bindings b
                     WHERE b.series_id=sm.series_id AND b.source_id=?1 AND b.entry_id<>'')
-  ORDER BY sm.series_id LIMIT ?3
+  ORDER BY sm.series_id LIMIT ?4
 ), picked AS (
-  SELECT * FROM bound UNION ALL SELECT * FROM legacy ORDER BY series_id LIMIT ?3
-)`+galleryTitleSnapshot, sourceID, after, GalleryTitleBatchSize/2)
+  SELECT * FROM bound UNION ALL SELECT * FROM legacy ORDER BY series_id LIMIT ?4
+)`+galleryTitleSnapshot, sourceID, defaultHigher, after, GalleryTitleBatchSize/2)
 }
 
 // ListInheritedGalleryTitleRows locates union projections that still carry a
 // member's title. The title variants allow a re-enabled union to catch up with
 // an enabled member whose title was already refreshed.
 func (s *Store) ListInheritedGalleryTitleRows(ctx context.Context, sourceID string, memberTitles map[string][]string) ([]GalleryTitleRow, error) {
+	defaultHigher, err := s.defaultHigherSourcesJSON(ctx, sourceID)
+	if err != nil {
+		return nil, err
+	}
 	payload, err := json.Marshal(memberTitles)
 	if err != nil {
 		return nil, err
@@ -82,7 +128,7 @@ func (s *Store) ListInheritedGalleryTitleRows(ctx context.Context, sourceID stri
 WITH candidates AS (
   SELECT uss.union_series_id AS series_id, uss.source_series_id AS entry_id,
          ROW_NUMBER() OVER (PARTITION BY uss.union_series_id ORDER BY uss.priority) AS rank
-  FROM json_each(?2) member
+  FROM json_each(?3) member
   CROSS JOIN union_series_sources uss ON uss.source_series_id=member.key
   JOIN series us ON us.id=uss.union_series_id
   JOIN libraries ul ON ul.id=us.library_id AND ul.enabled=1
@@ -101,7 +147,7 @@ WITH candidates AS (
     )
 ), picked AS (
   SELECT series_id,entry_id FROM candidates WHERE rank=1
-)`+galleryTitleSnapshot, sourceID, string(payload))
+)`+galleryTitleSnapshot, sourceID, defaultHigher, string(payload))
 }
 
 func (s *Store) listGalleryTitleRows(ctx context.Context, query string, args ...any) ([]GalleryTitleRow, error) {

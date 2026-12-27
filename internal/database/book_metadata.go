@@ -332,18 +332,7 @@ func applyBookScrapedFields(m *BookMetadata, meta BookScrapedMetadata, onlyEmpty
 		m.Links = meta.Links
 		m.explicitEmpty |= bookLinksOverride
 	}
-	if meta.BgmSubjectID > 0 && (!onlyEmpty || m.BgmSubjectID == 0) {
-		if m.BgmSubjectID != meta.BgmSubjectID || (meta.BgmCoverURL != "" && m.BgmCoverURL != meta.BgmCoverURL) {
-			m.BgmCoverPath = ""
-		}
-		if m.BgmSubjectID != meta.BgmSubjectID || meta.BgmCoverURL != "" {
-			m.BgmCoverURL = meta.BgmCoverURL
-		}
-		if meta.BgmCoverPath != "" {
-			m.BgmCoverPath = meta.BgmCoverPath
-		}
-		m.BgmSubjectID, m.BgmIsNSFW = meta.BgmSubjectID, meta.BgmIsNSFW
-	}
+	applyBookBangumiScrapedFields(m, meta, onlyEmpty)
 	if meta.ExtSourceID != "" && (!onlyEmpty || m.ExtEntryID == "") {
 		if m.ExtSourceID != meta.ExtSourceID || m.ExtEntryID != meta.ExtEntryID || m.ExtCoverURL != meta.ExtCoverURL {
 			m.ExtCoverPath = ""
@@ -355,6 +344,25 @@ func applyBookScrapedFields(m *BookMetadata, meta BookScrapedMetadata, onlyEmpty
 	}
 	if meta.ComicInfoVersion != "" || meta.ComicInfoStatus != "" {
 		m.ComicInfoVersion, m.ComicInfoStatus = meta.ComicInfoVersion, meta.ComicInfoStatus
+	}
+}
+
+func applyBookBangumiScrapedFields(m *BookMetadata, meta BookScrapedMetadata, onlyEmpty bool) {
+	if meta.BgmSubjectID > 0 && (!onlyEmpty || m.BgmSubjectID == 0) {
+		if m.BgmSubjectID != meta.BgmSubjectID || (meta.BgmCoverURL != "" && m.BgmCoverURL != meta.BgmCoverURL) {
+			m.BgmCoverPath = ""
+		}
+		if m.BgmSubjectID != meta.BgmSubjectID || meta.BgmCoverURL != "" {
+			m.BgmCoverURL = meta.BgmCoverURL
+		}
+		if meta.BgmCoverPath != "" {
+			m.BgmCoverPath = meta.BgmCoverPath
+		}
+		m.BgmSubjectID, m.BgmIsNSFW = meta.BgmSubjectID, meta.BgmIsNSFW
+		return
+	}
+	if meta.BgmIsNSFW {
+		m.BgmIsNSFW = true
 	}
 }
 
@@ -453,12 +461,22 @@ func updateBookMetadataTx(ctx context.Context, tx *sql.Tx, bookID string, update
 	if hasMetadata && reflect.DeepEqual(before, m) {
 		return false, nil
 	}
+	now := nowText()
+	if m.BgmIsNSFW {
+		var seriesID string
+		if err := tx.QueryRowContext(ctx, `SELECT series_id FROM books WHERE id=?`, bookID).Scan(&seriesID); err != nil {
+			return false, err
+		}
+		if err := enforceParentSeriesNSFWForBookTx(ctx, tx, seriesID, now); err != nil {
+			return false, err
+		}
+	}
 	stmt, err := tx.PrepareContext(ctx, upsertBookMetadataSQL)
 	if err != nil {
 		return false, err
 	}
 	defer stmt.Close()
-	if err := execBookMetadataUpsert(ctx, stmt, m, nowText()); err != nil {
+	if err := execBookMetadataUpsert(ctx, stmt, m, now); err != nil {
 		return false, err
 	}
 	return true, nil

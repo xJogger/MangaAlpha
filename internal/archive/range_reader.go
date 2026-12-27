@@ -417,13 +417,11 @@ func (r *RemoteReaderAt) downloadURL(ctx context.Context, failedURL string) (one
 			ttl = time.Minute
 		}
 		now := time.Now().UTC()
-		_, err = r.store.DB().ExecContext(dlCtx, `
-INSERT INTO downurl_cache(cache_key,pick_code,ua_hash,url,user_agent,expire_at,created_at)
-VALUES(?,?,?,?,?,?,?)
-ON CONFLICT(cache_key) DO UPDATE SET
- url=excluded.url,user_agent=excluded.user_agent,expire_at=excluded.expire_at,created_at=excluded.created_at`,
+		err = r.store.UpsertDownloadURLCache(
+			dlCtx,
 			key, r.book.PickCode, uaHash, item.URL, item.UserAgent,
-			now.Add(ttl).Format(time.RFC3339Nano), now.Format(time.RFC3339Nano))
+			now.Add(ttl).Format(time.RFC3339Nano), now.Format(time.RFC3339Nano),
+		)
 		return item, database.OptionalCacheWriteError(dlCtx, "upsert downurl_cache", err)
 	})
 	if err != nil {
@@ -434,11 +432,7 @@ ON CONFLICT(cache_key) DO UPDATE SET
 
 func (r *RemoteReaderAt) invalidateDownloadURL(ctx context.Context, failedURL string) {
 	key, _ := r.downloadCacheKey()
-	if failedURL != "" {
-		_, _ = r.store.DB().ExecContext(ctx, `DELETE FROM downurl_cache WHERE cache_key=? AND url=?`, key, failedURL)
-		return
-	}
-	_, _ = r.store.DB().ExecContext(ctx, `DELETE FROM downurl_cache WHERE cache_key=?`, key)
+	_ = r.store.DeleteDownloadURLCache(ctx, key, failedURL)
 }
 
 func (r *RemoteReaderAt) downloadCacheKey() (string, string) {

@@ -29,6 +29,8 @@ const (
 	ComicInfoSkippedEncrypted   = "skipped_encrypted"
 	ComicInfoSkippedUnsupported = "skipped_unsupported"
 	maxComicInfoSize            = 512 << 10
+	comicInfoFailureCooldown    = 10 * time.Minute
+	maxComicInfoFailureEntries  = 1024
 )
 
 // ComicInfoParser converts a bounded archive entry into catalog fields.
@@ -65,8 +67,41 @@ type comicInfoCache struct {
 	queue      chan comicInfoJob
 	mu         sync.Mutex
 	pending    map[comicInfoKey]struct{}
+	failed     map[comicInfoKey]time.Time
 	extracting map[string]chan struct{}
 	parser     ComicInfoParser
+}
+
+func (c *comicInfoCache) isFailedCooldownLocked(key comicInfoKey, now time.Time) bool {
+	until, ok := c.failed[key]
+	if !ok {
+		return false
+	}
+	if now.Before(until) {
+		return true
+	}
+	delete(c.failed, key)
+	return false
+}
+
+func (c *comicInfoCache) recordFailureCooldown(key comicInfoKey) {
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.failed == nil {
+		c.failed = make(map[comicInfoKey]time.Time)
+	}
+	if len(c.failed) >= maxComicInfoFailureEntries {
+		for k, until := range c.failed {
+			if !now.Before(until) {
+				delete(c.failed, k)
+			}
+		}
+		if len(c.failed) >= maxComicInfoFailureEntries {
+			clear(c.failed)
+		}
+	}
+	c.failed[key] = now.Add(comicInfoFailureCooldown)
 }
 
 // zip.File retains its ReaderAt. Local header offsets are captured once from
@@ -152,7 +187,7 @@ func (s *Service) startComicInfoCache() {
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &comicInfoCache{
 		ctx: ctx, cancel: cancel, done: make(chan struct{}), queue: make(chan comicInfoJob, 32),
-		pending: make(map[comicInfoKey]struct{}), extracting: make(map[string]chan struct{}),
+		pending: make(map[comicInfoKey]struct{}), failed: make(map[comicInfoKey]time.Time), extracting: make(map[string]chan struct{}),
 	}
 	s.comicInfo = c
 	go func() {
@@ -170,10 +205,14 @@ func (s *Service) startComicInfoCache() {
 				if job.password != "" {
 					ctx = WithExplicitArchivePassword(ctx, job.password)
 				}
-				_, _, _ = s.extractPhysicalComicInfo(ctx, job, false)
+				_, _, bgErr := s.extractPhysicalComicInfo(ctx, job, false)
+				key := comicInfoKey{job.book.ID, BookVersion(job.book)}
+				if bgErr != nil && !isTransportOrContextError(bgErr) && !isCryptDecryptionError(bgErr) && !errors.Is(bgErr, sql.ErrNoRows) {
+					c.recordFailureCooldown(key)
+				}
 				cancel()
 				c.mu.Lock()
-				delete(c.pending, comicInfoKey{job.book.ID, BookVersion(job.book)})
+				delete(c.pending, key)
 				c.mu.Unlock()
 			}
 		}
@@ -209,7 +248,7 @@ func (s *Service) queueComicInfo(ctx context.Context, book, logical database.Boo
 	key := comicInfoKey{book.ID, BookVersion(book)}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, exists := c.pending[key]; exists || (!isEPUB && c.parser == nil) {
+	if _, exists := c.pending[key]; exists || c.isFailedCooldownLocked(key, time.Now()) || (!isEPUB && c.parser == nil) {
 		return
 	}
 	select {
@@ -319,7 +358,7 @@ func (s *Service) extractPhysicalComicInfo(ctx context.Context, job comicInfoJob
 	}
 	if !force && current.ComicInfoVersion == version && comicInfoTerminal(current.ComicInfoStatus) {
 		if job.logical.ID != "" && job.logical.ID != book.ID {
-			return s.syncLogicalBookFromPhysical(ctx, job.logical.ID, version, current)
+			return s.syncLogicalBookFromPhysical(ctx, job, version, current)
 		}
 		return current.ComicInfoStatus, false, nil
 	}
@@ -431,6 +470,15 @@ func (s *Service) readComicInfo(ctx context.Context, book database.Book, hint co
 	return raw, err
 }
 
+func findZIPComicInfoEntry(files []*zip.File) *zip.File {
+	for _, file := range files {
+		if !file.FileInfo().IsDir() && comicInfoEntry(decodeArchiveEntryName(file.Name)) {
+			return file
+		}
+	}
+	return nil
+}
+
 func (z *ZIPService) readComicInfo(ctx context.Context, book database.Book, hint comicInfoHint) ([]byte, error) {
 	blockSize := z.store.Int64Setting(ctx, "range_block_size", 1<<20)
 	readerAt, size, err := openBookReaderAtWithSize(ctx, book, z.store, z.client, z.webdav, z.gdrive, z.cache, z.logger, blockSize)
@@ -438,38 +486,23 @@ func (z *ZIPService) readComicInfo(ctx context.Context, book database.Book, hint
 		return nil, err
 	}
 	defer readerAt.Close()
+	if size > 0 && size != book.Size {
+		book.Size = size
+	}
 	entry := hint.zipEntry
-	var encrypted bool
-	if entry != nil {
-		encrypted = entry.Flags&1 != 0
-	} else {
-		tracker := &trackingReaderAt{base: readerAt}
-		reader, err := zip.NewReader(tracker, size)
-		if err != nil && !errors.Is(err, zip.ErrInsecurePath) {
-			if isTransportOrContextError(err) {
+	zipReader := hint.zipReader
+	if entry == nil {
+		key := comicInfoKey{book.ID, bookVersion(book)}
+		dir, ok := z.findDirectory(key)
+		if !ok {
+			dir, err = loadZIPDirectory(key, readerAt, size)
+			if err != nil {
 				return nil, err
 			}
-			if tErr := tracker.transportErr(); tErr != nil {
-				return nil, tErr
-			}
-			return nil, ErrInvalidZIP
+			z.rememberDirectory(dir)
 		}
-		for _, file := range reader.File {
-			encrypted = encrypted || file.Flags&1 != 0
-			if entry == nil && !file.FileInfo().IsDir() && comicInfoEntry(decodeArchiveEntryName(file.Name)) {
-				entry = file
-			}
-		}
-	}
-	var candidates []database.ArchivePasswordCandidate
-	if encrypted {
-		candidates, _, err = resolveArchivePasswordCandidates(ctx, z.store, book)
-		if err != nil {
-			return nil, err
-		}
-		if len(candidates) == 0 {
-			return nil, ErrArchivePasswordRequired
-		}
+		zipReader = dir.source
+		entry = findZIPComicInfoEntry(dir.reader.File)
 	}
 	if entry == nil {
 		return nil, nil
@@ -481,9 +514,19 @@ func (z *ZIPService) readComicInfo(ctx context.Context, book database.Book, hint
 	if err != nil {
 		return nil, err
 	}
+	var candidates []database.ArchivePasswordCandidate
+	if encrypted {
+		candidates, _, err = resolveArchivePasswordCandidates(ctx, z.store, book)
+		if err != nil {
+			return nil, err
+		}
+		if len(candidates) == 0 {
+			return nil, ErrArchivePasswordRequired
+		}
+	}
 	var offset int64
-	if hint.zipReader != nil {
-		offset, err = hint.zipReader.dataOffset(entry, readerAt)
+	if zipReader != nil {
+		offset, err = zipReader.dataOffset(entry, readerAt)
 	} else {
 		offset, err = entry.DataOffset()
 	}
@@ -494,7 +537,7 @@ func (z *ZIPService) readComicInfo(ctx context.Context, book database.Book, hint
 		UncompressedSize: entry.UncompressedSize64, Method: method, CRC32: entry.CRC32,
 		Encrypted: encrypted, EncScheme: scheme, EncCheckByte: check, EncAEVersion: ae,
 	}
-	if offset < 0 {
+	if offset < 0 || offset > size || entry.CompressedSize64 > uint64(size-offset) {
 		return nil, ErrInvalidZIP
 	}
 	compressed := make([]byte, int(entry.CompressedSize64))
@@ -587,7 +630,36 @@ func (r *RARService) readComicInfo(ctx context.Context, book database.Book, hint
 	return nil, ErrArchivePasswordInvalid
 }
 
-func (s *Service) syncLogicalBookFromPhysical(ctx context.Context, logicalID, version string, physical database.BookMetadata) (string, bool, error) {
+func (s *Service) syncLogicalSeriesFromPhysical(ctx context.Context, physicalSeriesID, logicalSeriesID string) error {
+	if physicalSeriesID == "" || logicalSeriesID == "" || physicalSeriesID == logicalSeriesID {
+		return nil
+	}
+	physSeries, err := s.store.SeriesByIDAny(ctx, physicalSeriesID, true)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	physMeta, err := s.store.SeriesMetadataByID(ctx, physSeries)
+	if err != nil {
+		return err
+	}
+	patch := database.SeriesComicInfoBackfill{
+		Publisher:        physMeta.Publisher,
+		ReadingDirection: physMeta.ReadingDirection,
+		Language:         physMeta.Language,
+		Summary:          physMeta.Summary,
+		IsNSFW:           physMeta.IsNSFW,
+	}
+	if patch.Publisher == "" && patch.ReadingDirection == "" && patch.Language == "" && patch.Summary == "" && !patch.IsNSFW {
+		return nil
+	}
+	return s.store.BackfillSeriesMetadataFromComicInfo(ctx, logicalSeriesID, patch)
+}
+
+func (s *Service) syncLogicalBookFromPhysical(ctx context.Context, job comicInfoJob, version string, physical database.BookMetadata) (string, bool, error) {
+	logicalID := job.logical.ID
 	logicalMeta, _, err := s.store.BookMetadataByID(ctx, logicalID)
 	if err != nil {
 		return "", false, err
@@ -599,6 +671,9 @@ func (s *Service) syncLogicalBookFromPhysical(ctx context.Context, logicalID, ve
 	if physical.ComicInfoStatus != ComicInfoParsed {
 		return physical.ComicInfoStatus, false, s.store.SetBookComicInfoSentinel(ctx, logicalID, version, physical.ComicInfoStatus)
 	}
+	if err := s.syncLogicalSeriesFromPhysical(ctx, job.book.SeriesID, job.logical.SeriesID); err != nil {
+		return "", false, err
+	}
 	meta := database.BookScrapedMetadata{
 		Title:            physical.Title,
 		Summary:          physical.Summary,
@@ -606,6 +681,7 @@ func (s *Service) syncLogicalBookFromPhysical(ctx context.Context, logicalID, ve
 		NumberSort:       physical.NumberSort,
 		ReleaseDate:      physical.ReleaseDate,
 		ISBN:             physical.ISBN,
+		BgmIsNSFW:        physical.BgmIsNSFW,
 		SeriesGroup:      physical.SeriesGroup,
 		StoryArc:         physical.StoryArc,
 		StoryArcNumber:   physical.StoryArcNumber,
@@ -627,7 +703,7 @@ func (s *Service) syncLogicalBookFromPhysical(ctx context.Context, logicalID, ve
 
 func (s *Service) syncLogicalBookMetadata(ctx context.Context, logicalID, version string, meta database.BookScrapedMetadata) (bool, error) {
 	err := s.store.BackfillBookComicInfo(ctx, logicalID, meta, false)
-	if errors.Is(err, database.ErrMetadataChanged) {
+	if errors.Is(err, database.ErrMetadataChanged) || errors.Is(err, database.ErrBookBangumiNSFWConflict) {
 		return false, s.syncLogicalBookSentinel(ctx, logicalID, version, meta.ComicInfoStatus)
 	}
 	if err != nil {

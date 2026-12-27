@@ -1212,45 +1212,7 @@ WHERE l.id=?`, id).Scan(
 	return item, nil
 }
 
-func (s *Store) UpsertLibrary(ctx context.Context, item Library) error {
-	now := nowText()
-	item.ID = strings.TrimSpace(item.ID)
-	item.ShortID = strings.TrimSpace(item.ShortID)
-	if item.ID == "" {
-		tsid := id.NewTSID()
-		item.ID = tsid
-		item.ShortID = tsid
-	} else if item.ShortID == "" {
-		if id.IsCanonicalTSID(item.ID) {
-			item.ShortID = item.ID
-		} else {
-			item.ShortID = id.NewTSID()
-		}
-	}
-	provider := item.EffectiveProvider()
-	if provider == "" {
-		return fmt.Errorf("unsupported library provider %q", item.ProviderType)
-	}
-	webdavAccountID := strings.TrimSpace(item.WebDAVAccountID)
-	gdriveAccountID := strings.TrimSpace(item.GDriveAccountID)
-	remoteAccountID := strings.TrimSpace(item.RemoteAccountID)
-	remoteTargetID := strings.TrimSpace(item.RemoteTargetID)
-	remoteSyncCursor := strings.TrimSpace(item.RemoteSyncCursor)
-	if IsRemoteMountProvider(provider) {
-		if item.CryptEnabled {
-			return ErrCryptUnsupportedProvider
-		}
-		if item.WatchEnabled {
-			return ErrLibraryWatchUnsupportedProvider
-		}
-		if remoteAccountID == "" {
-			return ErrRemoteAccountNotFound
-		}
-	} else if remoteAccountID != "" {
-		return ErrRemoteAccountKindMismatch
-	}
-	watchEnabled := item.WatchEnabled && provider == ProviderLocal && !item.CryptEnabled
-	const upsertSQL = `
+const upsertLibrarySQL = `
 INSERT INTO libraries(
  id,short_id,name,provider_type,root_cid,webdav_account_id,gdrive_account_id,remote_account_id,remote_target_id,remote_sync_cursor,root_path,enabled,watch_enabled,one_shot,oneshots_directory,cover_policy,created_at,updated_at
 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -1275,50 +1237,80 @@ ON CONFLICT(id) DO UPDATE SET
  oneshots_directory=excluded.oneshots_directory,
  cover_policy=excluded.cover_policy,
  updated_at=excluded.updated_at`
-	if provider == ProviderWebDAV {
-		err := s.WithTx(ctx, func(tx *sql.Tx) error {
-			var exists int
-			if err := tx.QueryRowContext(ctx, `SELECT 1 FROM webdav_accounts WHERE id=?`, webdavAccountID).Scan(&exists); err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
-					return ErrWebDAVAccountNotFound
-				}
-				return err
-			}
-			_, err := tx.ExecContext(ctx, upsertSQL,
-				item.ID, item.ShortID, strings.TrimSpace(item.Name), provider, strings.TrimSpace(item.RootCID),
-				webdavAccountID, "", "", "", "", strings.TrimSpace(item.RootPath),
-				item.Enabled, watchEnabled, item.OneShot, strings.TrimSpace(item.OneshotsDirectory), NormalizeLibraryCoverPolicy(item.CoverPolicy), now, now)
-			return err
-		})
-		if err == nil {
-			s.clearBasicAuthCache()
+
+func prepareLibraryForUpsert(item Library) (Library, string, error) {
+	item.ID = strings.TrimSpace(item.ID)
+	item.ShortID = strings.TrimSpace(item.ShortID)
+	if item.ID == "" {
+		tsid := id.NewTSID()
+		item.ID = tsid
+		item.ShortID = tsid
+	} else if item.ShortID == "" {
+		if id.IsCanonicalTSID(item.ID) {
+			item.ShortID = item.ID
+		} else {
+			item.ShortID = id.NewTSID()
 		}
-		return err
 	}
-	if provider == ProviderGDrive {
-		err := s.WithTx(ctx, func(tx *sql.Tx) error {
-			var exists int
-			if err := tx.QueryRowContext(ctx, `SELECT 1 FROM gdrive_accounts WHERE id=?`, gdriveAccountID).Scan(&exists); err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
-					return ErrGDriveAccountNotFound
-				}
-				return err
-			}
-			_, err := tx.ExecContext(ctx, upsertSQL,
-				item.ID, item.ShortID, strings.TrimSpace(item.Name), provider, strings.TrimSpace(item.RootCID),
-				"", gdriveAccountID, "", "", "", strings.TrimSpace(item.RootPath),
-				item.Enabled, watchEnabled, item.OneShot, strings.TrimSpace(item.OneshotsDirectory), NormalizeLibraryCoverPolicy(item.CoverPolicy), now, now)
-			return err
-		})
-		if err == nil {
-			s.clearBasicAuthCache()
-		}
-		return err
+	provider := item.EffectiveProvider()
+	if provider == "" {
+		return Library{}, "", fmt.Errorf("unsupported library provider %q", item.ProviderType)
 	}
+	item.WebDAVAccountID = strings.TrimSpace(item.WebDAVAccountID)
+	item.GDriveAccountID = strings.TrimSpace(item.GDriveAccountID)
+	item.RemoteAccountID = strings.TrimSpace(item.RemoteAccountID)
+	item.RemoteTargetID = strings.TrimSpace(item.RemoteTargetID)
+	item.RemoteSyncCursor = strings.TrimSpace(item.RemoteSyncCursor)
 	if IsRemoteMountProvider(provider) {
-		err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		if item.CryptEnabled {
+			return Library{}, "", ErrCryptUnsupportedProvider
+		}
+		if item.WatchEnabled {
+			return Library{}, "", ErrLibraryWatchUnsupportedProvider
+		}
+		if item.RemoteAccountID == "" {
+			return Library{}, "", ErrRemoteAccountNotFound
+		}
+	} else if item.RemoteAccountID != "" {
+		return Library{}, "", ErrRemoteAccountKindMismatch
+	}
+	return item, provider, nil
+}
+
+func upsertLibraryTx(ctx context.Context, tx *sql.Tx, item Library, provider, now string) error {
+	watchEnabled := item.WatchEnabled && provider == ProviderLocal && !item.CryptEnabled
+	coverPolicy := NormalizeLibraryCoverPolicy(item.CoverPolicy)
+	switch provider {
+	case ProviderWebDAV:
+		var exists int
+		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM webdav_accounts WHERE id=?`, item.WebDAVAccountID).Scan(&exists); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrWebDAVAccountNotFound
+			}
+			return err
+		}
+		_, err := tx.ExecContext(ctx, upsertLibrarySQL,
+			item.ID, item.ShortID, strings.TrimSpace(item.Name), provider, strings.TrimSpace(item.RootCID),
+			item.WebDAVAccountID, "", "", "", "", strings.TrimSpace(item.RootPath),
+			item.Enabled, watchEnabled, item.OneShot, strings.TrimSpace(item.OneshotsDirectory), coverPolicy, now, now)
+		return err
+	case ProviderGDrive:
+		var exists int
+		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM gdrive_accounts WHERE id=?`, item.GDriveAccountID).Scan(&exists); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrGDriveAccountNotFound
+			}
+			return err
+		}
+		_, err := tx.ExecContext(ctx, upsertLibrarySQL,
+			item.ID, item.ShortID, strings.TrimSpace(item.Name), provider, strings.TrimSpace(item.RootCID),
+			"", item.GDriveAccountID, "", "", "", strings.TrimSpace(item.RootPath),
+			item.Enabled, watchEnabled, item.OneShot, strings.TrimSpace(item.OneshotsDirectory), coverPolicy, now, now)
+		return err
+	default:
+		if IsRemoteMountProvider(provider) {
 			var acctKind string
-			if err := tx.QueryRowContext(ctx, `SELECT kind FROM remote_accounts WHERE id=?`, remoteAccountID).Scan(&acctKind); err != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT kind FROM remote_accounts WHERE id=?`, item.RemoteAccountID).Scan(&acctKind); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return ErrRemoteAccountNotFound
 				}
@@ -1327,21 +1319,45 @@ ON CONFLICT(id) DO UPDATE SET
 			if !RemoteAccountKindMatchesProvider(acctKind, provider) {
 				return ErrRemoteAccountKindMismatch
 			}
-			_, err := tx.ExecContext(ctx, upsertSQL,
+			_, err := tx.ExecContext(ctx, upsertLibrarySQL,
 				item.ID, item.ShortID, strings.TrimSpace(item.Name), provider, strings.TrimSpace(item.RootCID),
-				"", "", remoteAccountID, remoteTargetID, remoteSyncCursor, strings.TrimSpace(item.RootPath),
-				item.Enabled, false, false, "", NormalizeLibraryCoverPolicy(item.CoverPolicy), now, now)
+				"", "", item.RemoteAccountID, item.RemoteTargetID, item.RemoteSyncCursor, strings.TrimSpace(item.RootPath),
+				item.Enabled, false, false, "", coverPolicy, now, now)
 			return err
-		})
-		if err == nil {
-			s.clearBasicAuthCache()
 		}
+		_, err := tx.ExecContext(ctx, upsertLibrarySQL,
+			item.ID, item.ShortID, strings.TrimSpace(item.Name), provider, strings.TrimSpace(item.RootCID),
+			item.WebDAVAccountID, item.GDriveAccountID, "", "", "", strings.TrimSpace(item.RootPath),
+			item.Enabled, watchEnabled, item.OneShot, strings.TrimSpace(item.OneshotsDirectory), coverPolicy, now, now)
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, upsertSQL,
-		item.ID, item.ShortID, strings.TrimSpace(item.Name), provider, strings.TrimSpace(item.RootCID),
-		webdavAccountID, gdriveAccountID, "", "", "", strings.TrimSpace(item.RootPath),
-		item.Enabled, watchEnabled, item.OneShot, strings.TrimSpace(item.OneshotsDirectory), NormalizeLibraryCoverPolicy(item.CoverPolicy), now, now)
+}
+
+func (s *Store) UpsertLibrary(ctx context.Context, item Library) error {
+	return s.UpsertLibraryWithCryptSecret(ctx, item, nil)
+}
+
+// UpsertLibraryWithCryptSecret atomically creates or updates a library and, when
+// cryptSecret is non-nil, validates and persists its Rclone Crypt parameters in the
+// same SQLite transaction so a failure never leaves a half-configured plaintext library.
+func (s *Store) UpsertLibraryWithCryptSecret(ctx context.Context, item Library, cryptSecret *LibraryCryptSecret) error {
+	if cryptSecret != nil && cryptSecret.Enabled {
+		item.CryptEnabled = true
+	}
+	prepared, provider, err := prepareLibraryForUpsert(item)
+	if err != nil {
+		return err
+	}
+	now := nowText()
+	err = s.WithTx(ctx, func(tx *sql.Tx) error {
+		if err := upsertLibraryTx(ctx, tx, prepared, provider, now); err != nil {
+			return err
+		}
+		if cryptSecret != nil {
+			return updateLibraryCryptSecretTx(ctx, tx, prepared.ID, *cryptSecret, now)
+		}
+		return nil
+	})
 	if err == nil {
 		s.clearBasicAuthCache()
 	}

@@ -5,7 +5,7 @@ import (
 	"database/sql"
 )
 
-func ensureV410RemoteMountSchema(db *sql.DB) error {
+func ensureRemoteMountTables(db *sql.DB) error {
 	if _, err := db.Exec(`
 CREATE TABLE IF NOT EXISTS remote_accounts (
   id TEXT PRIMARY KEY,
@@ -21,6 +21,20 @@ CREATE TABLE IF NOT EXISTS remote_accounts (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 )`); err != nil {
+		return err
+	}
+	_, err := db.Exec(`
+CREATE TABLE IF NOT EXISTS remote_series_cover_revs (
+  series_id TEXT PRIMARY KEY,
+  cover_rev TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(series_id) REFERENCES series(id) ON DELETE CASCADE
+) WITHOUT ROWID`)
+	return err
+}
+
+func ensureV410RemoteMountSchema(db *sql.DB) error {
+	if err := ensureRemoteMountTables(db); err != nil {
 		return err
 	}
 

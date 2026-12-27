@@ -20,7 +20,7 @@ func (s *Store) RecordArchiveIndexBuild(
 	duration time.Duration,
 ) error {
 	now := nowText()
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.execOptionalBounded(ctx, `
 INSERT INTO zip_indexes(
  book_id,version,page_count,index_json,index_duration_ns,created_at,updated_at
 ) VALUES(?,?,?,?,?,?,?)
@@ -180,7 +180,7 @@ func (s *Store) RecordEPUBArchiveIndexBuild(
 ) (bool, error) {
 	now := nowText()
 	modeGuard := normalizeEPUBExpectedMode(expectedMode)
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.execOptionalBounded(ctx, `
 INSERT INTO zip_indexes(
  book_id,version,page_count,index_json,index_duration_ns,created_at,updated_at
 )
@@ -226,7 +226,7 @@ func (s *Store) RecordBookEPUBState(ctx context.Context, bookID, version, layout
 		readingDir = ""
 	}
 	modeGuard := normalizeEPUBExpectedMode(expectedMode)
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.execOptionalBounded(ctx, `
 UPDATE books SET epub_layout=?,epub_layout_version=?,reading_dir_hint=?
 WHERE id=?
   AND (CASE WHEN epub_mode_override = 'force_images' THEN 'force_images' ELSE 'auto' END) = ?
@@ -603,6 +603,13 @@ func (s *Store) flushDownloadStatsOnce() error {
 	return nil
 }
 
+// ConnWithBoundedBusy borrows a connection from the main pool with PRAGMA busy_timeout
+// temporarily capped to maxBusy (and further clamped to any shorter ctx.Deadline),
+// restoring the pool's original busy_timeout (or discarding the conn on failure) on release.
+func (s *Store) ConnWithBoundedBusy(ctx context.Context, maxBusy time.Duration) (*sql.Conn, func(), error) {
+	return s.connWithBoundedBusy(ctx, maxBusy)
+}
+
 func (s *Store) connWithBoundedBusy(ctx context.Context, maxBusy time.Duration) (*sql.Conn, func(), error) {
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
@@ -613,7 +620,13 @@ func (s *Store) connWithBoundedBusy(ctx context.Context, maxBusy time.Duration) 
 		_ = conn.Close()
 		return nil, nil, err
 	}
-	target := min(previous, max(int64(0), maxBusy.Milliseconds()))
+	effective := max(time.Duration(0), maxBusy)
+	if deadline, ok := ctx.Deadline(); ok {
+		if rem := max(time.Duration(0), time.Until(deadline)); rem < effective {
+			effective = rem
+		}
+	}
+	target := min(previous, effective.Milliseconds())
 	if target == previous {
 		return conn, func() { _ = conn.Close() }, nil
 	}
@@ -630,6 +643,78 @@ func (s *Store) connWithBoundedBusy(ctx context.Context, maxBusy time.Duration) 
 			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		}
 	}, nil
+}
+
+var errOptionalWriteBusyTimeout = errors.New("sqlite_busy: optional cache write busy grace exceeded")
+
+func (s *Store) execOptionalBounded(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if !OptionalCacheWrites(ctx) {
+		return s.db.ExecContext(ctx, query, args...)
+	}
+	writeCtx, cancel := context.WithTimeout(ctx, downloadStatsBusyGrace)
+	defer cancel()
+	conn, release, err := s.connWithBoundedBusy(writeCtx, downloadStatsBusyGrace)
+	if err != nil {
+		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			return nil, errOptionalWriteBusyTimeout
+		}
+		return nil, err
+	}
+	defer release()
+	res, err := conn.ExecContext(writeCtx, query, args...)
+	if err != nil && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+		return nil, errOptionalWriteBusyTimeout
+	}
+	return res, err
+}
+
+func (s *Store) withOptionalBoundedTx(ctx context.Context, fn func(context.Context, *sql.Tx) error) error {
+	if !OptionalCacheWrites(ctx) {
+		return s.WithTxCtx(ctx, fn)
+	}
+	writeCtx, cancel := context.WithTimeout(ctx, downloadStatsBusyGrace)
+	defer cancel()
+	conn, release, err := s.connWithBoundedBusy(writeCtx, downloadStatsBusyGrace)
+	if err != nil {
+		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			return errOptionalWriteBusyTimeout
+		}
+		return err
+	}
+	defer release()
+	if err := withConnTxCtx(writeCtx, conn, fn); err != nil {
+		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			return errOptionalWriteBusyTimeout
+		}
+		return err
+	}
+	return nil
+}
+
+// UpsertDownloadURLCache persists a resolved 115 download URL, honoring OptionalCacheWrites
+// bounded busy timeout so page reads never stall 30s on SQLite write locks.
+func (s *Store) UpsertDownloadURLCache(
+	ctx context.Context,
+	cacheKey, pickCode, uaHash, rawURL, userAgent, expireAt, createdAt string,
+) error {
+	_, err := s.execOptionalBounded(ctx, `
+INSERT INTO downurl_cache(cache_key,pick_code,ua_hash,url,user_agent,expire_at,created_at)
+VALUES(?,?,?,?,?,?,?)
+ON CONFLICT(cache_key) DO UPDATE SET
+ url=excluded.url,user_agent=excluded.user_agent,expire_at=excluded.expire_at,created_at=excluded.created_at`,
+		cacheKey, pickCode, uaHash, rawURL, userAgent, expireAt, createdAt)
+	return err
+}
+
+// DeleteDownloadURLCache removes a cached 115 download URL (optionally matching failedURL),
+// honoring OptionalCacheWrites bounded busy timeout.
+func (s *Store) DeleteDownloadURLCache(ctx context.Context, cacheKey, failedURL string) error {
+	if failedURL != "" {
+		_, err := s.execOptionalBounded(ctx, `DELETE FROM downurl_cache WHERE cache_key=? AND url=?`, cacheKey, failedURL)
+		return err
+	}
+	_, err := s.execOptionalBounded(ctx, `DELETE FROM downurl_cache WHERE cache_key=?`, cacheKey)
+	return err
 }
 
 func (s *Store) writeDownloadStatBounded(ctx context.Context, bookID string, delta pendingDownloadStat, maxBusy time.Duration) error {

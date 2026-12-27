@@ -18,6 +18,63 @@ var (
 	ErrBookBangumiNSFWConflict  = errors.New("所属系列已锁定为非 NSFW，无法绑定 NSFW 单卷")
 )
 
+// seriesHasNSFWBookTx reports whether any book under seriesID carries bgm_is_nsfw=1.
+// Uses idx_books_series_number(series_id, ...) + book_metadata primary key.
+func seriesHasNSFWBookTx(ctx context.Context, tx *sql.Tx, seriesID string) (bool, error) {
+	var hasNSFW bool
+	err := tx.QueryRowContext(ctx, `
+SELECT EXISTS (
+  SELECT 1 FROM books b CROSS JOIN book_metadata bm ON bm.book_id=b.id
+  WHERE b.series_id=? AND bm.bgm_is_nsfw=1
+)`, seriesID).Scan(&hasNSFW)
+	return hasNSFW, err
+}
+
+// enforceParentSeriesNSFWForBookTx enforces the single storage-layer invariant that any
+// book with bgm_is_nsfw=1 must belong to a series with is_nsfw=1. When the parent series
+// is explicitly locked safe (nsfw_lock=1 AND is_nsfw=0), it fails closed with
+// ErrBookBangumiNSFWConflict so R18 volumes are never exposed to non-NSFW users.
+func enforceParentSeriesNSFWForBookTx(ctx context.Context, tx *sql.Tx, seriesID, now string) error {
+	var nsfw, nsfwLock bool
+	err := tx.QueryRowContext(ctx, `
+SELECT coalesce(is_nsfw,0), coalesce(nsfw_lock,0)
+FROM series_metadata WHERE series_id=?`, seriesID).Scan(&nsfw, &nsfwLock)
+	if errors.Is(err, sql.ErrNoRows) {
+		_, err = tx.ExecContext(ctx, `
+INSERT INTO series_metadata(series_id,status,cover_source,scrape_status,is_nsfw,updated_at)
+VALUES(?,?,?,?,1,?)`, seriesID, "ONGOING", CoverSourceAuto, ScrapeStatusNone, now)
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	if nsfw {
+		return nil
+	}
+	if nsfwLock {
+		return ErrBookBangumiNSFWConflict
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE series_metadata SET is_nsfw=1,updated_at=? WHERE series_id=?`, now, seriesID)
+	return err
+}
+
+// enforceSeriesNSFWForExistingBooksTx ensures writing is_nsfw=0 to series_metadata cannot
+// violate the child-to-parent NSFW invariant when any book in the series has bgm_is_nsfw=1.
+func enforceSeriesNSFWForExistingBooksTx(ctx context.Context, tx *sql.Tx, m *SeriesMetadata) error {
+	if m == nil || m.IsNSFW {
+		return nil
+	}
+	hasNSFW, err := seriesHasNSFWBookTx(ctx, tx, m.SeriesID)
+	if err != nil || !hasNSFW {
+		return err
+	}
+	if m.NSFWLock {
+		return ErrBookBangumiNSFWConflict
+	}
+	m.IsNSFW = true
+	return nil
+}
+
 // ClearStaleBangumiBookTitle clears the previous Bangumi projection inside the
 // transaction that replaces an adult volume binding during archive backfill.
 func ClearStaleBangumiBookTitle(ctx context.Context, tx *sql.Tx, bookID string) (bool, error) {
@@ -64,10 +121,7 @@ WHERE b.id=? AND l.enabled=1 AND NOT EXISTS (SELECT 1 FROM union_layers WHERE me
 		return ErrMetadataChanged
 	}
 	if bind && incoming.BgmIsNSFW {
-		if !nsfw && nsfwLock {
-			return ErrBookBangumiNSFWConflict
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE series_metadata SET is_nsfw=1,updated_at=? WHERE series_id=?`, nowText(), seriesID); err != nil {
+		if err := enforceParentSeriesNSFWForBookTx(ctx, tx, seriesID, nowText()); err != nil {
 			return err
 		}
 	}

@@ -18,10 +18,16 @@ const (
 	legacyV3CodenameQuote = "愿人类的夜晚，会是个平静祥和的时代。—— 初濑野阿尔法，《横滨购物纪行》"
 )
 
+func trimSingleVPrefix(s string) string {
+	if len(s) > 0 && (s[0] == 'v' || s[0] == 'V') {
+		return s[1:]
+	}
+	return s
+}
+
 // CodenameForVersion returns the major-version codename and quote for 4.x and historical 3.x builds.
 func CodenameForVersion(ver string) (string, string) {
-	v := strings.TrimSpace(ver)
-	v = strings.TrimPrefix(strings.TrimPrefix(v, "v"), "V")
+	v := trimSingleVPrefix(strings.TrimSpace(ver))
 	switch {
 	case strings.HasPrefix(v, "4."):
 		return Codename, CodenameQuote
@@ -43,7 +49,7 @@ func IsOfficialReleaseVersion(ver string) bool {
 	if strings.Contains(lower, "dev") || strings.Contains(lower, "preview") || strings.Contains(lower, "local") {
 		return false
 	}
-	s = strings.TrimPrefix(strings.TrimPrefix(s, "v"), "V")
+	s = trimSingleVPrefix(s)
 	parts := strings.Split(s, ".")
 	if len(parts) != 3 {
 		return false

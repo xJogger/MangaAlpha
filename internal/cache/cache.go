@@ -67,7 +67,7 @@ type Manager struct {
 	root    string
 	diskOps *DiskOpsForTest
 
-	pageWrites   sync.Mutex
+	pageWrites   *semaphore.Weighted
 	rangeWrites  *semaphore.Weighted
 	mu           sync.Mutex
 	inflight     map[flightKey]*flight
@@ -125,6 +125,7 @@ func newManager(store *database.Store, root string, ops *DiskOpsForTest) (*Manag
 		store:           store,
 		root:            root,
 		diskOps:         ops,
+		pageWrites:      semaphore.NewWeighted(1),
 		rangeWrites:     semaphore.NewWeighted(1),
 		inflight:        make(map[flightKey]*flight),
 		closeCtx:        closeCtx,
@@ -186,12 +187,44 @@ func (m *Manager) GetOrLoad(
 	maxBytes int64,
 	loader func(context.Context) ([]byte, error),
 ) ([]byte, bool, error) {
-	data, hit, joined, err := m.getOrLoad(ctx, cacheType, key, maxBytes, loader)
-	if joined && ctx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
-		// A background load can have a shorter lifetime than this caller.
-		data, hit, _, err = m.getOrLoad(ctx, cacheType, key, maxBytes, loader)
+	for {
+		data, hit, joined, err := m.getOrLoad(ctx, cacheType, key, maxBytes, loader)
+		if !joined || ctx.Err() != nil || (!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled)) {
+			return data, hit, err
+		}
+		// A background load can have a shorter lifetime than this caller; retry until
+		// we either own the flight or our own context is canceled.
 	}
-	return data, hit, err
+}
+
+func (m *Manager) persistLoadedEntry(
+	runCtx, closeCtx context.Context,
+	cacheType, key string,
+	data []byte,
+	maxBytes int64,
+) error {
+	writeCtx := runCtx
+	if cacheType == TypeRange {
+		var cancel context.CancelFunc
+		writeCtx, cancel = context.WithTimeout(context.WithoutCancel(runCtx), rangeWriteGrace)
+		if closeCtx != nil {
+			stopWriteClose := context.AfterFunc(closeCtx, cancel)
+			defer stopWriteClose()
+		}
+		defer cancel()
+	} else if database.OptionalCacheWrites(runCtx) {
+		var cancel context.CancelFunc
+		writeCtx, cancel = context.WithTimeout(runCtx, accessTouchBusyGrace)
+		defer cancel()
+	}
+	err := m.put(writeCtx, cacheType, key, data, maxBytes, true)
+	if !database.OptionalCacheWrites(runCtx) {
+		return err
+	}
+	if isOptionalDiskSpaceError(err) || ((cacheType == TypeRange || runCtx.Err() == nil) && errors.Is(err, context.DeadlineExceeded)) {
+		return nil // The downloaded block/page can still be used by an active caller.
+	}
+	return err
 }
 
 func (m *Manager) getOrLoad(
@@ -240,21 +273,7 @@ func (m *Manager) getOrLoad(
 		if err == nil && !hit {
 			data, err = loader(runCtx)
 			if err == nil {
-				writeCtx := runCtx
-				if cacheType == TypeRange {
-					var cancel context.CancelFunc
-					writeCtx, cancel = context.WithTimeout(context.WithoutCancel(runCtx), rangeWriteGrace)
-					if closeCtx != nil {
-						stopWriteClose := context.AfterFunc(closeCtx, cancel)
-						defer stopWriteClose()
-					}
-					defer cancel()
-				}
-				err = m.put(writeCtx, cacheType, key, data, maxBytes, true)
-				if database.OptionalCacheWrites(runCtx) &&
-					((cacheType == TypeRange && errors.Is(err, context.DeadlineExceeded)) || isOptionalDiskSpaceError(err)) {
-					err = nil // The downloaded block/page can still be used by an active caller.
-				}
+				err = m.persistLoadedEntry(runCtx, closeCtx, cacheType, key, data, maxBytes)
 			}
 		}
 		current.data, current.hit, current.err = data, hit, err
@@ -563,16 +582,86 @@ func (m *Manager) Put(ctx context.Context, cacheType, key string, data []byte, m
 	return m.put(ctx, cacheType, key, data, maxBytes, false)
 }
 
-func (m *Manager) put(ctx context.Context, cacheType, key string, data []byte, maxBytes int64, fromLoad bool) error {
-	if cacheType == TypePage || cacheType == TypePDFPage {
-		m.pageWrites.Lock()
-		defer m.pageWrites.Unlock()
+func (m *Manager) acquireWriteSlot(ctx context.Context, cacheType string) (func(), error) {
+	switch cacheType {
+	case TypePage, TypePDFPage:
+		if err := m.pageWrites.Acquire(ctx, 1); err != nil {
+			return nil, err
+		}
+		return func() { m.pageWrites.Release(1) }, nil
+	case TypeRange:
+		if err := m.rangeWrites.Acquire(ctx, 1); err != nil {
+			return nil, err
+		}
+		return func() { m.rangeWrites.Release(1) }, nil
+	default:
+		return nil, fmt.Errorf("unknown cache type %q", cacheType)
 	}
-	path := m.path(cacheType, key)
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
+}
+
+func rollbackCacheTx(conn *sql.Conn, tx *sql.Tx) {
+	if tx != nil {
+		if err := tx.Rollback(); err == nil {
+			return
+		}
 	}
+	if conn == nil {
+		return
+	}
+	rbCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := conn.ExecContext(rbCtx, "ROLLBACK"); err != nil {
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+	}
+}
+
+const upsertCacheEntrySQL = `
+INSERT INTO cache_entries(cache_key,cache_type,path,size,last_access_at,created_at)
+VALUES(?,?,?,?,?,?)
+ON CONFLICT(cache_key) DO UPDATE SET
+ cache_type=excluded.cache_type,path=excluded.path,size=excluded.size,last_access_at=excluded.last_access_at`
+
+func (m *Manager) commitDifferentSizeOverwrite(
+	ctx context.Context,
+	pinnedConn *sql.Conn,
+	cacheType, key, path, tempName string,
+	size int,
+	now string,
+	renameFn func(string, string) error,
+) (bool, error) {
+	conn := pinnedConn
+	if conn == nil {
+		var err error
+		conn, err = m.store.DB().Conn(ctx)
+		if err != nil {
+			return false, err
+		}
+		defer conn.Close()
+	}
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			rollbackCacheTx(conn, tx)
+		}
+	}()
+	if _, err := tx.ExecContext(ctx, upsertCacheEntrySQL, key, cacheType, path, size, now, now); err != nil {
+		return false, err
+	}
+	if err := renameFn(tempName, path); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return true, err
+	}
+	committed = true
+	return true, nil
+}
+
+func (m *Manager) diskFileOps() (func(string) error, func(string, string) error) {
 	removeFn := os.Remove
 	renameFn := os.Rename
 	if m.diskOps != nil {
@@ -583,6 +672,54 @@ func (m *Manager) put(ctx context.Context, cacheType, key string, data []byte, m
 			renameFn = m.diskOps.Rename
 		}
 	}
+	return removeFn, renameFn
+}
+
+func wrapOptionalPutErr(ctx context.Context, fromLoad bool, op string, err error) error {
+	if fromLoad {
+		return database.OptionalCacheWriteError(ctx, op, err)
+	}
+	return err
+}
+
+func (m *Manager) commitCacheEntry(
+	ctx, writeCtx context.Context,
+	db cacheQueries,
+	pinnedConn *sql.Conn,
+	cacheType, key, path, tempName string,
+	size int,
+	now string,
+	fromLoad bool,
+	renameFn func(string, string) error,
+) (bool, error) {
+	prevInfo, prevErr := os.Stat(path)
+	existedSamePath := prevErr == nil
+	existedSameSize := existedSamePath && prevInfo.Size() == int64(size)
+	if existedSamePath && !existedSameSize {
+		// Different-size overwrite: acquire the SQLite write lock and update metadata before
+		// replacing the on-disk file so SQLITE_BUSY or rename errors leave both intact.
+		didRename, err := m.commitDifferentSizeOverwrite(writeCtx, pinnedConn, cacheType, key, path, tempName, size, now, renameFn)
+		return didRename, wrapOptionalPutErr(ctx, fromLoad, "upsert "+cacheType+" cache entry", err)
+	}
+	if err := renameFn(tempName, path); err != nil {
+		return false, err
+	}
+	if _, err := db.ExecContext(writeCtx, upsertCacheEntrySQL, key, cacheType, path, size, now, now); err != nil {
+		if !existedSameSize {
+			_ = m.remove(cacheType, key)
+		}
+		return true, wrapOptionalPutErr(ctx, fromLoad, "upsert "+cacheType+" cache entry", err)
+	}
+	return true, nil
+}
+
+func (m *Manager) put(ctx context.Context, cacheType, key string, data []byte, maxBytes int64, fromLoad bool) error {
+	path := m.path(cacheType, key)
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	removeFn, renameFn := m.diskFileOps()
 	tempName, err := m.stageTempFile(dir, data, removeFn)
 	if err != nil {
 		return err
@@ -593,13 +730,20 @@ func (m *Manager) put(ctx context.Context, cacheType, key string, data []byte, m
 			_ = removeFn(tempName)
 		}
 	}()
-	if cacheType == TypeRange {
-		if err := m.rangeWrites.Acquire(ctx, 1); err != nil {
-			return err
-		}
-		defer m.rangeWrites.Release(1)
+
+	writeCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline && database.OptionalCacheWrites(ctx) {
+		var cancel context.CancelFunc
+		writeCtx, cancel = context.WithTimeout(ctx, accessTouchBusyGrace)
+		defer cancel()
 	}
-	if err := ctx.Err(); err != nil {
+
+	releaseSlot, err := m.acquireWriteSlot(writeCtx, cacheType)
+	if err != nil {
+		return err
+	}
+	defer releaseSlot()
+	if err := writeCtx.Err(); err != nil {
 		return err
 	}
 	if fromLoad {
@@ -609,48 +753,34 @@ func (m *Manager) put(ctx context.Context, cacheType, key string, data []byte, m
 			return nil
 		}
 	}
+
 	var db cacheQueries = m.store.DB()
-	_, hasDeadline := ctx.Deadline()
-	if (fromLoad && cacheType == TypeRange) || (hasDeadline && database.OptionalCacheWrites(ctx)) {
-		conn, release, err := rangeWriteConnection(ctx, m.store.DB())
+	var pinnedConn *sql.Conn
+	if (fromLoad && cacheType == TypeRange) || database.OptionalCacheWrites(ctx) {
+		conn, release, err := rangeWriteConnection(writeCtx, m.store.DB())
 		if err != nil {
-			if fromLoad {
-				return database.OptionalCacheWriteError(ctx, "prepare "+cacheType+" cache write", err)
-			}
-			return err
+			return wrapOptionalPutErr(ctx, fromLoad, "prepare "+cacheType+" cache write", err)
 		}
 		defer release()
 		db = conn
+		pinnedConn = conn
 	}
-	prevInfo, prevErr := os.Stat(path)
-	existedSameSize := prevErr == nil && prevInfo.Size() == int64(len(data))
-	if err := renameFn(tempName, path); err != nil {
-		return err
-	}
-	renamed = true
+
+	var prevDBType string
+	_ = db.QueryRowContext(writeCtx, `SELECT cache_type FROM cache_entries WHERE cache_key=?`, key).Scan(&prevDBType)
+
 	nowTime := time.Now().UTC()
 	now := nowTime.Format(time.RFC3339Nano)
-	_, err = db.ExecContext(ctx, `
-INSERT INTO cache_entries(cache_key,cache_type,path,size,last_access_at,created_at)
-VALUES(?,?,?,?,?,?)
-ON CONFLICT(cache_key) DO UPDATE SET
- cache_type=excluded.cache_type,path=excluded.path,size=excluded.size,last_access_at=excluded.last_access_at`,
-		key, cacheType, path, len(data), now, now)
+	renamed, err = m.commitCacheEntry(ctx, writeCtx, db, pinnedConn, cacheType, key, path, tempName, len(data), now, fromLoad, renameFn)
 	if err != nil {
-		if !existedSameSize {
-			_ = m.remove(cacheType, key)
-		}
-		if fromLoad {
-			return database.OptionalCacheWriteError(ctx, "upsert "+cacheType+" cache entry", err)
-		}
 		return err
 	}
-	m.markAccessTouched(cacheType, key, nowTime)
-	err = m.enforceLimit(ctx, db, cacheType, maxBytes)
-	if fromLoad {
-		return database.OptionalCacheWriteError(ctx, "enforce "+cacheType+" cache limit", err)
+	if prevDBType != "" && prevDBType != cacheType {
+		// cache_entries primary key is cache_key; remove superseded file from previous type bucket.
+		_ = m.remove(prevDBType, key)
 	}
-	return err
+	m.markAccessTouched(cacheType, key, nowTime)
+	return wrapOptionalPutErr(ctx, fromLoad, "enforce "+cacheType+" cache limit", m.enforceLimit(writeCtx, db, cacheType, maxBytes))
 }
 
 func (m *Manager) Clear(ctx context.Context, cacheType string) error {
@@ -662,8 +792,10 @@ func (m *Manager) Clear(ctx context.Context, cacheType string) error {
 		types = []string{TypePage, TypePDFPage}
 	}
 	if cacheType != TypeRange {
-		m.pageWrites.Lock()
-		defer m.pageWrites.Unlock()
+		if err := m.pageWrites.Acquire(ctx, 1); err != nil {
+			return err
+		}
+		defer m.pageWrites.Release(1)
 	}
 	if cacheType == TypeRange || cacheType == "" || cacheType == "all" {
 		if err := m.rangeWrites.Acquire(ctx, 1); err != nil {
@@ -729,20 +861,37 @@ SELECT cache_type,file_count,total_bytes FROM cache_stats_rollup`)
 }
 
 func (m *Manager) EnforceLimit(ctx context.Context, cacheType string, maxBytes int64) error {
-	switch cacheType {
-	case TypePage, TypePDFPage:
-		m.pageWrites.Lock()
-		defer m.pageWrites.Unlock()
-	case TypeRange:
-		if err := m.rangeWrites.Acquire(ctx, 1); err != nil {
-			return err
-		}
-		defer m.rangeWrites.Release(1)
-	default:
-		return fmt.Errorf("unknown cache type %q", cacheType)
+	releaseSlot, err := m.acquireWriteSlot(ctx, cacheType)
+	if err != nil {
+		return err
 	}
+	defer releaseSlot()
 	defer m.statsCleanup.Add(1)
 	return m.enforceLimit(ctx, m.store.DB(), cacheType, maxBytes)
+}
+
+type bookPageVictim struct{ key, cacheType string }
+
+func (m *Manager) listBookPageVictims(ctx context.Context, bookID string) ([]bookPageVictim, error) {
+	// Unary + suppresses idx_cache_entries_type_access so SQLite performs an
+	// O(log N + K) primary-key range scan on cache_key instead of scanning all page rows.
+	rows, err := m.store.DB().QueryContext(ctx, `
+SELECT cache_key, cache_type FROM cache_entries
+WHERE +cache_type IN (?,?) AND cache_key >= ? AND cache_key < ?`,
+		TypePage, TypePDFPage, bookID+":", bookID+";")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var victims []bookPageVictim
+	for rows.Next() {
+		var v bookPageVictim
+		if err := rows.Scan(&v.key, &v.cacheType); err != nil {
+			return nil, err
+		}
+		victims = append(victims, v)
+	}
+	return victims, rows.Err()
 }
 
 // DeleteBookPages removes cached decrypted/decompressed page entries belonging to
@@ -751,8 +900,10 @@ func (m *Manager) DeleteBookPages(ctx context.Context, bookIDs []string) error {
 	if m == nil || len(bookIDs) == 0 {
 		return nil
 	}
-	m.pageWrites.Lock()
-	defer m.pageWrites.Unlock()
+	if err := m.pageWrites.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer m.pageWrites.Release(1)
 	defer m.statsCleanup.Add(1)
 	seen := make(map[string]bool, len(bookIDs))
 	for _, bookID := range bookIDs {
@@ -760,27 +911,8 @@ func (m *Manager) DeleteBookPages(ctx context.Context, bookIDs []string) error {
 			continue
 		}
 		seen[bookID] = true
-		prefix := bookID + ":"
-		type item struct{ key, cacheType string }
-		var victims []item
-		if err := func() error {
-			rows, err := m.store.DB().QueryContext(ctx, `
-SELECT cache_key, cache_type FROM cache_entries
-WHERE cache_type IN (?,?) AND cache_key >= ? AND cache_key < ?`,
-				TypePage, TypePDFPage, prefix, bookID+";")
-			if err != nil {
-				return err
-			}
-			defer rows.Close()
-			for rows.Next() {
-				var v item
-				if err := rows.Scan(&v.key, &v.cacheType); err != nil {
-					return err
-				}
-				victims = append(victims, v)
-			}
-			return rows.Err()
-		}(); err != nil {
+		victims, err := m.listBookPageVictims(ctx, bookID)
+		if err != nil {
 			return err
 		}
 		for _, v := range victims {
@@ -788,7 +920,7 @@ WHERE cache_type IN (?,?) AND cache_key >= ? AND cache_key < ?`,
 				return err
 			}
 			if _, err := m.store.DB().ExecContext(ctx,
-				`DELETE FROM cache_entries WHERE cache_key=? AND cache_type IN (?,?)`, v.key, TypePage, TypePDFPage); err != nil {
+				`DELETE FROM cache_entries WHERE cache_key=? AND +cache_type IN (?,?)`, v.key, TypePage, TypePDFPage); err != nil {
 				return err
 			}
 		}
@@ -864,59 +996,137 @@ func rangeWriteConnection(ctx context.Context, db *sql.DB) (*sql.Conn, func(), e
 	}, nil
 }
 
-func (m *Manager) enforceLimit(ctx context.Context, db cacheQueries, cacheType string, maxBytes int64) error {
-	if maxBytes <= 0 {
-		return nil
-	}
-	other := cacheType
-	switch cacheType {
-	case TypePage:
-		other = TypePDFPage
-	case TypePDFPage:
-		other = TypePage
-	}
-	var total int64
-	if err := db.QueryRowContext(ctx,
-		`SELECT coalesce(sum(total_bytes),0) FROM cache_stats_rollup WHERE cache_type IN (?,?)`, cacheType, other).Scan(&total); err != nil {
-		return err
-	}
-	if total <= maxBytes {
-		return nil
-	}
+type evictionVictim struct {
+	key, cacheType string
+	size           int64
+	lastAccessAt   string
+}
+
+func queryOldestCacheEntries(ctx context.Context, db cacheQueries, cacheType string, limit int) ([]evictionVictim, error) {
 	rows, err := db.QueryContext(ctx, `
-SELECT cache_key,cache_type,size FROM cache_entries
-WHERE cache_type IN (?,?) ORDER BY last_access_at ASC`, cacheType, other)
+SELECT cache_key,cache_type,size,last_access_at FROM cache_entries
+WHERE cache_type=? ORDER BY last_access_at ASC LIMIT ?`, cacheType, limit)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer rows.Close()
-	type victim struct {
-		key, cacheType string
-		size           int64
-	}
-	var victims []victim
-	for rows.Next() && total > maxBytes {
-		var item victim
-		if err := rows.Scan(&item.key, &item.cacheType, &item.size); err != nil {
-			return err
+	out := make([]evictionVictim, 0, limit)
+	for rows.Next() {
+		var item evictionVictim
+		if err := rows.Scan(&item.key, &item.cacheType, &item.size, &item.lastAccessAt); err != nil {
+			return nil, err
 		}
-		victims = append(victims, item)
-		total -= item.size
+		out = append(out, item)
 	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
+	return out, rows.Err()
+}
+
+func (m *Manager) deleteEvictionVictims(ctx context.Context, db cacheQueries, victims []evictionVictim) error {
 	for _, item := range victims {
 		if err := m.remove(item.cacheType, item.key); err != nil {
 			return err
 		}
 		if _, err := db.ExecContext(ctx,
-			`DELETE FROM cache_entries WHERE cache_key=? AND cache_type IN (?,?)`, item.key, cacheType, other); err != nil {
+			`DELETE FROM cache_entries WHERE cache_key=? AND cache_type=?`, item.key, item.cacheType); err != nil {
 			return fmt.Errorf("evict cache entry: %w", err)
 		}
 	}
 	return nil
+}
+
+func mergeOldestCacheVictims(a, b []evictionVictim, batchSize int, total, maxBytes int64) ([]evictionVictim, int64) {
+	victims := make([]evictionVictim, 0)
+	i, j := 0, 0
+	for total > maxBytes {
+		hasA, hasB := i < len(a), j < len(b)
+		if !hasA && !hasB {
+			break
+		}
+		// Stop before advancing past an exhausted full page because older rows may still exist in that type.
+		if !hasA && len(a) == batchSize {
+			break
+		}
+		if !hasB && len(b) == batchSize {
+			break
+		}
+		var pick evictionVictim
+		if hasA && (!hasB || a[i].lastAccessAt <= b[j].lastAccessAt) {
+			pick = a[i]
+			i++
+		} else {
+			pick = b[j]
+			j++
+		}
+		victims = append(victims, pick)
+		total -= pick.size
+	}
+	return victims, total
+}
+
+const evictBatchSize = 64
+
+func (m *Manager) enforceRangeLimit(ctx context.Context, db cacheQueries, maxBytes int64) error {
+	var total int64
+	if err := db.QueryRowContext(ctx,
+		`SELECT coalesce(total_bytes,0) FROM cache_stats_rollup WHERE cache_type=?`, TypeRange).Scan(&total); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	for total > maxBytes {
+		batch, err := queryOldestCacheEntries(ctx, db, TypeRange, evictBatchSize)
+		if err != nil {
+			return err
+		}
+		if len(batch) == 0 {
+			return nil
+		}
+		var victims []evictionVictim
+		for _, item := range batch {
+			if total <= maxBytes {
+				break
+			}
+			victims = append(victims, item)
+			total -= item.size
+		}
+		if err := m.deleteEvictionVictims(ctx, db, victims); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *Manager) enforcePageLimit(ctx context.Context, db cacheQueries, maxBytes int64) error {
+	var total int64
+	if err := db.QueryRowContext(ctx,
+		`SELECT coalesce(sum(total_bytes),0) FROM cache_stats_rollup WHERE cache_type IN (?,?)`, TypePage, TypePDFPage).Scan(&total); err != nil {
+		return err
+	}
+	for total > maxBytes {
+		pageBatch, err := queryOldestCacheEntries(ctx, db, TypePage, evictBatchSize)
+		if err != nil {
+			return err
+		}
+		pdfBatch, err := queryOldestCacheEntries(ctx, db, TypePDFPage, evictBatchSize)
+		if err != nil {
+			return err
+		}
+		victims, nextTotal := mergeOldestCacheVictims(pageBatch, pdfBatch, evictBatchSize, total, maxBytes)
+		if len(victims) == 0 {
+			return nil
+		}
+		if err := m.deleteEvictionVictims(ctx, db, victims); err != nil {
+			return err
+		}
+		total = nextTotal
+	}
+	return nil
+}
+
+func (m *Manager) enforceLimit(ctx context.Context, db cacheQueries, cacheType string, maxBytes int64) error {
+	if maxBytes <= 0 {
+		return nil
+	}
+	if cacheType == TypeRange {
+		return m.enforceRangeLimit(ctx, db, maxBytes)
+	}
+	return m.enforcePageLimit(ctx, db, maxBytes)
 }

@@ -321,31 +321,7 @@ FROM libraries WHERE id=?`, resolvedID).Scan(
 	return sec, nil
 }
 
-// UpdateLibraryCryptSecret persists normalized obscured Rclone Crypt parameters on a library.
-func (s *Store) UpdateLibraryCryptSecret(
-	ctx context.Context,
-	libraryID string,
-	sec LibraryCryptSecret,
-	keepExistingPasswords bool,
-) error {
-	resolvedID := strings.TrimSpace(libraryID)
-	if res, err := s.ResolveLibraryID(ctx, resolvedID); err == nil && res != "" {
-		resolvedID = res
-	}
-	pw := sec.Password
-	pw2 := sec.Password2
-	if keepExistingPasswords {
-		if existing, err := s.LibraryCryptSecret(ctx, resolvedID); err == nil {
-			if pw == "" {
-				pw = existing.Password
-			}
-			if pw2 == "" {
-				pw2 = existing.Password2
-			}
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-	}
+func updateLibraryCryptSecretTx(ctx context.Context, tx *sql.Tx, resolvedID string, sec LibraryCryptSecret, now string) error {
 	enabledInt := 0
 	if sec.Enabled {
 		enabledInt = 1
@@ -366,15 +342,14 @@ func (s *Store) UpdateLibraryCryptSecret(
 	if suffix == "" {
 		suffix = ".bin"
 	}
-	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		var provider string
-		if err := tx.QueryRowContext(ctx, `SELECT provider_type FROM libraries WHERE id=?`, resolvedID).Scan(&provider); err != nil {
-			return err
-		}
-		if !providercap.Spec(provider).SupportsRcloneCrypt {
-			return ErrCryptUnsupportedProvider
-		}
-		res, err := tx.ExecContext(ctx, `
+	var provider string
+	if err := tx.QueryRowContext(ctx, `SELECT provider_type FROM libraries WHERE id=?`, resolvedID).Scan(&provider); err != nil {
+		return err
+	}
+	if !providercap.Spec(provider).SupportsRcloneCrypt {
+		return ErrCryptUnsupportedProvider
+	}
+	res, err := tx.ExecContext(ctx, `
 UPDATE libraries
 SET crypt_enabled=?,
     crypt_password=?,
@@ -386,14 +361,41 @@ SET crypt_enabled=?,
     watch_enabled=CASE WHEN ?<>0 THEN 0 ELSE watch_enabled END,
     updated_at=?
 WHERE id=?`,
-			enabledInt, pw, pw2, fnEnc, dirEncInt, fnEncoding, suffix, enabledInt, nowText(), resolvedID)
-		if err != nil {
+		enabledInt, sec.Password, sec.Password2, fnEnc, dirEncInt, fnEncoding, suffix, enabledInt, now, resolvedID)
+	if err != nil {
+		return err
+	}
+	if affected, _ := res.RowsAffected(); affected == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// UpdateLibraryCryptSecret persists normalized obscured Rclone Crypt parameters on a library.
+func (s *Store) UpdateLibraryCryptSecret(
+	ctx context.Context,
+	libraryID string,
+	sec LibraryCryptSecret,
+	keepExistingPasswords bool,
+) error {
+	resolvedID := strings.TrimSpace(libraryID)
+	if res, err := s.ResolveLibraryID(ctx, resolvedID); err == nil && res != "" {
+		resolvedID = res
+	}
+	if keepExistingPasswords {
+		if existing, err := s.LibraryCryptSecret(ctx, resolvedID); err == nil {
+			if sec.Password == "" {
+				sec.Password = existing.Password
+			}
+			if sec.Password2 == "" {
+				sec.Password2 = existing.Password2
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if affected, _ := res.RowsAffected(); affected == 0 {
-			return sql.ErrNoRows
-		}
-		return nil
+	}
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		return updateLibraryCryptSecretTx(ctx, tx, resolvedID, sec, nowText())
 	})
 }
 
@@ -477,26 +479,7 @@ WHERE ubs.source_book_id=?`, bookID)
 	}
 
 	if OptionalCacheWrites(ctx) {
-		writeCtx, cancel := context.WithTimeout(ctx, downloadStatsBusyGrace)
-		defer cancel()
-		conn, release, err := s.connWithBoundedBusy(writeCtx, downloadStatsBusyGrace)
-		if err != nil {
-			if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
-				return OptionalCacheWriteError(ctx, "calibrate book size", errors.New("sqlite_busy: calibrate book size conn timeout"))
-			}
-			return OptionalCacheWriteError(ctx, "calibrate book size", err)
-		}
-		defer release()
-		err = withConnTx(writeCtx, conn, func(tx *sql.Tx) error {
-			return applyTx(writeCtx, tx)
-		})
-		if err != nil {
-			if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
-				return OptionalCacheWriteError(ctx, "calibrate book size", errors.New("sqlite_busy: calibrate book size busy grace exceeded"))
-			}
-			return OptionalCacheWriteError(ctx, "calibrate book size", err)
-		}
-		return nil
+		return OptionalCacheWriteError(ctx, "calibrate book size", s.withOptionalBoundedTx(ctx, applyTx))
 	}
 
 	return RetryOnBusyDefault(ctx, func() error {

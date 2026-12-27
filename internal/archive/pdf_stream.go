@@ -219,6 +219,23 @@ func pdfRunLength(raw []byte) ([]byte, error) {
 	return nil, errPDFSyntax
 }
 
+func pdfPredictorStride(columns, colors, bits int64) (stride, bpp int, ok bool) {
+	if columns <= 0 || columns > pdfMaxStream || colors <= 0 || colors > 32 ||
+		(bits != 1 && bits != 2 && bits != 4 && bits != 8 && bits != 16) {
+		return 0, 0, false
+	}
+	stride64 := (columns*colors*bits + 7) / 8
+	if stride64 <= 0 || stride64 > pdfMaxStream {
+		return 0, 0, false
+	}
+	bpp = int((colors*bits + 7) / 8)
+	stride = int(stride64)
+	if bpp <= 0 || bpp > stride {
+		return 0, 0, false
+	}
+	return stride, bpp, true
+}
+
 func pdfPredictor(data []byte, params pdfDict) ([]byte, error) {
 	predictor := pdfParam(params, "Predictor", 1)
 	if predictor == 1 {
@@ -227,12 +244,10 @@ func pdfPredictor(data []byte, params pdfDict) ([]byte, error) {
 	columns := pdfParam(params, "Columns", 1)
 	colors := pdfParam(params, "Colors", 1)
 	bits := pdfParam(params, "BitsPerComponent", 8)
-	if columns <= 0 || columns > pdfMaxStream || colors <= 0 || colors > 32 ||
-		(bits != 1 && bits != 2 && bits != 4 && bits != 8 && bits != 16) {
+	stride, bpp, ok := pdfPredictorStride(columns, colors, bits)
+	if !ok {
 		return nil, errPDFSyntax
 	}
-	stride := int((columns*colors*bits + 7) / 8)
-	bpp := int((colors*bits + 7) / 8)
 	switch {
 	case predictor == 2 && bits == 8:
 		if len(data)%stride != 0 {

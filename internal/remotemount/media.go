@@ -73,6 +73,9 @@ func (m *Manager) doMediaFlight(
 	}
 
 	sfCtx, sfCancel := context.WithTimeout(baseCtx, timeout)
+	if database.OptionalCacheWrites(ctx) {
+		sfCtx = database.WithOptionalCacheWrites(sfCtx, m.logger)
+	}
 	sfCtx, promoteFn := netlimit.PropagatePriority(sfCtx, ctx)
 	flight := &mediaFlight{
 		done:    make(chan struct{}),
@@ -487,11 +490,12 @@ func (m *Manager) recordVirtualPageSummary(ctx context.Context, bookID, ver stri
 		return
 	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	writeCtx = database.WithOptionalCacheWrites(writeCtx, m.logger)
 	stopClose := context.AfterFunc(m.baseContext(), cancel)
 	defer stopClose()
 	defer cancel()
 	if err := m.store.RecordArchiveIndexBuild(writeCtx, bookID, ver, "[]", pageCount, elapsed); err != nil {
-		if filtered := database.OptionalCacheWriteError(ctx, "record virtual page summary", err); filtered != nil {
+		if filtered := database.OptionalCacheWriteError(writeCtx, "record virtual page summary", err); filtered != nil {
 			m.logger.Warn("record virtual page summary failed", "book", bookID, "error", filtered)
 		}
 	}

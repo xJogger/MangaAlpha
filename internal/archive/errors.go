@@ -35,6 +35,24 @@ type remoteIOError struct {
 func (e remoteIOError) Error() string { return e.err.Error() }
 func (e remoteIOError) Unwrap() error { return e.err }
 
+// cryptDecryptionError wraps storage-layer Rclone Crypt decryption/MAC errors
+// so archive parsers never misclassify ciphertext authentication failures as
+// ZIP/RAR archive corruption or an archive password prompt.
+type cryptDecryptionError struct {
+	err error
+}
+
+func (e cryptDecryptionError) Error() string { return e.err.Error() }
+func (e cryptDecryptionError) Unwrap() error { return e.err }
+
+func isCryptDecryptionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var cErr cryptDecryptionError
+	return errors.As(err, &cErr)
+}
+
 func wrapRemoteIOError(err error) error {
 	if err == nil {
 		return nil
@@ -100,7 +118,7 @@ type trackingReaderAt struct {
 
 func (t *trackingReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	n, err := t.base.ReadAt(p, off)
-	if err != nil && !errors.Is(err, io.EOF) && isTransportOrContextError(err) {
+	if err != nil && !errors.Is(err, io.EOF) && (isTransportOrContextError(err) || isCryptDecryptionError(err)) {
 		t.mu.Lock()
 		if t.lastErr == nil {
 			t.lastErr = err

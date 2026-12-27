@@ -38,7 +38,11 @@ type cryptReaderAtCloser struct {
 }
 
 func (c *cryptReaderAtCloser) ReadAt(p []byte, off int64) (int, error) {
-	return c.dec.ReadAt(p, off)
+	n, err := c.dec.ReadAt(p, off)
+	if err != nil && !errors.Is(err, io.EOF) && !isTransportOrContextError(err) {
+		return n, cryptDecryptionError{err: err}
+	}
+	return n, err
 }
 
 func (c *cryptReaderAtCloser) Close() error {
@@ -262,7 +266,8 @@ func openBookReaderAtWithSize(
 		return openEncryptedBookReaderAtWithSize(ctx, book, library, deps, blockSize)
 	}
 
-	handle, err := openPhysicalRawHandle(ctx, book, library, deps, blockSize, book.Size, book.Size <= 0, false)
+	needStat := book.Size <= 0
+	handle, err := openPhysicalRawHandle(ctx, book, library, deps, blockSize, book.Size, needStat, needStat)
 	if err != nil {
 		return nil, 0, err
 	}

@@ -42,43 +42,28 @@ func newArchivePasswordID() string {
 	return "apw_" + hex.EncodeToString(raw[:])
 }
 
-// SaveArchivePasswordBinding stores password (deduplicated by exact value) and binds
-// it to book. When a book belongs to a union library, callers may pass the physical
-// source book as extraFolderBooks so same-folder auto-retry also sees physical siblings.
-func (s *Store) SaveArchivePasswordBinding(ctx context.Context, book Book, password string, extraFolderBooks ...Book) error {
-	if book.ID == "" || password == "" {
-		return errors.New("book ID and password are required")
-	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	mtx, err := s.beginTx(ctx)
-	if err != nil {
-		return err
-	}
-	defer mtx.Rollback()
-	tx := mtx.tx
-
+func upsertArchivePasswordRowTx(ctx context.Context, tx *sql.Tx, password, now string) (string, error) {
 	var passwordID string
-	err = tx.QueryRowContext(ctx, `SELECT id FROM archive_passwords WHERE password=?`, password).Scan(&passwordID)
+	err := tx.QueryRowContext(ctx, `SELECT id FROM archive_passwords WHERE password=?`, password).Scan(&passwordID)
 	if errors.Is(err, sql.ErrNoRows) {
 		passwordID = newArchivePasswordID()
-		if _, err := tx.ExecContext(ctx, `
+		_, err = tx.ExecContext(ctx, `
 INSERT INTO archive_passwords(id,password,created_at,updated_at)
-VALUES(?,?,?,?)`, passwordID, password, now, now); err != nil {
-			return err
-		}
-	} else if err != nil {
-		return err
-	} else {
-		if _, err := tx.ExecContext(ctx, `UPDATE archive_passwords SET updated_at=? WHERE id=?`, now, passwordID); err != nil {
-			return err
-		}
+VALUES(?,?,?,?)`, passwordID, password, now, now)
+		return passwordID, err
 	}
+	if err != nil {
+		return "", err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE archive_passwords SET updated_at=? WHERE id=?`, now, passwordID)
+	return passwordID, err
+}
 
-	bindOne := func(b Book) error {
-		if b.ID == "" {
-			return nil
-		}
-		_, err := tx.ExecContext(ctx, `
+func bindArchivePasswordBookTx(ctx context.Context, tx *sql.Tx, b Book, passwordID, now string) error {
+	if b.ID == "" {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `
 INSERT INTO archive_password_bindings(book_id,password_id,series_id,library_id,parent_cid,created_at,updated_at)
 VALUES(?,?,?,?,?,?,?)
 ON CONFLICT(book_id) DO UPDATE SET
@@ -87,30 +72,41 @@ ON CONFLICT(book_id) DO UPDATE SET
  library_id=excluded.library_id,
  parent_cid=excluded.parent_cid,
  updated_at=excluded.updated_at`,
-			b.ID, passwordID, b.SeriesID, b.LibraryID, b.ParentCID, now, now)
-		return err
-	}
+		b.ID, passwordID, b.SeriesID, b.LibraryID, b.ParentCID, now, now)
+	return err
+}
 
-	if err := bindOne(book); err != nil {
-		return err
+// SaveArchivePasswordBinding stores password (deduplicated by exact value) and binds
+// it to book. When a book belongs to a union library, callers may pass the physical
+// source book as extraFolderBooks so same-folder auto-retry also sees physical siblings.
+func (s *Store) SaveArchivePasswordBinding(ctx context.Context, book Book, password string, extraFolderBooks ...Book) error {
+	if book.ID == "" || password == "" {
+		return errors.New("book ID and password are required")
 	}
-	for _, extra := range extraFolderBooks {
-		if extra.ID != "" && extra.ID != book.ID {
-			if err := bindOne(extra); err != nil {
-				return err
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	return s.withOptionalBoundedTx(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+		passwordID, err := upsertArchivePasswordRowTx(txCtx, tx, password, now)
+		if err != nil {
+			return err
+		}
+		if err := bindArchivePasswordBookTx(txCtx, tx, book, passwordID, now); err != nil {
+			return err
+		}
+		for _, extra := range extraFolderBooks {
+			if extra.ID != "" && extra.ID != book.ID {
+				if err := bindArchivePasswordBookTx(txCtx, tx, extra, passwordID, now); err != nil {
+					return err
+				}
 			}
 		}
-	}
-
-	// Prune any password row that no longer has active bindings (e.g. book changed password).
-	if _, err := tx.ExecContext(ctx, `
+		// Prune any password row that no longer has active bindings (e.g. book changed password).
+		_, err = tx.ExecContext(txCtx, `
 DELETE FROM archive_passwords
 WHERE NOT EXISTS (
   SELECT 1 FROM archive_password_bindings b WHERE b.password_id=archive_passwords.id
-)`); err != nil {
+)`)
 		return err
-	}
-	return mtx.Commit()
+	})
 }
 
 // ArchivePasswordCandidatesForBook returns deduplicated remembered passwords ordered by:
