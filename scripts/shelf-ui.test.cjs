@@ -1,358 +1,257 @@
+'use strict';
+
+const test = require('node:test');
 const assert = require('node:assert/strict');
-const { readFileSync } = require('node:fs');
-const { test } = require('node:test');
-const vm = require('node:vm');
-const { readAppJSSource, extractAppJSSlice, createHtmlHelpers } = require('./ui-bundle.cjs');
+const {
+  DEFAULT_AUTH,
+  DomEvent,
+  MockHeaders,
+  MockBlob,
+  createSpaHarness,
+  bootSpaHarness,
+  mockResponse,
+  createDeferred,
+} = require('./lib/spa-test-harness.cjs');
 
-const source = readAppJSSource();
+const DISPLAY_PREF_KEYS = {
+  shelfPageSize: 'webui.shelf.pageSize',
+  shelfInfiniteScroll: 'webui.shelf.infiniteScroll',
+  shelfExpandAdvanced: 'webui.shelf.expandAdvanced',
+  homeContinueSize: 'webui.home.continueSize',
+  homeUpdatedSize: 'webui.home.updatedSize',
+  homeAddedSize: 'webui.home.addedSize',
+  seriesBooksView: 'webui.series.booksView',
+  coverFit: 'webui.ui.coverFit',
+};
 
-function extractSlice(startMarker, endMarker) {
-  return extractAppJSSlice(startMarker, endMarker, source);
+function serializePrefValue(val) {
+  if (typeof val === 'boolean') return val ? '1' : '0';
+  return String(val);
 }
 
-const helpersSource = [
-  extractSlice('  function posterSkeletonHTML(', '  // --- Setup & Login Views ---'),
-  extractSlice('  function renderHome(', '  // --- Series Detail View (/series/:id) ---'),
-].join('\n');
-
-const apiSource = extractSlice('  async function api(url, opts = {}) {', '  let modalScroll = null;');
-
-function extractTagInnerHTML(html, openEndIndex, tagName) {
-  const openTag = new RegExp(`<${tagName}\\b[^>]*>`, 'gi');
-  const closeTag = new RegExp(`</${tagName}>`, 'gi');
-  let depth = 1;
-  let idx = openEndIndex;
-  while (depth > 0 && idx < html.length) {
-    openTag.lastIndex = idx;
-    closeTag.lastIndex = idx;
-    const nextOpen = openTag.exec(html);
-    const nextClose = closeTag.exec(html);
-    if (!nextClose) return html.slice(openEndIndex);
-    if (nextOpen && nextOpen.index < nextClose.index) {
-      depth += 1;
-      idx = nextOpen.index + nextOpen[0].length;
-    } else {
-      depth -= 1;
-      if (depth === 0) return html.slice(openEndIndex, nextClose.index);
-      idx = nextClose.index + nextClose[0].length;
+function makeDisplayPrefsEnv(userId, prefs = {}) {
+  const localStorage = {};
+  const clientSettings = {};
+  for (const [name, rawVal] of Object.entries(prefs)) {
+    const remoteKey = DISPLAY_PREF_KEYS[name];
+    if (!remoteKey) continue;
+    const serialized = serializePrefValue(rawVal);
+    if (userId) {
+      localStorage[`fk115_display.${userId}.${name}`] = serialized;
     }
+    clientSettings[remoteKey] = { value: serialized };
   }
-  return '';
+  return { localStorage, clientSettings };
 }
 
-function createFakeElement(id = '', ownerDoc = null) {
-  const el = {
-    id,
-    className: '',
-    disabled: false,
-    checked: false,
-    value: '',
-    isConnected: true,
-    _ownerDoc: ownerDoc,
-    _attrs: new Map(),
-    _ownedIds: new Set(),
-    _buttons: [],
-    _rectTop: 1200,
-    _html: '',
-    setAttribute(k, v) { this._attrs.set(k, String(v)); },
-    getAttribute(k) { return this._attrs.has(k) ? this._attrs.get(k) : null; },
-    remove() {
-      this.isConnected = false;
-      if (this._ownerDoc) {
-        this._ownerDoc._elements.delete(this.id);
-        for (const cid of this._ownedIds) this._ownerDoc._elements.delete(cid);
-      }
-      this._ownedIds.clear();
+function makeSeriesDetail(seriesId, overrides = {}) {
+  const name = overrides.name || `作品 ${seriesId}`;
+  const libraryId = overrides.libraryId || 'lib1';
+  const books = overrides.books || [{
+    id: `${seriesId}_b1`,
+    seriesId,
+    libraryId,
+    name: 'Vol 1',
+    size: '12 MB',
+    media: { pagesCount: 24, mediaType: 'application/zip' },
+    readProgress: overrides.readProgress ?? null,
+    metadata: { title: 'Vol 1' },
+  }];
+  return {
+    series: {
+      id: seriesId,
+      libraryId,
+      name,
+      booksCount: books.length,
+      booksReadCount: books.filter((b) => Boolean(b.readProgress && b.readProgress.completed)).length,
+      booksUnreadCount: books.filter((b) => !(b.readProgress && b.readProgress.completed)).length,
+      oneshot: Boolean(overrides.oneshot),
+      bgmSubjectId: overrides.bgmSubjectId || 0,
+      metadata: { title: overrides.title || name },
+      booksMetadata: {},
+      ...(overrides.series || {}),
     },
-    insertAdjacentHTML(_pos, html) {
-      this._html += html;
+    originalName: name,
+    rawMeta: { bgmSubjectId: overrides.bgmSubjectId || 0, ...(overrides.rawMeta || {}) },
+    books,
+    bookExtras: overrides.bookExtras || {},
+    booksTotal: overrides.booksTotal ?? books.length,
+    hasMoreBooks: Boolean(overrides.hasMoreBooks),
+    readBooksCount: overrides.readBooksCount ?? books.filter((b) => Boolean(b.readProgress && b.readProgress.completed)).length,
+    startTarget: overrides.startTarget || {
+      bookId: books[0].id,
+      bookName: books[0].name,
+      page: (books[0].readProgress && books[0].readProgress.page) || 1,
+      completed: Boolean(books[0].readProgress && books[0].readProgress.completed),
+      inProgress: Boolean(books[0].readProgress && !books[0].readProgress.completed && books[0].readProgress.page > 0),
     },
-    getBoundingClientRect() {
-      return { top: this._rectTop, bottom: this._rectTop + 150 };
-    },
-    querySelector(sel) {
-      if (sel === 'button') return this._buttons[0] || null;
-      return null;
-    },
-    querySelectorAll(sel) {
-      if (sel !== '[data-series-id]') return [];
-      if (this._cardsHTML !== this.innerHTML) {
-        this._cardsHTML = this.innerHTML;
-        this._cards = Array.from(this.innerHTML.matchAll(/data-series-id="([^"]+)"/g), (m, index) => ({
-          getAttribute: () => m[1],
-          getBoundingClientRect: () => {
-            const top = 100 + index * 180 - (this._ownerDoc._window?.scrollY || 0);
-            return { top, bottom: top + 150 };
-          },
-        }));
-      }
-      return this._cards;
-    },
+    library: overrides.library || { id: libraryId, name: '主库', providerType: '115' },
   };
-  Object.defineProperty(el, 'innerHTML', {
-    get() { return this._html; },
-    set(val) {
-      const next = String(val);
-      if (this._ownerDoc) {
-        for (const cid of this._ownedIds) {
-          const oldChild = this._ownerDoc._elements.get(cid);
-          if (oldChild) oldChild.isConnected = false;
-          this._ownerDoc._elements.delete(cid);
-        }
-      }
-      this._ownedIds.clear();
-      this._html = next;
-      this._buttons = [];
+}
 
-      const btnRe = /<button\b([^>]*)>([\s\S]*?)<\/button>/gi;
-      for (const m of next.matchAll(btnRe)) {
-        const attrs = m[1] || '';
-        const idMatch = attrs.match(/(?:^|\s)id="([^"]+)"/i);
-        const btn = createFakeElement(idMatch ? idMatch[1] : '', this._ownerDoc);
-        btn.textContent = m[2];
-        this._buttons.push(btn);
-        if (btn.id && this._ownerDoc) {
-          this._ownerDoc._elements.set(btn.id, btn);
-          this._ownedIds.add(btn.id);
-        }
-      }
+function makeBookDetail(bookId, seriesId = 's1', overrides = {}) {
+  const name = overrides.name || `Vol ${bookId}`;
+  const libraryId = overrides.libraryId || 'lib1';
+  return {
+    book: {
+      id: bookId,
+      seriesId,
+      libraryId,
+      name,
+      seriesTitle: overrides.seriesTitle || `作品 ${seriesId}`,
+      size: '14 MB',
+      media: { pagesCount: 30, mediaType: 'application/zip' },
+      readProgress: overrides.readProgress ?? { page: 5, completed: false },
+      metadata: { title: name },
+      ...(overrides.book || {}),
+    },
+    series: { id: seriesId, name: overrides.seriesTitle || `作品 ${seriesId}`, libraryId },
+    library: { id: libraryId, name: '主库', providerType: '115' },
+    rawBookMeta: overrides.rawBookMeta || {},
+  };
+}
 
-      if (this._ownerDoc) {
-        const tagWithIdRe = /<([a-z0-9-]+)\b([^>]*?\sid="([^"]+)"[^>]*)>/gi;
-        for (const m of next.matchAll(tagWithIdRe)) {
-          const tagName = m[1];
-          const cid = m[3];
-          if (tagName.toLowerCase() === 'button') continue;
-          const child = createFakeElement(cid, this._ownerDoc);
-          const value = m[2].match(/\bvalue="([^"]*)"/i);
-          if (value) child.value = value[1];
-          const clsMatch = m[2].match(/\bclass="([^"]*)"/i);
-          if (clsMatch) child.className = clsMatch[1];
-          for (const am of m[2].matchAll(/\b(data-[a-z0-9-]+)="([^"]*)"/gi)) {
-            child._attrs.set(am[1], am[2]);
-          }
-          child._html = extractTagInnerHTML(next, m.index + m[0].length, tagName);
-          this._ownerDoc._elements.set(cid, child);
-          this._ownedIds.add(cid);
-        }
+function makeHistoryGroup(seriesId, bookId, overrides = {}) {
+  const readDate = overrides.readDate || '2026-12-27T03:00:00.000Z';
+  const dayKey = overrides.dayKey || '2026-12-27';
+  return {
+    dayKey,
+    groupKey: overrides.groupKey || seriesId,
+    seriesTitle: overrides.seriesTitle || `系列 ${seriesId}`,
+    mergedByBangumi: Boolean(overrides.mergedByBangumi),
+    bgmSubjectId: overrides.bgmSubjectId || 0,
+    primary: {
+      id: bookId,
+      seriesId,
+      libraryId: overrides.libraryId || 'lib1',
+      name: overrides.bookName || 'Vol 1',
+      seriesTitle: overrides.seriesTitle || `系列 ${seriesId}`,
+      media: { pagesCount: overrides.pagesCount || 30 },
+      readProgress: overrides.readProgress || { page: 10, completed: false, readDate },
+    },
+    others: overrides.others || [],
+  };
+}
+
+function attachGridColumnMock(h, getCols) {
+  const origGetCS = h.window.getComputedStyle.bind(h.window);
+  h.window.getComputedStyle = (el) => {
+    if (el && (
+      el.classList?.contains('poster-grid') ||
+      el.id === 'library-cards' ||
+      el.id === 'library-skeleton' ||
+      el.id === 'library-updating' ||
+      el.id === 'series-books-body' ||
+      el.id === 'series-books-measure'
+    )) {
+      const cols = Number(getCols(el) || 0);
+      if (cols > 0) {
+        return {
+          gridTemplateColumns: Array.from({ length: cols }, () => '170px').join(' '),
+          getPropertyValue: (p) => (p === 'grid-template-columns' ? Array.from({ length: cols }, () => '170px').join(' ') : ''),
+        };
       }
+      return { gridTemplateColumns: 'none', getPropertyValue: () => '' };
+    }
+    return origGetCS(el);
+  };
+}
+
+async function bootWithPrefs(t, opts = {}) {
+  const auth = opts.auth === null ? null : { ...DEFAULT_AUTH, userId: 'u1', ...(opts.auth || {}) };
+  const uid = auth && auth.authenticated ? auth.userId : '';
+  const { localStorage: prefLocal, clientSettings } = makeDisplayPrefsEnv(uid, opts.prefs || {});
+  const userOnApi = opts.onApi;
+  const h = await bootSpaHarness({
+    ...opts,
+    auth,
+    localStorage: { ...prefLocal, ...(opts.localStorage || {}) },
+    onApi: async (req) => {
+      if (userOnApi) {
+        const res = await userOnApi(req);
+        if (res !== undefined) return res;
+      }
+      if (req.pathname === '/api/v1/client-settings/user/list') return clientSettings;
+      return undefined;
     },
   });
-  return el;
+  t.after(() => h.dispose());
+  return h;
 }
 
-function createShelfHarness({
-  search = '',
-  infinite = true,
-  pageSize = 2,
-  displayPrefs = {},
-  withObserver = true,
-  userId = 'u1',
-  apiHandler,
-}) {
-  const elements = new Map();
-  const doc = {
-    title: '',
-    _elements: elements,
-    documentElement: { clientHeight: 900 },
-    getElementById(id) { return elements.get(id) || null; },
-  };
-  const rootEl = createFakeElement('app-root', doc);
-  elements.set('page-content', createFakeElement('page-content', doc));
-
-  const observers = [];
-  const replacedURLs = [];
-  const navigated = [];
-
-  class FakeIntersectionObserver {
-    constructor(cb, opts) {
-      this.cb = cb;
-      this.opts = opts;
-      this.observed = [];
-      this.disconnected = false;
-      observers.push(this);
-    }
-    observe(target) { this.observed.push(target); }
-    unobserve(target) {
-      this.observed = this.observed.filter((t) => t !== target);
-      this.unobserved = (this.unobserved || []).concat([target]);
-    }
-    disconnect() { this.disconnected = true; }
-    trigger(isIntersecting = true) {
-      if (!this.disconnected) this.cb([{ isIntersecting }]);
-    }
-  }
-
-  const localStore = new Map();
-  const win = {
-    innerHeight: 900,
-    scrollX: 0,
-    scrollY: 0,
-    scrollToCalls: [],
-    events: new Map(),
-    addEventListener(type, listener) { this.events.set(type, listener); },
-    removeEventListener(type, listener) { if (this.events.get(type) === listener) this.events.delete(type); },
-    scrollTo(opts, y) {
-      this.scrollToCalls.push(opts);
-      if (typeof opts === 'number') this.scrollX = opts;
-      this.scrollY = typeof opts === 'object' ? opts.top : y;
-    },
-    requestAnimationFrame(fn) { return setTimeout(fn, 0); },
-    matchMedia() { return { matches: false }; },
-  };
-  doc._window = win;
-  if (withObserver) win.IntersectionObserver = FakeIntersectionObserver;
-
-  const ctx = vm.createContext({
-    URLSearchParams,
-    Set,
-    Promise,
-    Number,
-    String,
-    Boolean,
-    Math,
-    setTimeout,
-    clearTimeout,
-    document: doc,
-    window: win,
-    location: { pathname: '/libraries/lib1', search },
-    history: {
-      state: null,
-      replaceState(nextState, _title, url) {
-        this.state = nextState;
-        if (url === undefined) return;
-        replacedURLs.push(url);
-        const qIdx = url.indexOf('?');
-        ctx.location.search = qIdx >= 0 ? url.slice(qIdx) : '';
-      },
-    },
-    localStorage: {
-      getItem: (k) => (localStore.has(k) ? localStore.get(k) : null),
-      setItem: (k, v) => localStore.set(k, String(v)),
-    },
-    AbortController,
-    isAbortError(err) {
-      return Boolean(err && (err.name === 'AbortError' || err.code === 20));
-    },
-    state: {
-      libraries: [],
-      coverVer: 1,
-      auth: { authenticated: true, userId },
-      shelfObserver: null,
-      shelfAbort: null,
-    },
-    routeSeq: 1,
-    teardownShelfObserver() {
-      ctx.state.shelfResizeCleanup?.();
-      ctx.state.shelfResizeCleanup = null;
-      if (ctx.state.shelfObserver) {
-        ctx.state.shelfObserver.disconnect();
-        ctx.state.shelfObserver = null;
+function createWithPrefs(t, opts = {}) {
+  const auth = opts.auth === null ? null : { ...DEFAULT_AUTH, userId: 'u1', ...(opts.auth || {}) };
+  const uid = auth && auth.authenticated ? auth.userId : '';
+  const { localStorage: prefLocal, clientSettings } = makeDisplayPrefsEnv(uid, opts.prefs || {});
+  const userOnApi = opts.onApi;
+  const h = createSpaHarness({
+    ...opts,
+    auth,
+    localStorage: { ...prefLocal, ...(opts.localStorage || {}) },
+    onApi: async (req) => {
+      if (userOnApi) {
+        const res = await userOnApi(req);
+        if (res !== undefined) return res;
       }
-      if (ctx.state.shelfAbort) {
-        ctx.state.shelfAbort.abort();
-        ctx.state.shelfAbort = null;
-      }
+      if (req.pathname === '/api/v1/client-settings/user/list') return clientSettings;
+      return undefined;
     },
-    displayPref(name) {
-      if (Object.prototype.hasOwnProperty.call(displayPrefs, name)) return displayPrefs[name];
-      if (name === 'shelfInfiniteScroll') return infinite;
-      if (name === 'shelfPageSize') return pageSize;
-      return 8;
-    },
-    mergedWorks: () => false,
-    isAdminUser: () => true,
-    providerLabel: (p) => (p === 'local' ? '本地 / SMB' : '115 网盘'),
-    librarySourceText: (id) => {
-      const lib = ctx.state.libraries.find((l) => l.id === id);
-      return lib ? `${lib.name} · 115 网盘` : '';
-    },
-    seriesCardHTML(s, libraryID) {
-      const src = !libraryID ? ctx.librarySourceText(s.libraryId) : '';
-      return `<a class="poster-card" data-id="${s.id}" data-series-id="${s.id}">${s.name}${src ? `<div class="poster-source">${src}</div>` : ''}</a>`;
-    },
-    renderShell(_nav, html) {
-      const clientWidth = doc.getElementById('page-content')?.clientWidth;
-      rootEl.innerHTML = `<main id="page-content">${html}</main>`;
-      const pc = doc.getElementById('page-content');
-      assert.ok(pc);
-      pc.clientWidth = clientWidth;
-      for (const id of ['f-q', 'f-sort', 'f-read', 'f-scrape', 'f-oneshot', 'f-status', 'f-genre', 'f-tag', 'f-pub', 'f-author', 'f-merge-bgm', 'f-reset', 'filter-form']) {
-        if (!elements.has(id)) elements.set(id, createFakeElement(id, doc));
-      }
-    },
-    navigate(url) { navigated.push(url); },
-    esc: (v) => (v == null ? '' : String(v)),
-    api: apiHandler,
   });
-  if (withObserver) ctx.IntersectionObserver = FakeIntersectionObserver;
-
-  vm.runInContext(helpersSource, ctx);
-  return { ctx, doc, win, observers, replacedURLs, navigated };
+  t.after(() => h.dispose());
+  return h;
 }
 
-function createApiHarness({ status, body, onJson }) {
-  const navigated = [];
-  const routed = [];
-  const ctx = vm.createContext({
-    state: { auth: { authenticated: true, userId: 'u1' } },
-    location: { pathname: '/libraries', search: '' },
-    navigate: (url) => navigated.push(url),
-    route: () => routed.push(true),
-    fetch: async () => ({
-      status,
-      ok: status >= 200 && status < 300,
-      headers: { get: () => 'application/json' },
-      clone() { return this; },
-      async json() {
-        if (onJson) onJson();
-        return body;
-      },
-      async text() { return ''; },
-    }),
-  });
-  vm.runInContext(apiSource, ctx);
-  return { ctx, navigated, routed };
+function dispatchPageshow(h, persisted = true) {
+  h.window.dispatchEvent(new DomEvent('pageshow', { bubbles: false, persisted }));
 }
 
-test('initial library load error removes skeleton and reveals retry UI', async () => {
+function dispatchVisibilityChange(h, state = 'visible') {
+  h.document.visibilityState = state;
+  h.document.hidden = state !== 'visible';
+  h.document.dispatchEvent(new DomEvent('visibilitychange', { bubbles: false }));
+}
+
+// ---------------------------------------------------------------------------
+// 1. Bookshelf Initial Load, Infinite Scroll, Pagination & Random Roaming
+// ---------------------------------------------------------------------------
+
+test('initial library load error removes skeleton and reveals retry UI', async (t) => {
   let attempt = 0;
-  const h = createShelfHarness({
-    apiHandler: async (path) => {
-      if (path === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
-      if (path.startsWith('/api/v1/series')) {
+  const h = await bootWithPrefs(t, {
+    url: '/libraries',
+    prefs: { shelfInfiniteScroll: true, shelfPageSize: 12 },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      if (req.pathname === '/api/v1/series') {
         attempt += 1;
-        if (attempt === 1) throw new Error('network down');
+        if (attempt === 1) return Promise.reject(new Error('network down'));
         return { content: [{ id: 's1', libraryId: 'lib1', name: 'Work 1' }], totalElements: 1, totalPages: 1 };
       }
-      return [];
+      return undefined;
     },
   });
 
-  await h.ctx.renderLibraries('');
-  assert.equal(h.doc.getElementById('library-skeleton'), null);
-  const status = h.doc.getElementById('library-list-status');
-  assert.ok(status);
-  assert.ok(!status.className.includes('visually-hidden'));
+  h.assertNodeAbsent('#library-skeleton');
+  const status = h.assertNodePresent('#library-list-status');
+  assert.equal(status.classList.contains('visually-hidden'), false);
   assert.match(status.innerHTML, /列表加载失败：network down/);
-  const retryBtn = status.querySelector('button');
-  assert.ok(retryBtn);
+  h.assertNodePresent('#library-list-status button');
 
-  await retryBtn.onclick();
-  assert.match(h.doc.getElementById('library-cards').innerHTML, /Work 1/);
+  await h.click('#library-list-status button');
+  const cards = h.assertNodePresent('#library-cards');
+  assert.match(cards.innerHTML, /Work 1/);
+  assert.equal(attempt, 2);
 });
 
-test('infinite scroll resets stale ?page=N to page 0 and strips URL param', async () => {
+test('infinite scroll resets stale ?page=N to page 0 and strips URL param', async (t) => {
   const requestedPages = [];
-  const h = createShelfHarness({
-    search: '?page=3&sort=createdDate,desc',
-    infinite: true,
-    pageSize: 2,
-    apiHandler: async (path) => {
-      if (path === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
-      if (path.startsWith('/api/v1/series')) {
-        const u = new URL(path, 'http://test.invalid');
-        const p = Number(u.searchParams.get('page'));
+  const h = await bootWithPrefs(t, {
+    url: '/libraries?page=3&sort=createdDate,desc',
+    prefs: { shelfInfiniteScroll: true, shelfPageSize: 12 },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      if (req.pathname === '/api/v1/series') {
+        const p = Number(req.searchParams.get('page'));
         requestedPages.push(p);
         return {
           content: [{ id: `s_${p}_1`, libraryId: 'lib1', name: `Work ${p}-1` }],
@@ -360,2442 +259,2435 @@ test('infinite scroll resets stale ?page=N to page 0 and strips URL param', asyn
           totalPages: 2,
         };
       }
-      return [];
+      return undefined;
     },
   });
 
-  await h.ctx.renderLibraries('');
   assert.equal(requestedPages[0], 0);
-  assert.deepEqual(h.replacedURLs, ['/libraries?sort=createdDate%2Cdesc']);
+  assert.equal(h.window.location.pathname + h.window.location.search, '/libraries?sort=createdDate%2Cdesc');
+  assert.ok(
+    h.window.history.replaceCalls.some((c) => c.url === '/libraries?sort=createdDate%2Cdesc'),
+    'expected history.replaceState to strip stale page param',
+  );
 });
 
-test('infinite scroll continues when sentinel remains near viewport and stops on error', async () => {
+test('infinite scroll continues when sentinel remains near viewport and stops on error', async (t) => {
   let failPage2 = true;
   const requestedPages = [];
-  const h = createShelfHarness({
-    infinite: true,
-    pageSize: 2,
-    apiHandler: async (path) => {
-      if (path === '/api/v1/libraries') return [];
-      if (path.startsWith('/api/v1/series')) {
-        const u = new URL(path, 'http://test.invalid');
-        const p = Number(u.searchParams.get('page'));
+  const h = await bootWithPrefs(t, {
+    url: '/libraries/lib1',
+    prefs: { shelfInfiniteScroll: true, shelfPageSize: 12 },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      if (req.pathname === '/api/v1/series') {
+        const p = Number(req.searchParams.get('page'));
         requestedPages.push(p);
         if (p === 0) return { content: [{ id: 's1', name: 'S1' }, { id: 's2', name: 'S2' }], totalElements: 5, totalPages: 3 };
         if (p === 1) return { content: [{ id: 's2', name: 'S2' }, { id: 's3', name: 'S3' }], totalElements: 5, totalPages: 3 };
-        if (p === 2 && failPage2) throw new Error('timeout');
+        if (p === 2 && failPage2) return Promise.reject(new Error('timeout'));
         return { content: [{ id: 's4', name: 'S4' }, { id: 's5', name: 'S5' }], totalElements: 5, totalPages: 3 };
       }
-      return [];
+      return undefined;
     },
   });
 
-  await h.ctx.renderLibraries('lib1');
-  const sentinel = h.doc.getElementById('shelf-sentinel');
-  sentinel._rectTop = 400; // still inside viewport + 800px even after page 1 appends
-  assert.equal(h.observers.length, 1);
-  h.observers[0].trigger(true);
+  const sentinel = h.assertNodePresent('#shelf-sentinel');
+  sentinel.setBoundingRect({ top: 400, left: 0, width: 320, height: 20 });
+  assert.equal(h.intersectionObservers.length, 1);
+  const io = h.intersectionObservers[0];
 
-  await new Promise((r) => setTimeout(r, 40));
+  // Trigger page 1; deterministic RAF control lets us observe page 1 before RAF fires page 2.
+  io.trigger(true);
+  await h.flushMicrotasks();
+  assert.deepEqual(requestedPages, [0, 1]);
+  assert.equal(h.pendingRafCount, 1, 'next near-viewport check must be scheduled via RAF, not setTimeout(0)');
+
+  // Step RAF -> sentinel is still near viewport (400 <= 800 + 800), so page 2 starts and fails.
+  await h.stepRaf();
   assert.deepEqual(requestedPages, [0, 1, 2]);
-  // Deduplicated s2 -> cards in grid are s1, s2, s3
-  const cardsHTML = h.doc.getElementById('library-cards').innerHTML;
-  assert.equal(cardsHTML.match(/class="poster-card"/g).length, 3);
-  const status = h.doc.getElementById('shelf-load-status');
+
+  // Deduplicated s2 -> cards in grid are s1, s2, s3.
+  const cards = h.document.querySelectorAll('#library-cards .poster-card');
+  assert.deepEqual(cards.map((c) => c.getAttribute('data-series-id')), ['s1', 's2', 's3']);
+  const status = h.assertNodePresent('#shelf-load-status');
   assert.match(status.innerHTML, /加载失败：timeout/);
 
-  // While the error banner is up the sentinel must stay paused: a stray
-  // intersection must not silently re-fire the failing request.
-  assert.deepEqual(h.observers[0].unobserved, [sentinel]);
-  h.observers[0].trigger(true);
-  await new Promise((r) => setTimeout(r, 20));
+  // While the error banner is up, the sentinel stays unobserved; a stray intersection cannot re-fire.
+  assert.deepEqual(io.unobserved, [sentinel]);
+  io.trigger(true);
+  await h.settle();
   assert.deepEqual(requestedPages, [0, 1, 2]);
 
-  // Retry succeeds and reaches completion
+  // Retry succeeds and reaches completion.
   failPage2 = false;
-  status.querySelector('button').onclick();
-  await new Promise((r) => setTimeout(r, 20));
+  await h.click('#shelf-load-status button');
   assert.deepEqual(requestedPages, [0, 1, 2, 2]);
   assert.match(status.innerHTML, /已加载全部 <strong>5<\/strong> 部作品/);
-  assert.equal(h.observers[0].disconnected, true);
+  assert.equal(io.disconnected, true);
+  assert.deepEqual(
+    h.document.querySelectorAll('#library-cards .poster-card').map((c) => c.getAttribute('data-series-id')),
+    ['s1', 's2', 's3', 's4', 's5'],
+  );
 });
 
-test('fallback load-more button stays interactive across multiple pages without IntersectionObserver', async () => {
-  const h = createShelfHarness({
-    infinite: true,
-    pageSize: 1,
-    withObserver: false,
-    apiHandler: async (path) => {
-      if (path === '/api/v1/libraries') return [];
-      if (path.startsWith('/api/v1/series')) {
-        const p = Number(new URL(path, 'http://test.invalid').searchParams.get('page'));
+test('fallback load-more button stays interactive across multiple pages without IntersectionObserver', async (t) => {
+  const h = await bootWithPrefs(t, {
+    url: '/libraries/lib1',
+    disableIntersectionObserver: true,
+    prefs: { shelfInfiniteScroll: true, shelfPageSize: 12 },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      if (req.pathname === '/api/v1/series') {
+        const p = Number(req.searchParams.get('page'));
         return { content: [{ id: `s${p}`, name: `S${p}` }], totalElements: 3, totalPages: 3 };
       }
-      return [];
+      return undefined;
     },
   });
 
-  await h.ctx.renderLibraries('lib1');
-  assert.equal(h.observers.length, 0);
-  const btn1 = h.doc.getElementById('shelf-load-more');
-  assert.ok(btn1);
-  await btn1.onclick();
+  assert.equal(h.intersectionObservers.length, 0);
+  h.assertNodePresent('#shelf-load-more');
+  await h.click('#shelf-load-more');
 
-  // Button must still be present for page 2
-  const btn2 = h.doc.getElementById('shelf-load-more');
-  assert.ok(btn2);
-  await btn2.onclick();
+  // Button must still be present for page 2.
+  h.assertNodePresent('#shelf-load-more');
+  await h.click('#shelf-load-more');
 
-  assert.equal(h.doc.getElementById('shelf-load-more'), null);
-  assert.match(h.doc.getElementById('shelf-load-status').innerHTML, /已加载全部 <strong>3<\/strong> 部作品/);
+  h.assertNodeAbsent('#shelf-load-more');
+  const status = h.assertNodePresent('#shelf-load-status');
+  assert.match(status.innerHTML, /已加载全部 <strong>3<\/strong> 部作品/);
 });
 
-test('renderHome waits for libraries before rendering card sources', async () => {
-  let resolveLibs;
-  const h = createShelfHarness({
-    apiHandler: (path) => {
-      if (path === '/api/v1/libraries') {
-        return new Promise((r) => { resolveLibs = r; });
+test('renderHome waits for libraries before rendering card sources', async (t) => {
+  const libsDeferred = createDeferred();
+  const h = createWithPrefs(t, {
+    url: '/',
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return libsDeferred.promise;
+      if (req.pathname === '/api/v1/series') {
+        return { content: [{ id: 's1', libraryId: 'lib1', name: 'Series A' }] };
       }
-      if (path.startsWith('/api/v1/series')) {
-        return Promise.resolve({ content: [{ id: 's1', libraryId: 'lib1', name: 'Series A' }] });
-      }
-      return Promise.resolve({ content: [] });
+      if (req.pathname === '/admin/api/bookshelf/continue-reading') return { content: [] };
+      return undefined;
     },
   });
 
-  h.ctx.renderHome();
-  await new Promise((r) => setTimeout(r, 15));
-  // home-updated has not overwritten skeleton yet because libraries are still resolving
-  assert.match(h.doc.getElementById('home-updated').innerHTML, /poster-card-skeleton/);
+  await h.settle();
+  // #home-updated has not overwritten skeleton yet because /api/v1/libraries is still pending.
+  assert.match(h.assertNodePresent('#home-updated').innerHTML, /poster-card-skeleton/);
 
-  resolveLibs([{ id: 'lib1', name: '主库', providerType: '115' }]);
-  await new Promise((r) => setTimeout(r, 15));
-  assert.equal(h.doc.getElementById('home-libs').innerHTML, '');
-  assert.doesNotMatch(h.doc.getElementById('page-content').innerHTML, /browse-head|继续上次的阅读进度|正在读取书库|lib-strip|全部书库/);
-  assert.match(h.doc.getElementById('home-updated').innerHTML, /主库 · 115 网盘/);
-  assert.match(h.doc.getElementById('home-added').innerHTML, /主库 · 115 网盘/);
+  libsDeferred.resolve([{ id: 'lib1', name: '主库', providerType: '115' }]);
+  await h.settle();
+  assert.equal(h.assertNodePresent('#home-libs').innerHTML, '');
+  assert.doesNotMatch(h.assertNodePresent('#page-content').innerHTML, /browse-head|继续上次的阅读进度|正在读取书库|lib-strip|全部书库/);
+  assert.match(h.assertNodePresent('#home-updated').innerHTML, /主库 · 115 网盘/);
+  assert.match(h.assertNodePresent('#home-added').innerHTML, /主库 · 115 网盘/);
 });
 
-test('renderHome skips skeletons and API calls for sections set to 0 and renders fallback card when all three are 0', async () => {
-  const calls1 = [];
-  const hPartial = createShelfHarness({
-    displayPrefs: { homeContinueSize: 0, homeUpdatedSize: 0, homeAddedSize: 12 },
-    apiHandler: async (path) => {
-      calls1.push(path);
-      if (path === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
-      if (path.startsWith('/api/v1/series')) return { content: [{ id: 's1', libraryId: 'lib1', name: 'Added Only' }] };
-      return { content: [] };
+test('renderHome skips skeletons and API calls for sections set to 0 and renders fallback card when all three are 0', async (t) => {
+  const hPartial = createWithPrefs(t, {
+    url: '/',
+    prefs: { homeContinueSize: 0, homeUpdatedSize: 0, homeAddedSize: 12 },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      if (req.pathname === '/api/v1/series') return { content: [{ id: 's1', libraryId: 'lib1', name: 'Added Only' }] };
+      return undefined;
     },
   });
-
-  hPartial.ctx.renderHome();
-  assert.equal(hPartial.doc.getElementById('home-updated').innerHTML, '');
-  assert.doesNotMatch(hPartial.doc.getElementById('page-content').innerHTML, /poster-card-skeleton|正在读取书库|browse-head/);
-  await new Promise((r) => setTimeout(r, 15));
-  assert.ok(!calls1.some((u) => u.includes('/admin/api/bookshelf/continue-reading')));
-  assert.ok(!calls1.some((u) => u.includes('sort=lastModifiedDate,desc')));
+  await hPartial.settle();
+  assert.equal(hPartial.assertNodePresent('#home-updated').innerHTML, '');
+  assert.doesNotMatch(hPartial.assertNodePresent('#page-content').innerHTML, /poster-card-skeleton|正在读取书库|browse-head/);
+  const partialUrls = hPartial.requests.map((r) => r.url);
+  assert.equal(partialUrls.some((u) => u.includes('/admin/api/bookshelf/continue-reading')), false);
+  assert.equal(partialUrls.some((u) => u.includes('sort=lastModifiedDate,desc')), false);
   assert.deepEqual(
-    calls1.filter((u) => u.startsWith('/api/v1/series')),
+    partialUrls.filter((u) => u.startsWith('/api/v1/series')),
     ['/api/v1/series?sort=createdDate,desc&size=22'],
   );
-  assert.equal(hPartial.doc.getElementById('home-libs').innerHTML, '');
-  assert.match(hPartial.doc.getElementById('home-added').innerHTML, /Added Only/);
-  assert.equal(hPartial.doc.getElementById('home-empty').innerHTML, '');
+  assert.equal(hPartial.assertNodePresent('#home-libs').innerHTML, '');
+  assert.match(hPartial.assertNodePresent('#home-added').innerHTML, /Added Only/);
+  assert.equal(hPartial.assertNodePresent('#home-empty').innerHTML, '');
 
-  const callsAllZero = [];
-  const hAllZero = createShelfHarness({
-    displayPrefs: { homeContinueSize: 0, homeUpdatedSize: 0, homeAddedSize: 0 },
-    apiHandler: async (path) => {
-      callsAllZero.push(path);
-      if (path === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
-      return { content: [] };
+  const hAllZero = await bootWithPrefs(t, {
+    url: '/',
+    prefs: { homeContinueSize: 0, homeUpdatedSize: 0, homeAddedSize: 0 },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      return undefined;
     },
   });
-
-  hAllZero.ctx.renderHome();
-  assert.equal(hAllZero.doc.getElementById('home-updated').innerHTML, '');
-  await new Promise((r) => setTimeout(r, 15));
-  assert.deepEqual(callsAllZero, ['/api/v1/libraries']);
-  assert.equal(hAllZero.doc.getElementById('home-libs').innerHTML, '');
-  const emptyHTML = hAllZero.doc.getElementById('home-empty').innerHTML;
+  assert.equal(hAllZero.assertNodePresent('#home-updated').innerHTML, '');
+  assert.deepEqual(
+    hAllZero.requests.filter((r) => r.pathname.startsWith('/api/v1/series') || r.pathname.includes('continue-reading')),
+    [],
+  );
+  assert.equal(hAllZero.assertNodePresent('#home-libs').innerHTML, '');
+  const emptyHTML = hAllZero.assertNodePresent('#home-empty').innerHTML;
   assert.match(emptyHTML, /首页展示板块已全部关闭/);
   assert.match(emptyHTML, /href="\/libraries"[^>]*>浏览书库<\/a>/);
   assert.match(emptyHTML, /href="\/account"[^>]*>账号设置<\/a>/);
 
-  // Zero-library state keeps recovery card instead of "all sections disabled" card
-  const hNoLibs = createShelfHarness({
-    displayPrefs: { homeContinueSize: 0, homeUpdatedSize: 0, homeAddedSize: 0 },
-    apiHandler: async (path) => {
-      if (path === '/api/v1/libraries') return [];
-      return { content: [] };
+  // Zero-library state keeps recovery card instead of "all sections disabled" card.
+  const hNoLibs = await bootWithPrefs(t, {
+    url: '/',
+    prefs: { homeContinueSize: 0, homeUpdatedSize: 0, homeAddedSize: 0 },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [];
+      return undefined;
     },
   });
-  hNoLibs.ctx.renderHome();
-  await new Promise((r) => setTimeout(r, 15));
-  assert.match(hNoLibs.doc.getElementById('home-libs').innerHTML, /欢迎来到 MangaAlpha 书架/);
-  assert.equal(hNoLibs.doc.getElementById('home-empty').innerHTML, '');
+  assert.match(hNoLibs.assertNodePresent('#home-libs').innerHTML, /欢迎来到 MangaAlpha 书架/);
+  assert.equal(hNoLibs.assertNodePresent('#home-empty').innerHTML, '');
 });
 
-test('random roaming falls back to pagination so no work is silently dropped', async () => {
+test('random roaming falls back to pagination so no work is silently dropped', async (t) => {
   const requestedPages = [];
-  const h = createShelfHarness({
-    search: '?sort=random&page=2',
-    infinite: true,
-    pageSize: 2,
-    apiHandler: async (path) => {
-      if (path === '/api/v1/libraries') return [];
-      if (path.startsWith('/api/v1/series')) {
-        const p = Number(new URL(path, 'http://test.invalid').searchParams.get('page'));
+  const h = await bootWithPrefs(t, {
+    url: '/libraries/lib1?sort=random&page=2',
+    prefs: { shelfInfiniteScroll: true, shelfPageSize: 12 },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      if (req.pathname === '/api/v1/series') {
+        const p = Number(req.searchParams.get('page'));
         requestedPages.push(p);
         return { content: [{ id: `s${p}`, name: `S${p}` }], totalElements: 10, totalPages: 5 };
       }
-      return [];
+      return undefined;
     },
   });
 
-  await h.ctx.renderLibraries('lib1');
   assert.deepEqual(requestedPages, [2]);
-  // No sentinel, no appended pages: plain pagination and no URL rewriting.
-  assert.equal(h.doc.getElementById('shelf-sentinel'), null);
-  assert.equal(h.doc.getElementById('shelf-load-status'), null);
-  assert.equal(h.doc.getElementById('library-cards').getAttribute('data-user-id'), 'u1');
-  assert.ok(h.doc.getElementById('pg-prev'));
-  assert.ok(h.doc.getElementById('pg-next'));
-  assert.deepEqual(h.replacedURLs, []);
-  h.doc.getElementById('pg-next').onclick();
-  assert.equal(h.navigated.length, 1);
-  assert.match(h.navigated[0], /sort=random/);
-  assert.match(h.navigated[0], /page=3/);
+  h.assertNodeAbsent('#shelf-sentinel');
+  h.assertNodeAbsent('#shelf-load-status');
+  assert.equal(h.assertNodePresent('#library-cards').getAttribute('data-user-id'), 'u1');
+  h.assertNodePresent('#pg-prev');
+  h.assertNodePresent('#pg-next');
+  assert.deepEqual(h.window.history.replaceCalls, []);
+
+  await h.click('#pg-next');
+  assert.equal(h.window.location.pathname, '/libraries/lib1');
+  assert.match(h.window.location.search, /sort=random/);
+  assert.match(h.window.location.search, /page=3/);
+  assert.deepEqual(requestedPages, [2, 3]);
 });
 
-test('cards rendered for another account are never reused after a cross-tab switch', async () => {
-  const h = createShelfHarness({
-    apiHandler: async (path) => {
-      if (path === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
-      if (path.startsWith('/api/v1/series')) {
+test('cards rendered for another account are never reused after a cross-tab switch', async (t) => {
+  let pendingSeries = null;
+  const h = await bootWithPrefs(t, {
+    url: '/libraries/lib1',
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      if (req.pathname === '/api/v1/series') {
+        if (pendingSeries) return pendingSeries.promise;
         return { content: [{ id: 's1', libraryId: 'lib1', name: 'Work 1' }], totalElements: 1, totalPages: 1 };
       }
-      return [];
+      return undefined;
     },
   });
-  await h.ctx.renderLibraries('lib1');
-  const cards = h.doc.getElementById('library-cards');
+
+  const cards = h.assertNodePresent('#library-cards');
   assert.equal(cards.getAttribute('data-user-id'), 'u1');
   assert.match(cards.innerHTML, /Work 1/);
 
   // A sibling tab switched to another account: refresh must not clone u1 cards.
-  h.ctx.state.auth.userId = 'u2';
-  let resolveApi;
-  h.ctx.api = () => new Promise((r) => { resolveApi = r; });
-  h.ctx.renderLibraries('lib1');
-  await new Promise((r) => setTimeout(r, 10));
-  assert.equal(h.doc.getElementById('library-updating'), null);
-  assert.ok(h.doc.getElementById('library-skeleton'));
-  resolveApi([]);
+  h.MA.state.auth.userId = 'u2';
+  pendingSeries = createDeferred();
+  const refreshPromise = h.MA.shelf.renderLibraries('lib1');
+  await h.flushMicrotasks();
+  h.assertNodeAbsent('#library-updating');
+  h.assertNodePresent('#library-skeleton');
+
+  pendingSeries.resolve({ content: [], totalElements: 0, totalPages: 0 });
+  await refreshPromise;
 });
 
-test('same-account refresh keeps the previous cards as a stale preview', async () => {
-  const h = createShelfHarness({
-    apiHandler: async (path) => {
-      if (path === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
-      if (path.startsWith('/api/v1/series')) {
+test('same-account refresh keeps the previous cards as a stale preview', async (t) => {
+  let pendingSeries = null;
+  const h = await bootWithPrefs(t, {
+    url: '/libraries/lib1',
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      if (req.pathname === '/api/v1/series') {
+        if (pendingSeries) return pendingSeries.promise;
         return { content: [{ id: 's1', libraryId: 'lib1', name: 'Work 1' }], totalElements: 1, totalPages: 1 };
       }
-      return [];
+      return undefined;
     },
   });
-  await h.ctx.renderLibraries('lib1');
-  let resolveApi;
-  h.ctx.api = () => new Promise((r) => { resolveApi = r; });
-  h.ctx.renderLibraries('lib1');
-  await new Promise((r) => setTimeout(r, 10));
-  const stale = h.doc.getElementById('library-updating');
-  assert.ok(stale);
+
+  pendingSeries = createDeferred();
+  const refreshPromise = h.MA.shelf.renderLibraries('lib1');
+  await h.flushMicrotasks();
+  const stale = h.assertNodePresent('#library-updating');
   assert.equal(stale.getAttribute('data-user-id'), 'u1');
   assert.match(stale.innerHTML, /Work 1/);
-  assert.equal(h.doc.getElementById('library-skeleton'), null);
-  resolveApi([]);
+  h.assertNodeAbsent('#library-skeleton');
+
+  pendingSeries.resolve({ content: [{ id: 's2', libraryId: 'lib1', name: 'Work 2' }], totalElements: 1, totalPages: 1 });
+  await refreshPromise;
+  assert.match(h.assertNodePresent('#library-cards').innerHTML, /Work 2/);
 });
 
-test('route teardown aborts the in-flight shelf request', async () => {
-  const h = createShelfHarness({ apiHandler: () => new Promise(() => {}) });
-  h.ctx.renderLibraries('lib1');
-  await new Promise((r) => setTimeout(r, 5));
-  const controller = h.ctx.state.shelfAbort;
-  assert.ok(controller);
-  assert.equal(controller.signal.aborted, false);
-  h.ctx.teardownShelfObserver();
-  assert.equal(controller.signal.aborted, true);
-  assert.equal(h.ctx.state.shelfAbort, null);
-});
-
-test('out-of-range page renders the empty state without dangling pagination bindings', async () => {
-  const h = createShelfHarness({
-    search: '?page=9',
-    infinite: false,
-    apiHandler: async (path) => {
-      if (path === '/api/v1/libraries') return [];
-      if (path.startsWith('/api/v1/series')) return { content: [], totalElements: 5, totalPages: 2 };
-      return [];
+test('route teardown aborts the in-flight shelf request', async (t) => {
+  const hangingSeries = createDeferred();
+  const h = createWithPrefs(t, {
+    url: '/libraries/lib1',
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      if (req.pathname === '/api/v1/series') return hangingSeries.promise;
+      return undefined;
     },
   });
-  await h.ctx.renderLibraries('lib1');
-  assert.equal(h.doc.getElementById('pg-prev'), null);
-  assert.equal(h.doc.getElementById('pg-next'), null);
-  const reset = h.doc.getElementById('empty-reset');
-  assert.ok(reset);
-  reset.onclick();
-  assert.deepEqual(h.navigated, ['/libraries/lib1']);
+
+  await h.flushMicrotasks();
+  const controller = h.MA.state.shelfAbort;
+  assert.ok(controller, 'in-flight shelf request must bind state.shelfAbort');
+  assert.equal(controller.signal.aborted, false);
+  const seriesReq = h.requests.find((r) => r.pathname === '/api/v1/series');
+  assert.ok(seriesReq, 'expected in-flight /api/v1/series request');
+  assert.equal(seriesReq.signal, controller.signal);
+
+  h.MA.core.teardownShelfObserver();
+  assert.equal(controller.signal.aborted, true);
+  assert.equal(h.MA.state.shelfAbort, null);
+  assert.equal(seriesReq.aborted, true);
 });
 
-test('applied filter chips use the multi-source match wording', () => {
-  const h = createShelfHarness({ apiHandler: async () => [] });
-  const html = h.ctx.filterChipsHTML(new URLSearchParams('scrape_status=unmatched'));
-  assert.match(html, /匹配<strong>未匹配<\/strong>/);
-  assert.doesNotMatch(html, /自动未命中/);
+test('out-of-range page renders the empty state without dangling pagination bindings', async (t) => {
+  const h = await bootWithPrefs(t, {
+    url: '/libraries/lib1?page=9',
+    prefs: { shelfInfiniteScroll: false },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      if (req.pathname === '/api/v1/series') {
+        const p = Number(req.searchParams.get('page'));
+        if (p === 0) return { content: [{ id: 's1', name: 'S1' }], totalElements: 5, totalPages: 2 };
+        return { content: [], totalElements: 5, totalPages: 2 };
+      }
+      return undefined;
+    },
+  });
+
+  h.assertNodeAbsent('#pg-prev');
+  h.assertNodeAbsent('#pg-next');
+  h.assertNodePresent('#empty-reset');
+  await h.click('#empty-reset');
+  assert.equal(h.window.location.pathname + h.window.location.search, '/libraries/lib1');
+  assert.match(h.assertNodePresent('#library-cards').innerHTML, /S1/);
 });
 
-test('shelf merge toggle keeps the mainline hint and tooltip', () => {
-  assert.match(source, /title="仅网页书架生效，第三方客户端仍独立展示，不改卷列表与阅读进度"/);
-  assert.match(source, /合并相同 Bangumi ID/);
-  assert.match(source, /<option value="unmatched"[^>]*>未匹配<\/option>/);
+test('applied filter chips use the multi-source match wording', async (t) => {
+  const h = await bootWithPrefs(t, {
+    url: '/libraries?scrape_status=unmatched',
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      return undefined;
+    },
+  });
+
+  const activeChips = h.assertNodePresent('#f-active').innerHTML;
+  assert.match(activeChips, /匹配<strong>未匹配<\/strong>/);
+  assert.doesNotMatch(activeChips, /自动未命中/);
+  const helperHtml = h.MA.core.filterChipsHTML(new URLSearchParams('scrape_status=unmatched'));
+  assert.match(helperHtml, /匹配<strong>未匹配<\/strong>/);
+  assert.doesNotMatch(helperHtml, /自动未命中/);
 });
 
-test('mobile filter search input stays at 16px so iOS does not zoom on focus', () => {
-  const css = readFileSync('internal/httpserver/static/ui/app.css', 'utf8');
-  const blocks = [...css.matchAll(/\.filter-search-box \.filter-search-input \{[^}]*\}/g)].map((m) => m[0]);
-  assert.ok(
-    blocks.some((block) => /font-size:\s*16px/.test(block) && /padding-left:\s*34px/.test(block)),
-    'expected the 780px media block to pin the search input at 16px',
+test('shelf merge toggle keeps the mainline hint, tooltip, and unmatched option in live DOM', async (t) => {
+  const h = await bootWithPrefs(t, {
+    url: '/libraries',
+    clearBootLogs: true,
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      if (req.pathname === '/admin/api/bookshelf/series') {
+        return { content: [{ id: 's1', libraryId: 'lib1', name: 'Merged 1', bgmSubjectId: 99 }], totalElements: 1, totalPages: 1 };
+      }
+      return undefined;
+    },
+  });
+
+  const mergeLabel = h.assertNodePresent('label[for="f-merge-bgm"]');
+  assert.equal(
+    mergeLabel.getAttribute('title'),
+    '仅网页书架生效，第三方客户端仍独立展示，不改卷列表与阅读进度',
   );
+  assert.match(mergeLabel.textContent, /合并相同 Bangumi ID/);
+
+  const unmatchedOpt = h.assertNodePresent('#f-scrape option[value="unmatched"]');
+  assert.equal(unmatchedOpt.textContent, '未匹配');
+
+  // Toggling #f-merge-bgm persists fk115_merge_bangumi and switches to merged series endpoint.
+  await h.change('#f-merge-bgm', true);
+  assert.equal(h.localStorage.getItem('fk115_merge_bangumi'), '1');
+  const mergedReq = h.requests.find((r) => r.pathname === '/admin/api/bookshelf/series');
+  assert.ok(mergedReq, 'enabling merge toggle must request /admin/api/bookshelf/series');
+  assert.equal(mergedReq.searchParams.get('merge_bangumi'), '1');
 });
 
-test('shared shelf styling still fits a 360px viewport', () => {
-  const css = readFileSync('internal/httpserver/static/ui/app.css', 'utf8');
-  const mobileStart = css.indexOf('@media (max-width: 780px)');
-  assert.ok(mobileStart >= 0, 'missing mobile breakpoint');
-  const mobile = css.slice(mobileStart);
-  assert.match(mobile, /\.poster-grid \{\s*grid-template-columns: repeat\(auto-fill, minmax\(132px, 1fr\)\)/);
-  assert.match(mobile, /\.filter-grid \{\s*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)/);
-  // Shared components touched by the redesign keep their wrapping behaviour.
-  assert.match(css, /\.section-head \{\s*display: flex;[\s\S]*?flex-wrap: wrap;/);
-  assert.match(css, /\.pagination \{[\s\S]*?flex-wrap: wrap;/);
-  assert.match(css, /\.chip \{[\s\S]*?max-width: 100%;/);
-});
-
-test('every shelf read carries X-FK115-User-Id, including load-more pages', async () => {
-  const calls = [];
-  const h = createShelfHarness({
-    userId: 'u1',
-    infinite: true,
-    pageSize: 1,
-    apiHandler: async (path, opts) => {
-      calls.push({ path, opts });
-      if (path === '/api/v1/libraries') return [];
-      if (path.startsWith('/api/v1/series')) {
-        const p = Number(new URL(path, 'http://test.invalid').searchParams.get('page'));
+test('every shelf read carries X-FK115-User-Id, including load-more pages', async (t) => {
+  const h = await bootWithPrefs(t, {
+    url: '/libraries/lib1',
+    prefs: { shelfInfiniteScroll: true, shelfPageSize: 12 },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      if (req.pathname === '/api/v1/series') {
+        const p = Number(req.searchParams.get('page'));
         return { content: [{ id: `s${p}`, name: `S${p}` }], totalElements: 2, totalPages: 2 };
       }
-      return [];
+      return undefined;
     },
   });
 
-  await h.ctx.renderLibraries('lib1');
-  h.observers[0].trigger(true);
-  await new Promise((r) => setTimeout(r, 40));
+  const sentinel = h.assertNodePresent('#shelf-sentinel');
+  sentinel.setBoundingRect({ top: 3000, left: 0, width: 320, height: 20 });
+  h.intersectionObservers[0].trigger(true);
+  await h.settle();
 
-  const seriesCalls = calls.filter((c) => c.path.startsWith('/api/v1/series'));
+  const shelfCalls = h.requests.filter((r) => r.pathname === '/api/v1/libraries' || r.pathname === '/api/v1/series');
+  const seriesCalls = shelfCalls.filter((r) => r.pathname === '/api/v1/series');
   assert.equal(seriesCalls.length, 2, 'expected both the initial page and the appended page');
-  assert.deepEqual(seriesCalls.map((c) => Number(new URL(c.path, 'http://test.invalid').searchParams.get('page'))), [0, 1]);
-  assert.ok(calls.some((c) => c.path === '/api/v1/libraries'));
-  for (const call of calls) {
+  assert.deepEqual(seriesCalls.map((c) => Number(c.searchParams.get('page'))), [0, 1]);
+  assert.ok(shelfCalls.some((c) => c.pathname === '/api/v1/libraries'));
+  for (const call of shelfCalls) {
     assert.equal(
-      call.opts && call.opts.headers && call.opts.headers['X-FK115-User-Id'],
+      call.getHeader('X-FK115-User-Id'),
       'u1',
-      `${call.path} must identify the active account`,
+      `${call.url} must identify the active account`,
     );
   }
 });
 
 for (const search of ['?sort=Random', '?sort=random,desc', '?sort=%20random%20']) {
-  test(`sort variant ${search} uses plain pagination and selects random`, async () => {
+  test(`sort variant ${search} uses plain pagination and selects random`, async (t) => {
     const requestedPages = [];
-    const h = createShelfHarness({
-      search,
-      infinite: true,
-      pageSize: 2,
-      apiHandler: async (path) => {
-        if (path === '/api/v1/libraries') return [];
-        if (path.startsWith('/api/v1/series')) {
-          const p = Number(new URL(path, 'http://test.invalid').searchParams.get('page'));
+    const h = await bootWithPrefs(t, {
+      url: `/libraries/lib1${search}`,
+      prefs: { shelfInfiniteScroll: true, shelfPageSize: 12 },
+      onApi: (req) => {
+        if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+        if (req.pathname === '/api/v1/series') {
+          const p = Number(req.searchParams.get('page'));
           requestedPages.push(p);
           return { content: [{ id: `s${p}`, name: `S${p}` }], totalElements: 10, totalPages: 5 };
         }
-        return [];
+        return undefined;
       },
     });
 
-    await h.ctx.renderLibraries('lib1');
-    // One request only — no infinite-scroll append can silently drop sampled works.
     assert.deepEqual(requestedPages, [0]);
-    assert.equal(h.doc.getElementById('shelf-sentinel'), null);
-    assert.equal(h.doc.getElementById('shelf-load-status'), null);
-    const sortSelect = h.doc.getElementById('f-sort');
-    assert.ok(sortSelect);
-    assert.match(sortSelect.innerHTML, /<option value="random" selected>/);
-    assert.match(h.doc.getElementById('page-content').innerHTML, /随机漫游 · 分页浏览/);
+    h.assertNodeAbsent('#shelf-sentinel');
+    h.assertNodeAbsent('#shelf-load-status');
+    const sortSelect = h.assertNodePresent('#f-sort');
+    assert.equal(sortSelect.value, 'random');
+    const randomOpt = h.assertNodePresent('#f-sort option[value="random"]');
+    assert.equal(randomOpt.selected, true);
+    assert.match(h.assertNodePresent('#page-content').textContent, /随机漫游 · 分页浏览/);
   });
 }
 
-test('empty userId never reuses a stale data-user-id="" card grid', async () => {
-  const h = createShelfHarness({
-    userId: '',
-    apiHandler: async (path) => {
-      if (path === '/api/v1/libraries') return [];
-      if (path.startsWith('/api/v1/series')) {
+test('empty userId never reuses a stale data-user-id="" card grid', async (t) => {
+  let pendingSeries = null;
+  const h = await bootWithPrefs(t, {
+    url: '/libraries/lib1',
+    auth: { userId: '' },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      if (req.pathname === '/api/v1/series') {
+        if (pendingSeries) return pendingSeries.promise;
         return { content: [{ id: 's1', name: 'Work 1' }], totalElements: 1, totalPages: 1 };
       }
-      return [];
+      return undefined;
     },
   });
 
-  await h.ctx.renderLibraries('lib1');
-  const cards = h.doc.getElementById('library-cards');
-  assert.ok(cards);
+  const cards = h.assertNodePresent('#library-cards');
   assert.equal(cards.getAttribute('data-user-id'), '');
 
-  const resolvers = [];
-  h.ctx.api = () => new Promise((r) => { resolvers.push(r); });
-  const pending = h.ctx.renderLibraries('lib1');
-  await new Promise((r) => setTimeout(r, 10));
-  assert.equal(h.doc.getElementById('library-updating'), null);
-  assert.ok(h.doc.getElementById('library-skeleton'));
-  resolvers.forEach((resolve) => resolve([]));
+  pendingSeries = createDeferred();
+  const pending = h.MA.shelf.renderLibraries('lib1');
+  await h.flushMicrotasks();
+  h.assertNodeAbsent('#library-updating');
+  h.assertNodePresent('#library-skeleton');
+
+  pendingSeries.resolve({ content: [], totalElements: 0, totalPages: 0 });
   await pending;
 });
 
-test('a stale route observer cannot clear the new route shelf observer', async () => {
-  const h = createShelfHarness({
-    infinite: true,
-    pageSize: 1,
-    apiHandler: async (path) => {
-      if (path === '/api/v1/libraries') return [];
-      if (path.startsWith('/api/v1/series')) {
+test('a stale route observer cannot clear the new route shelf observer', async (t) => {
+  const h = await bootWithPrefs(t, {
+    url: '/libraries/lib1',
+    prefs: { shelfInfiniteScroll: true, shelfPageSize: 12 },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') {
+        return [
+          { id: 'lib1', name: '库 1', providerType: '115' },
+          { id: 'lib2', name: '库 2', providerType: '115' },
+        ];
+      }
+      if (req.pathname === '/api/v1/series') {
         return { content: [{ id: 's1', name: 'S1' }], totalElements: 3, totalPages: 3 };
       }
-      return [];
+      return undefined;
     },
   });
 
-  await h.ctx.renderLibraries('lib1');
-  const oldObserver = h.observers[0];
-  assert.ok(oldObserver);
-  assert.equal(h.ctx.state.shelfObserver, oldObserver);
+  const oldObserver = h.intersectionObservers[0];
+  assert.ok(oldObserver, 'initial shelf route must attach an IntersectionObserver');
+  assert.equal(h.MA.state.shelfObserver, oldObserver);
 
-  // A newer route has already installed its own observer before the old
-  // IntersectionObserver callback is delivered.
-  const newObserver = { disconnect() {} };
-  h.ctx.state.shelfObserver = newObserver;
-  h.ctx.routeSeq = 2;
-  h.ctx.state.routeSeq = 2;
-  oldObserver.cb([{ isIntersecting: true }]);
+  // Navigate to another library so a new observer owns state.shelfObserver.
+  await h.MA.core.navigate('/libraries/lib2');
+  await h.settle();
+  const newObserver = h.intersectionObservers[h.intersectionObservers.length - 1];
+  assert.ok(newObserver && newObserver !== oldObserver);
+  assert.equal(h.MA.state.shelfObserver, newObserver);
 
-  assert.equal(h.ctx.state.shelfObserver, newObserver);
+  // Deliver a late callback from the superseded observer directly.
+  oldObserver.callback([{ isIntersecting: true }], oldObserver);
+  assert.equal(h.MA.state.shelfObserver, newObserver);
   assert.equal(oldObserver.disconnected, true);
 });
 
 for (const [status, body] of [[401, { error: 'UNAUTHORIZED' }], [409, { error: 'USER_CONTEXT_MISMATCH' }]]) {
-  test(`api() rejects an already-aborted signal before handling ${status}`, async () => {
+  test(`api() rejects an already-aborted signal before handling ${status}`, async (t) => {
+    const h = await bootWithPrefs(t, {
+      url: '/libraries',
+      clearBootLogs: true,
+      onApi: (req) => {
+        if (req.pathname === '/api/v1/probe-abort') return mockResponse(status, body);
+        return undefined;
+      },
+    });
+
     const controller = new AbortController();
     controller.abort();
-    const h = createApiHarness({ status, body });
-    await assert.rejects(h.ctx.api('/x', { signal: controller.signal }), (err) => err.name === 'AbortError');
-    assert.deepEqual(h.navigated, []);
-    assert.deepEqual(h.routed, []);
+    await assert.rejects(
+      h.MA.core.api('/api/v1/probe-abort', { signal: controller.signal }),
+      (err) => err && err.name === 'AbortError',
+    );
+    assert.equal(h.window.location.pathname, '/libraries');
+    assert.equal(h.requests.filter((r) => r.pathname === '/admin/api/auth/status').length, 0);
   });
 }
 
-test('api() does not navigate on a 401 whose body read races an abort', async () => {
+test('api() does not navigate on a 401 whose body read races an abort', async (t) => {
   const controller = new AbortController();
-  const h = createApiHarness({
-    status: 401,
-    body: { error: 'UNAUTHORIZED' },
-    onJson: () => controller.abort(),
+  const h = await bootWithPrefs(t, {
+    url: '/libraries',
+    clearBootLogs: true,
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/probe-401-race') {
+        const resp = {
+          status: 401,
+          ok: false,
+          headers: new MockHeaders({ 'content-type': 'application/json' }),
+          clone() { return resp; },
+          async json() {
+            controller.abort();
+            return { error: 'UNAUTHORIZED' };
+          },
+          async text() { return ''; },
+        };
+        return resp;
+      }
+      return undefined;
+    },
   });
-  await assert.rejects(h.ctx.api('/x', { signal: controller.signal }), (err) => err.name === 'AbortError');
-  assert.deepEqual(h.navigated, []);
-  assert.deepEqual(h.routed, []);
+
+  await assert.rejects(
+    h.MA.core.api('/api/v1/probe-401-race', { signal: controller.signal }),
+    (err) => err && err.name === 'AbortError',
+  );
+  await h.settle();
+  assert.equal(h.window.location.pathname, '/libraries');
+  assert.equal(h.MA.state.auth.authenticated, true);
+  h.assertNodePresent('#filter-form');
 });
 
-test('api() does not route on a 409 whose body read races an abort', async () => {
+test('api() does not route on a 409 whose body read races an abort', async (t) => {
   const controller = new AbortController();
-  const h = createApiHarness({
-    status: 409,
-    body: { error: 'USER_CONTEXT_MISMATCH' },
-    onJson: () => controller.abort(),
+  const h = await bootWithPrefs(t, {
+    url: '/libraries',
+    clearBootLogs: true,
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/probe-409-race') {
+        const resp = {
+          status: 409,
+          ok: false,
+          headers: new MockHeaders({ 'content-type': 'application/json' }),
+          clone() { return resp; },
+          async json() {
+            controller.abort();
+            return { error: 'USER_CONTEXT_MISMATCH' };
+          },
+          async text() { return ''; },
+        };
+        return resp;
+      }
+      return undefined;
+    },
   });
-  await assert.rejects(h.ctx.api('/x', { signal: controller.signal }), (err) => err.name === 'AbortError');
-  assert.deepEqual(h.navigated, []);
-  assert.deepEqual(h.routed, []);
+
+  await assert.rejects(
+    h.MA.core.api('/api/v1/probe-409-race', { signal: controller.signal }),
+    (err) => err && err.name === 'AbortError',
+  );
+  await h.settle();
+  assert.equal(h.window.location.pathname, '/libraries');
+  assert.equal(h.requests.filter((r) => r.pathname === '/admin/api/auth/status').length, 0);
+  h.assertNodePresent('#filter-form');
 });
 
-test('filter chips never render inherited prototype values as function source', () => {
-  const h = createShelfHarness({ apiHandler: async () => [] });
-  const html = h.ctx.filterChipsHTML(new URLSearchParams('scrape_status=constructor'));
+test('filter chips never render inherited prototype values as function source', async (t) => {
+  const h = await bootWithPrefs(t, {
+    url: '/libraries?scrape_status=constructor',
+  });
+
+  const html = h.assertNodePresent('#f-active').innerHTML;
   assert.match(html, /匹配<strong>constructor<\/strong>/);
   assert.doesNotMatch(html, /\[native code\]/);
 });
 
-test('inline merge toggle keeps a transparent hover background and compact label', () => {
-  // Strip comments so the `(0,2,0)` notes cannot be mistaken for selector commas.
-  const css = readFileSync('internal/httpserver/static/ui/app.css', 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
-  let hoverBlock = null;
-  for (const m of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-    const selectors = m[1].split(',').map((s) => s.trim());
-    if (selectors.includes('.filter-panel .pref-toggle-inline:hover')) {
-      hoverBlock = m[2];
-      break;
-    }
-  }
-  assert.ok(hoverBlock, 'missing .filter-panel .pref-toggle-inline:hover override');
-  assert.match(hoverBlock, /background:\s*transparent/);
-  assert.match(hoverBlock, /border-color:\s*transparent/);
-
-  // Three classes (0,3,0) beat `.pref-toggle:hover` (0,2,0) regardless of order.
-  const genericHover = css.match(/(^|\n)\s*\.pref-toggle:hover\s*\{([^}]*)\}/);
-  assert.ok(genericHover);
-  assert.match(genericHover[2], /background:\s*var\(--bg-elevated\)/);
-
-  const posterSource = css.match(/\.poster-source\s*\{([^}]*)\}/);
-  assert.ok(posterSource);
-  assert.doesNotMatch(posterSource[1], /margin-top/, '.poster-body gap already spaces the source line');
-});
-
-test('top and bottom shelf pagers share submit logic and stay outside the filter form', async () => {
-  const h = createShelfHarness({
-    infinite: false,
-    apiHandler: async (path) => path.startsWith('/api/v1/series?')
-      ? { content: [{ id: 's1', name: 'Series' }], totalElements: 18, totalPages: 9 }
-      : [],
+test('top and bottom shelf pagers share submit logic and stay outside the filter form', async (t) => {
+  const h = await bootWithPrefs(t, {
+    url: '/libraries/lib1',
+    prefs: { shelfInfiniteScroll: false },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      if (req.pathname === '/api/v1/series') {
+        const p = Number(req.searchParams.get('page'));
+        return { content: [{ id: `s_${p}`, name: `Series ${p}` }], totalElements: 18, totalPages: 9 };
+      }
+      return undefined;
+    },
   });
-  await h.ctx.renderLibraries('lib1');
-  const html = h.doc.getElementById('page-content').innerHTML;
-  const toolbar = html.indexOf('class="shelf-toolbar"');
-  assert.ok(html.indexOf('</form>', html.indexOf('id="filter-form"')) < toolbar);
-  assert.ok(toolbar < html.indexOf('id="library-cards"'));
-  assert.equal((html.match(/id="shelf-count"/g) || []).length, 1);
-  assert.match(html, /class="shelf-pager-top"/);
-  assert.match(html, /class="pagination"/);
+
+  const filterForm = h.assertNodePresent('#filter-form');
+  const toolbar = h.assertNodePresent('.shelf-toolbar');
+  assert.equal(filterForm.contains(toolbar), false, 'shelf toolbar must stay outside #filter-form');
+  const html = h.assertNodePresent('#page-content').innerHTML;
+  assert.ok(html.indexOf('</form>', html.indexOf('id="filter-form"')) < html.indexOf('class="shelf-toolbar"'));
+  assert.ok(html.indexOf('class="shelf-toolbar"') < html.indexOf('id="library-cards"'));
+  assert.equal(h.document.querySelectorAll('#shelf-count').length, 1);
+  h.assertNodePresent('.shelf-pager-top');
+  h.assertNodePresent('.pagination');
   assert.match(html, /\/ 共 9 页/);
-  assert.match(html, /class="pagination-info shelf-pager-position"[^>]*>1 \/ 9<\/span>/);
-  assert.equal((html.match(/\bshelf-pager-position\b/g) || []).length, 1);
+  const posEls = h.document.querySelectorAll('.shelf-pager-position');
+  assert.equal(posEls.length, 1);
+  assert.equal(posEls[0].textContent, '1 / 9');
   assert.match(html, /<label class="pagination-info" for="pg-input">第<\/label>[\s\S]*?\/ 9 页/);
-  assert.match(html, /id="pg-prev-top" aria-label="上一页"[^>]*>← <span class="shelf-pager-label">上一页<\/span>/);
-  assert.match(html, /id="pg-next-top" aria-label="下一页"[^>]*><span class="shelf-pager-label">下一页<\/span> →/);
+  assert.equal(h.assertNodePresent('#pg-prev-top').getAttribute('aria-label'), '上一页');
+  assert.equal(h.assertNodePresent('#pg-next-top').getAttribute('aria-label'), '下一页');
 
-  const submit = (suffix, value) => {
-    const input = h.doc.getElementById('pg-input' + suffix);
-    input.value = value;
-    input.setCustomValidity = (message) => { input.error = message; };
-    input.reportValidity = () => {};
-    input.oninput();
-    let prevented = false;
-    h.doc.getElementById('pg-jump' + suffix).onsubmit({ preventDefault() { prevented = true; } });
-    assert.equal(prevented, true);
-    return input.error;
+  const submitJump = async (suffix, value) => {
+    const inputEl = h.assertNodePresent(`#pg-input${suffix}`);
+    let validationMsg = '';
+    let reported = 0;
+    inputEl.setCustomValidity = (message) => { validationMsg = String(message || ''); };
+    inputEl.reportValidity = () => { reported += 1; return validationMsg === ''; };
+    await h.input(inputEl, value);
+    await h.submit(`#pg-jump${suffix}`);
+    return { validationMsg, reported };
   };
+
   for (const value of ['', '0', '-2', '1.5', '1e2', 'words']) {
-    assert.match(submit('-top', value), /正整数/);
+    const res = await submitJump('-top', value);
+    assert.match(res.validationMsg, /正整数/, `expected invalid page rejection for ${JSON.stringify(value)}`);
+    assert.equal(res.reported, 1);
   }
-  assert.deepEqual(h.navigated, []);
-  assert.equal(submit('', ' 003 '), '');
-  assert.equal(submit('-top', '99999999999999999999'), '');
-  h.doc.getElementById('pg-next-top').onclick();
-  assert.deepEqual(h.navigated, ['/libraries/lib1?page=2', '/libraries/lib1?page=8', '/libraries/lib1?page=1']);
+  assert.equal(h.window.location.pathname + h.window.location.search, '/libraries/lib1');
+
+  // Next button on page 0 navigates to page=1.
+  await h.click('#pg-next-top');
+  assert.equal(h.window.location.pathname + h.window.location.search, '/libraries/lib1?page=1');
+
+  // Bottom pager jump ' 003 ' navigates to 0-indexed page=2.
+  const jump3 = await submitJump('', ' 003 ');
+  assert.equal(jump3.validationMsg, '');
+  assert.equal(h.window.location.pathname + h.window.location.search, '/libraries/lib1?page=2');
+
+  // Oversized integer clamps to last page (totalPages - 1 = 8).
+  const jumpMax = await submitJump('-top', '99999999999999999999');
+  assert.equal(jumpMax.validationMsg, '');
+  assert.equal(h.window.location.pathname + h.window.location.search, '/libraries/lib1?page=8');
 });
 
-test('mobile shelf pagination fits two equal buttons above a centered jump form', () => {
-  const css = readFileSync('internal/httpserver/static/ui/app.css', 'utf8');
-  const mobile = css.slice(css.indexOf('@media (max-width: 640px)'), css.indexOf('@media (max-width: 520px)'));
-  assert.match(css, /\.shelf-page-jump input \{[^}]*height: 36px;[^}]*var\(--border-strong\)[^}]*var\(--radius-sm\)[^}]*font-size: 13.5px;[^}]*tabular-nums/);
-  assert.match(css, /\.shelf-pager-top \.shelf-page-jump input \{\s*height: 30px;/);
-  assert.match(mobile, /\.pagination \{\s*display: grid;\s*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);\s*grid-template-areas:\s*"prev next"\s*"jump jump";\s*gap: 10px;/);
-  assert.match(mobile, /\.pagination #pg-prev \{\s*grid-area: prev;/);
-  assert.match(mobile, /\.pagination #pg-next \{\s*grid-area: next;/);
-  assert.match(mobile, /\.pagination \.shelf-page-jump \{\s*grid-area: jump;\s*justify-content: center;/);
-  assert.match(mobile, /\.pagination \.shelf-page-jump input,\s*\.pagination \.shelf-page-jump \.btn \{\s*height: 32px;/);
-  assert.doesNotMatch(mobile, /flex:\s*1 1 120px/);
-  assert.match(mobile, /\.shelf-toolbar \{\s*flex-wrap: nowrap;/);
-  assert.match(mobile, /#shelf-count \{\s*display: block;\s*min-width: 0;\s*overflow: hidden;\s*text-overflow: ellipsis;/);
-  assert.match(mobile, /\.shelf-pager-top \.shelf-page-jump,\s*\.shelf-pager-top \.shelf-pager-label \{\s*display: none;/);
-  assert.match(mobile, /\.shelf-pager-top \.shelf-pager-position \{\s*display: inline;/);
-});
+// ---------------------------------------------------------------------------
+// 2. SPA Cover Warm Retry & Account/URL Boundary
+// ---------------------------------------------------------------------------
 
-function createCoverRetryHarness({ fetchHandler } = {}) {
-  const origin = 'https://fixture.example';
-  const listeners = new Map();
-  const timers = new Set();
-  const fetchCalls = [];
-  const revokedUrls = [];
-  let objSeq = 0;
-  let userId = 'reader';
-  const MockURL = class extends URL {};
-  MockURL.createObjectURL = () => `blob:${origin}/${++objSeq}`;
-  MockURL.revokeObjectURL = (u) => { revokedUrls.push(u); };
-  const context = vm.createContext({
-    URL: MockURL,
-    AbortController,
-    location: { origin },
-    state: { coverVer: 17 },
-    currentUserId: () => userId,
-    document: { addEventListener(type, listener, capture) {
-      assert.equal(capture, true);
-      listeners.set(type, listener);
-    } },
-    fetch: async (url, opts) => {
-      fetchCalls.push({ url, opts });
-      if (fetchHandler) return fetchHandler(url, opts);
-      return { status: 503, headers: { get: () => null } };
+test('SPA cover errors retry via clean fetch URLs without _r and fall back once', async (t) => {
+  const h = await bootWithPrefs(t, {
+    url: '/libraries/lib1',
+    origin: 'https://fixture.example',
+    auth: { userId: 'reader', showNsfw: true },
+    localStorage: {
+      fk115_cover_ver_reader: '17',
+      fk115_cover_user_id: 'reader',
+      fk115_cover_nsfw_reader: 'true',
     },
-    setTimeout(run, delay) {
-      const timer = { run, delay };
-      timers.add(timer);
-      return timer;
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      if (req.pathname === '/api/v1/series') {
+        return { content: [{ id: 'volume', libraryId: 'lib1', name: 'Volume 1' }], totalElements: 1, totalPages: 1 };
+      }
+      if (req.pathname === '/api/v1/series/volume/thumbnail') {
+        return mockResponse(503, null, { 'Retry-After': '2' });
+      }
+      return undefined;
     },
-    clearTimeout(timer) { timers.delete(timer); },
+    clearBootLogs: true,
   });
-  vm.runInContext([
-    extractSlice('  function coverThumbURL(', '  function isSeriesPath('),
-    extractSlice('  const coverRetryDelays', '  // --- Reader Return Silent Refresh ---'),
-    'globalThis.retries = coverRetries;',
-    'globalThis.abortCoverWarmers = abortCoverWarmers;',
-  ].join('\n'), context);
-  return {
-    timers,
-    fetchCalls,
-    revokedUrls,
-    retries: context.retries,
-    abortAll: () => context.abortCoverWarmers(),
-    setUser(id) { userId = id; },
-    image(type = 'series', id = 'volume') {
-      const classes = new Set();
-      const frameClasses = new Set();
-      const frame = {
-        classes: frameClasses,
-        classList: { add: (name) => frameClasses.add(name), remove: (name) => frameClasses.delete(name) },
-      };
-      return {
-        tagName: 'IMG',
-        src: origin + context.coverThumbURL(type, id),
-        isConnected: true,
-        classes,
-        frame,
-        parentElement: frame,
-        closest: () => frame,
-        removeAttribute() {},
-        classList: { add: (name) => classes.add(name), remove: (name) => classes.delete(name) },
-      };
-    },
-    dispatch(type, target) { listeners.get(type)({ type, target }); },
-    async fireTimer(delay) {
-      assert.equal(timers.size, 1);
-      const [timer] = timers;
-      assert.equal(timer.delay, delay);
-      timers.delete(timer);
-      timer.run();
-      await new Promise((resolve) => setImmediate(resolve));
-    },
-  };
-}
 
-test('SPA cover errors retry via clean fetch URLs without _r and fall back once', async () => {
-  const h = createCoverRetryHarness({
-    fetchHandler: async () => ({ status: 503, headers: { get: () => '2' } }),
-  });
-  const img = h.image();
-  const cleanUrl = `${'https://fixture.example'}/api/v1/series/volume/thumbnail?u=reader&v=17&defer=1&placeholder=1`;
+  const img = h.assertNodePresent('#library-cards .poster-thumb img');
+  const frame = img.parentElement;
+  const cleanUrl = 'https://fixture.example/api/v1/series/volume/thumbnail?u=reader&v=17&defer=1&placeholder=1';
   assert.equal(img.src, cleanUrl);
-  h.dispatch('error', img);
-  h.dispatch('error', img);
-  assert.equal(img.classes.has('cover-warming'), true);
-  assert.equal(img.frame.classes.has('cover-warming-frame'), true);
 
+  img.dispatchEvent(new DomEvent('error', { bubbles: false }));
+  img.dispatchEvent(new DomEvent('error', { bubbles: false }));
+  assert.equal(img.classList.contains('cover-warming'), true);
+  assert.equal(frame.classList.contains('cover-warming-frame'), true);
+
+  let expectedCount = 0;
   for (const delay of [1200, 2000, 3000, 4000, 5000, 5000]) {
-    await h.fireTimer(delay);
+    await h.advanceTime(delay - 1);
+    assert.equal(
+      h.requests.filter((r) => r.pathname === '/api/v1/series/volume/thumbnail').length,
+      expectedCount,
+      `cover probe must not fire early before ${delay}ms`,
+    );
+    await h.advanceTime(1);
+    expectedCount += 1;
+    assert.equal(
+      h.requests.filter((r) => r.pathname === '/api/v1/series/volume/thumbnail').length,
+      expectedCount,
+    );
   }
-  assert.equal(h.fetchCalls.length, 6);
-  for (const call of h.fetchCalls) {
+
+  const probeCalls = h.requests.filter((r) => r.pathname === '/api/v1/series/volume/thumbnail');
+  assert.equal(probeCalls.length, 6);
+  for (const call of probeCalls) {
     assert.equal(call.url, cleanUrl, 'fetch must always probe the clean URL without _r=');
-    assert.equal(call.opts.credentials, 'same-origin');
+    assert.equal(call.credentials, 'same-origin');
     assert.equal(call.url.includes('_r='), false);
   }
   assert.equal(img.src, cleanUrl);
-  assert.equal(img.classes.has('cover-empty'), true);
-  assert.equal(img.classes.has('cover-warming'), false);
-  assert.equal(img.frame.classes.has('cover-warming-frame'), false);
-  assert.equal(h.timers.size, 0);
-  h.dispatch('error', img);
-  assert.equal(h.timers.size, 0);
-  assert.equal(h.retries.has(img), false);
+  assert.equal(img.classList.contains('cover-empty'), true);
+  assert.equal(img.classList.contains('cover-warming'), false);
+  assert.equal(frame.classList.contains('cover-warming-frame'), false);
+
+  // Subsequent error on already-fallback cover must not schedule another retry.
+  img.dispatchEvent(new DomEvent('error', { bubbles: false }));
+  await h.advanceTime(10000);
+  assert.equal(h.requests.filter((r) => r.pathname === '/api/v1/series/volume/thumbnail').length, 6);
 });
 
-test('SPA cover retry renders 200 blob via ObjectURL and clears on load, disconnect or source replacement', async () => {
-  const h = createCoverRetryHarness({
-    fetchHandler: async () => ({
-      status: 200,
-      headers: { get: () => null },
-      blob: async () => ({ size: 128 }),
-    }),
+test('SPA cover retry renders 200 blob via ObjectURL and clears on load, disconnect or source replacement', async (t) => {
+  const h = await bootWithPrefs(t, {
+    url: '/libraries/lib1',
+    origin: 'https://fixture.example',
+    auth: { userId: 'reader' },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/books/volume/thumbnail') {
+        return mockResponse(200, new MockBlob(['fake-image-bytes'], { type: 'image/png' }));
+      }
+      return undefined;
+    },
+    clearBootLogs: true,
   });
-  const img = h.image('books');
-  h.dispatch('error', img);
-  await h.fireTimer(1200);
-  assert.match(img.src, /^blob:https:\/\/fixture\.example\/1$/);
-  h.dispatch('load', img);
-  assert.equal(h.retries.has(img), false);
-  assert.equal(img.classes.has('cover-warming'), false);
-  assert.equal(img.frame.classes.has('cover-warming-frame'), false);
-  assert.deepEqual(h.revokedUrls, ['blob:https://fixture.example/1']);
 
-  for (const change of [
-    (image) => { image.isConnected = false; },
-    (image) => { image.src = 'https://fixture.example/different.png'; },
+  const host = h.assertNodePresent('#page-content');
+  const mountBookImg = () => {
+    const frame = h.document.createElement('div');
+    frame.className = 'poster-thumb';
+    const img = h.document.createElement('img');
+    img.src = h.MA.shelf.coverThumbURL('books', 'volume');
+    frame.appendChild(img);
+    host.appendChild(frame);
+    return { frame, img };
+  };
+
+  // 1. 200 blob turns into ObjectURL and is revoked on load.
+  const first = mountBookImg();
+  first.img.dispatchEvent(new DomEvent('error', { bubbles: false }));
+  await h.advanceTime(1200);
+  assert.match(first.img.src, /^blob:https:\/\/fixture\.example\//);
+  const blobUrl = first.img.src;
+  first.img.dispatchEvent(new DomEvent('load', { bubbles: false }));
+  assert.equal(first.img.classList.contains('cover-warming'), false);
+  assert.equal(first.frame.classList.contains('cover-warming-frame'), false);
+  assert.ok(h.revokedObjectUrls.includes(blobUrl));
+
+  // 2. Disconnecting or replacing src before timer fires cancels retry without overwriting src.
+  for (const mutate of [
+    (img) => { img.remove(); },
+    (img) => { img.src = 'https://fixture.example/different.png'; },
   ]) {
-    const image = h.image('books');
-    h.dispatch('error', image);
-    change(image);
-    const src = image.src;
-    await h.fireTimer(1200);
-    assert.equal(image.src, src);
-    assert.equal(h.retries.has(image), false);
-    assert.equal(image.classes.has('cover-warming'), false);
+    const beforeCount = h.requests.filter((r) => r.pathname === '/api/v1/books/volume/thumbnail').length;
+    const sample = mountBookImg();
+    sample.img.dispatchEvent(new DomEvent('error', { bubbles: false }));
+    mutate(sample.img);
+    const expectedSrc = sample.img.src;
+    await h.advanceTime(1200);
+    assert.equal(sample.img.src, expectedSrc);
+    assert.equal(sample.img.classList.contains('cover-warming'), false);
+    assert.equal(
+      h.requests.filter((r) => r.pathname === '/api/v1/books/volume/thumbnail').length,
+      beforeCount,
+      'disconnected or replaced image must not issue thumbnail probe',
+    );
   }
 
+  // 3. Cross-origin, non-eligible path, or missing defer=1 are ignored.
+  const beforeIgnored = h.requests.length;
   for (const src of [
     'https://other.example/api/v1/books/volume/thumbnail?defer=1',
     'https://fixture.example/api/v1/libraries/lib1/thumbnail?defer=1',
     'https://fixture.example/api/v1/books/volume/thumbnail',
   ]) {
-    img.src = src;
-    h.dispatch('error', img);
-    assert.equal(h.timers.size, 0);
+    const ignored = mountBookImg();
+    ignored.img.src = src;
+    ignored.img.dispatchEvent(new DomEvent('error', { bubbles: false }));
+    assert.equal(ignored.img.classList.contains('cover-warming'), false);
   }
+  await h.advanceTime(10000);
+  assert.equal(h.requests.length, beforeIgnored);
 });
 
-test('SPA cover retry ignores malformed URLs and cancels requests scoped to the previous account', async () => {
-  const malformed = createCoverRetryHarness();
-  const invalid = malformed.image();
-  invalid.src = 'http://[';
-  assert.doesNotThrow(() => malformed.dispatch('error', invalid));
-  assert.equal(malformed.timers.size, 0);
-  assert.equal(malformed.retries.has(invalid), false);
-
-  for (const onAccountChange of [
-    async (h, img) => h.dispatch('error', img),
-    async (h) => h.fireTimer(1200),
-  ]) {
-    const h = createCoverRetryHarness();
-    const img = h.image();
-    const src = img.src;
-    h.dispatch('error', img);
-    assert.equal(h.timers.size, 1);
-    h.setUser('another-reader');
-    await onAccountChange(h, img);
-    assert.equal(img.src, src);
-    assert.equal(h.timers.size, 0);
-    assert.equal(h.fetchCalls.length, 0);
-    assert.equal(h.retries.has(img), false);
-    assert.equal(img.classes.has('cover-warming'), false);
-    h.dispatch('error', img);
-    assert.equal(h.timers.size, 0);
-  }
-});
-
-test('pagination and library navigation scroll to the top after painting the grid', async () => {
-  const h = createShelfHarness({
-    infinite: false,
-    apiHandler: async (path) => path.startsWith('/api/v1/series?')
-      ? { content: [{ id: 's1', name: 'Series' }], totalElements: 5, totalPages: 3 }
-      : [{ id: 'lib2', name: 'Another' }],
+test('SPA cover retry ignores malformed URLs and cancels requests scoped to the previous account', async (t) => {
+  const h = await bootWithPrefs(t, {
+    url: '/libraries/lib1',
+    origin: 'https://fixture.example',
+    auth: { userId: 'reader' },
+    clearBootLogs: true,
   });
-  const { ctx, win, doc } = h;
-  ctx.stopPolling = ctx.closeConfirmModal = ctx.closeModal = () => {};
-  ctx.history.pushState = (entry, title, target) => {
-    const [pathname, qs] = target.split('?');
-    ctx.location.pathname = pathname;
-    ctx.history.replaceState(entry, title, target);
-    assert.equal(ctx.location.search, qs ? '?' + qs : '');
+
+  const host = h.assertNodePresent('#page-content');
+  const makeImg = (src) => {
+    const frame = h.document.createElement('div');
+    frame.className = 'poster-thumb';
+    const img = h.document.createElement('img');
+    img.setAttribute('src', src);
+    frame.appendChild(img);
+    host.appendChild(frame);
+    return img;
   };
-  let rendering;
-  ctx.route = (opts) => {
-    assert.equal(opts.scrollTop, true);
-    rendering = ctx.renderLibraries(ctx.location.pathname.split('/')[2], opts);
-    return rendering;
-  };
-  vm.runInContext(extractSlice('  function navigate(', "  document.addEventListener('click', (e) =>"), ctx);
-  await ctx.renderLibraries('lib1');
-  win.scrollY = 400;
-  doc.getElementById('pg-next').onclick();
-  assert.equal(win.scrollY, 400, 'the navigation waits for rendering');
-  await rendering;
-  assert.equal(win.scrollY, 0);
-  win.scrollY = 300;
-  assert.match(doc.getElementById('page-content').innerHTML, /href="\/libraries\/lib2" data-nav class="lib-pill/);
-  await ctx.navigate('/libraries/lib2');
-  assert.equal(win.scrollY, 0);
-  assert.equal(win.scrollToCalls.length, 2);
+
+  // Malformed URL never throws or schedules retries.
+  const invalid = makeImg('http://[');
+  assert.doesNotThrow(() => invalid.dispatchEvent(new DomEvent('error', { bubbles: false })));
+  await h.advanceTime(5000);
+  assert.equal(h.requests.length, 0);
+
+  // Account switch before second error or before timer fires cancels retry cleanly.
+  for (const mode of ['second-error', 'timer']) {
+    h.MA.state.auth.userId = 'reader';
+    const img = makeImg(h.MA.shelf.coverThumbURL('series', 'volume'));
+    const origSrc = img.src;
+    img.dispatchEvent(new DomEvent('error', { bubbles: false }));
+    assert.equal(img.classList.contains('cover-warming'), true);
+
+    h.MA.state.auth.userId = 'another-reader';
+    if (mode === 'second-error') {
+      img.dispatchEvent(new DomEvent('error', { bubbles: false }));
+    } else {
+      await h.advanceTime(1200);
+    }
+    assert.equal(img.src, origSrc);
+    assert.equal(img.classList.contains('cover-warming'), false);
+    assert.equal(h.requests.length, 0);
+
+    // Further error after account switch remains ignored.
+    img.dispatchEvent(new DomEvent('error', { bubbles: false }));
+    await h.advanceTime(5000);
+    assert.equal(h.requests.length, 0);
+  }
 });
 
-test('infinite append does not scroll and back restores at most five pages per history entry', async () => {
-  const pages = [];
-  const h = createShelfHarness({
-    pageSize: 1,
-    apiHandler: async (path) => {
-      if (!path.startsWith('/api/v1/series?')) return [];
-      const page = Number(new URLSearchParams(path.split('?')[1]).get('page'));
-      pages.push(page);
-      return { content: [{ id: 's' + page, name: 'Series ' + page }], totalElements: 10, totalPages: 10 };
+// ---------------------------------------------------------------------------
+// 3. Scroll Top, Shelf Anchor Restoration, Silent Refresh, Merged Editions & MiB
+// ---------------------------------------------------------------------------
+
+test('pagination and library navigation scroll to the top after painting the grid', async (t) => {
+  let seriesGate = null;
+  const h = await bootWithPrefs(t, {
+    url: '/libraries/lib1',
+    prefs: { shelfInfiniteScroll: false },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') {
+        return [
+          { id: 'lib1', name: '主库', providerType: '115' },
+          { id: 'lib2', name: 'Another', providerType: '115' },
+        ];
+      }
+      if (req.pathname === '/api/v1/series') {
+        const resp = { content: [{ id: 's1', name: 'Series' }], totalElements: 5, totalPages: 3 };
+        if (seriesGate) return seriesGate.promise.then(() => resp);
+        return resp;
+      }
+      return undefined;
     },
+    clearBootLogs: true,
   });
-  await h.ctx.renderLibraries('lib1');
-  for (const suffix of ['', '-top']) {
-    assert.equal(h.doc.getElementById('pg-jump' + suffix), null);
-  }
-  h.doc.getElementById('shelf-sentinel')._rectTop = 3000;
+
+  h.window.scrollY = 400;
+  seriesGate = createDeferred();
+  const nextBtn = h.assertNodePresent('#pg-next');
+  nextBtn.click();
+  await h.flushMicrotasks();
+  assert.equal(h.window.scrollY, 400, 'scroll-to-top must wait until grid finishes painting');
+
+  seriesGate.resolve();
+  seriesGate = null;
+  await h.settle();
+  assert.equal(h.window.scrollY, 0);
+
+  h.window.scrollY = 300;
+  const lib2Pill = h.assertNodePresent('a.lib-pill[href="/libraries/lib2"][data-nav]');
+  await h.click(lib2Pill);
+  assert.equal(h.window.scrollY, 0);
+  assert.ok(h.scrollCalls.length >= 2);
+});
+
+test('infinite append does not scroll and back restores at most five pages per history entry', async (t) => {
+  const pages = [];
+  const h = await bootWithPrefs(t, {
+    url: '/libraries/lib1',
+    prefs: { shelfInfiniteScroll: true, shelfPageSize: 12 },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      if (req.pathname === '/api/v1/series') {
+        const page = Number(req.searchParams.get('page'));
+        pages.push(page);
+        return { content: [{ id: `s${page}`, name: `Series ${page}` }], totalElements: 10, totalPages: 10 };
+      }
+      return undefined;
+    },
+    clearBootLogs: true,
+  });
+
+  h.assertNodeAbsent('#pg-jump');
+  h.assertNodeAbsent('#pg-jump-top');
+  const sentinel = h.assertNodePresent('#shelf-sentinel');
+  sentinel.setBoundingRect({ top: 3000, left: 0, width: 320, height: 20 });
+
   for (let i = 0; i < 6; i += 1) {
-    h.observers[0].trigger();
-    await new Promise((resolve) => setImmediate(resolve));
+    h.intersectionObservers[0].trigger(true);
+    await h.settle();
   }
-  const grid = h.doc.getElementById('library-cards');
-  const cards = grid.querySelectorAll('[data-series-id]');
+  const cards = h.document.querySelectorAll('#library-cards [data-series-id]');
   assert.equal(cards.length, 7);
-  assert.equal(h.win.scrollToCalls.length, 0);
-  h.win.scrollY = 1130;
-  h.ctx.recordShelfAnchor(cards[6]);
-  const anchor = h.ctx.history.state.shelfAnchor;
+  assert.equal(h.scrollCalls.length, 0);
+
+  cards.forEach((card, index) => {
+    card._rect = () => {
+      const top = 100 + index * 180 - h.window.scrollY;
+      return { top, bottom: top + 150, left: 0, right: 160, width: 160, height: 150 };
+    };
+  });
+  h.window.scrollY = 1130;
+  h.MA.shelf.recordShelfAnchor(cards[6]);
+  const anchor = h.window.history.state.shelfAnchor;
+  assert.ok(anchor, 'recordShelfAnchor must persist shelfAnchor in history.state');
   assert.equal(anchor.seriesId, 's6');
   assert.equal(anchor.loadedPages, 7);
   assert.equal(anchor.offset, 50);
 
-  h.win.scrollY = 0;
+  // Restore: bounded to 5 pages (0..4), uses anchor offset math, and pauses auto-append until user scrolls.
+  h.window.scrollY = 820;
   pages.length = 0;
-  await h.ctx.renderLibraries('lib1', { shelfAnchor: anchor });
+  await h.MA.shelf.renderLibraries('lib1', { shelfAnchor: anchor });
   assert.deepEqual(pages, [0, 1, 2, 3, 4]);
-  assert.equal(h.win.scrollY, 770, 'the closest loaded card uses the original viewport offset');
-  h.observers.at(-1).trigger();
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(pages, [0, 1, 2, 3, 4], 'restoration does not immediately trigger an extra page');
-  h.win.scrollY += 25;
-  h.win.events.get('scroll')();
-  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.window.scrollY, 770, 'closest loaded card restores using original viewport offset');
+
+  const restoredObserver = h.intersectionObservers[h.intersectionObservers.length - 1];
+  const restoredSentinel = h.assertNodePresent('#shelf-sentinel');
+  restoredSentinel.setBoundingRect({ top: 400, left: 0, width: 320, height: 20 });
+  restoredObserver.trigger(true);
+  await h.settle();
+  assert.deepEqual(pages, [0, 1, 2, 3, 4], 'restoration must not immediately trigger an extra page before scroll');
+
+  // Once the user scrolls, automatic append resumes cleanly.
+  restoredSentinel.setBoundingRect({ top: 400, left: 0, width: 320, height: 20 });
+  h.window.scrollY += 25;
+  h.window.dispatchEvent(new DomEvent('scroll', { bubbles: false }));
+  await h.flushMicrotasks();
   assert.deepEqual(pages, [0, 1, 2, 3, 4, 5]);
 
-  const other = { ...anchor, userId: 'different-user' };
+  // Anchor belonging to a different user is rejected cleanly (loads page 0 only).
+  const otherUserAnchor = { ...anchor, userId: 'different-user' };
   pages.length = 0;
-  await h.ctx.renderLibraries('lib1', { shelfAnchor: other });
+  await h.MA.shelf.renderLibraries('lib1', { shelfAnchor: otherUserAnchor });
   assert.deepEqual(pages, [0]);
 });
 
-test('silent infinite shelf refresh restores the scroll position at DOM replacement', async () => {
-  let refreshing = false;
-  let finishPage;
-  let startPage;
-  const pageStarted = new Promise((resolve) => { startPage = resolve; });
-  const h = createShelfHarness({
-    pageSize: 1,
-    apiHandler: async (path) => {
-      if (path === '/api/v1/libraries') return [{ id: 'lib1', name: '主库' }];
-      if (!path.startsWith('/api/v1/series?')) return [];
-      const page = Number(new URLSearchParams(path.split('?')[1]).get('page'));
-      const response = { content: [{ id: 's' + page, name: 'Series ' + page }], totalElements: 2, totalPages: 2 };
-      if (refreshing && page === 1) {
-        return new Promise((resolve) => {
-          finishPage = () => resolve(response);
-          startPage();
-        });
+test('shelf cold start lets route read the stored history anchor', async (t) => {
+  const pages = [];
+  const h = await bootWithPrefs(t, {
+    url: '/libraries/lib1',
+    prefs: { shelfInfiniteScroll: true, shelfPageSize: 12 },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      if (req.pathname === '/api/v1/series') {
+        const page = Number(req.searchParams.get('page'));
+        pages.push(page);
+        return { content: [{ id: `s${page}`, name: `Series ${page}` }], totalElements: 6, totalPages: 6 };
       }
-      return response;
+      return undefined;
     },
   });
-  await h.ctx.renderLibraries('lib1');
-  h.observers[0].trigger();
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(h.ctx.state.shelfView.loadedPages, 2);
+
+  h.assertNodePresent('#shelf-sentinel').setBoundingRect({ top: 3000, left: 0, width: 320, height: 20 });
+  h.intersectionObservers[0].trigger(true);
+  await h.settle();
+  const cards = h.document.querySelectorAll('#library-cards [data-series-id]');
+  assert.equal(cards.length, 2);
+  h.MA.shelf.recordShelfAnchor(cards[1]);
+  assert.equal(h.window.history.state.shelfAnchor.loadedPages, 2);
+
+  // Calling route() without an explicit shelfAnchor reads history.state.shelfAnchor automatically.
+  pages.length = 0;
+  await h.MA.core.route({ reuseAuth: true });
+  await h.settle();
+  assert.deepEqual(pages, [0, 1]);
+  assert.equal(h.document.querySelectorAll('#library-cards [data-series-id]').length, 2);
+});
+
+test('silent infinite shelf refresh restores the scroll position at DOM replacement', async (t) => {
+  let refreshing = false;
+  const page1Gate = createDeferred();
+  const page1Started = createDeferred();
+  const h = await bootWithPrefs(t, {
+    url: '/libraries/lib1',
+    prefs: { shelfInfiniteScroll: true, shelfPageSize: 12 },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      if (req.pathname === '/api/v1/series') {
+        const page = Number(req.searchParams.get('page'));
+        const response = { content: [{ id: `s${page}`, name: `Series ${page}` }], totalElements: 2, totalPages: 2 };
+        if (refreshing && page === 1) {
+          page1Started.resolve();
+          return page1Gate.promise.then(() => response);
+        }
+        return response;
+      }
+      return undefined;
+    },
+    clearBootLogs: true,
+  });
+
+  h.assertNodePresent('#shelf-sentinel').setBoundingRect({ top: 3000, left: 0, width: 320, height: 20 });
+  h.intersectionObservers[0].trigger(true);
+  await h.settle();
+  assert.equal(h.MA.state.shelfView.loadedPages, 2);
 
   refreshing = true;
-  h.win.scrollX = 0;
-  h.win.scrollY = 100;
-  const refresh = h.ctx.renderLibraries('lib1', { silent: true });
-  await pageStarted;
-  h.win.scrollX = 12;
-  h.win.scrollY = 460;
-  finishPage();
+  h.window.scrollX = 0;
+  h.window.scrollY = 100;
+  const refresh = h.MA.shelf.renderLibraries('lib1', { silent: true });
+  await page1Started.promise;
+
+  // User scrolls while the silent multi-page refresh is still fetching page 1.
+  h.window.scrollX = 12;
+  h.window.scrollY = 460;
+  page1Gate.resolve();
   await refresh;
 
-  assert.equal(h.ctx.state.shelfView.loadedPages, 2);
-  assert.deepEqual(h.win.scrollToCalls, [12]);
-  assert.equal(h.win.scrollY, 460);
+  assert.equal(h.MA.state.shelfView.loadedPages, 2);
+  assert.deepEqual(h.scrollCalls.at(-1), { left: 12, top: 460 });
+  assert.equal(h.window.scrollX, 12);
+  assert.equal(h.window.scrollY, 460);
 });
 
-test('single-library merged cards and legacy detail bookmarks request all visible editions', async () => {
-  const requests = [];
-  const box = { isConnected: true, innerHTML: '', querySelectorAll: () => [] };
-  const ctx = vm.createContext({
-    localStorage: { getItem: (key) => key === 'fk115_merge_bangumi' ? '1' : null },
-    coverThumbURL: () => '/fixture-cover',
-    librarySourceText: () => '',
-    esc: String,
-    providerLabel: String,
-    URLSearchParams,
-    location: { search: '?versions=1&library_id=legacy-lib' },
-    routeSeq: 1,
-    ...createHtmlHelpers(),
-    document: { getElementById: () => box },
-    api: async (path) => {
-      requests.push(path);
-      return { versions: [
-        { id: 'group/a', name: 'Edition A', library: 'Library A', booksCount: 2 },
-        { id: 'group/b', name: 'Edition B', library: 'Library B', booksCount: 1 },
-      ] };
+test('single-library merged cards and legacy detail bookmarks request all visible editions', async (t) => {
+  const versionRequests = [];
+  const h = await bootWithPrefs(t, {
+    url: '/libraries/legacy-lib',
+    localStorage: { fk115_merge_bangumi: '1' },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'legacy-lib', name: 'Library A', providerType: '115' }];
+      if (req.pathname === '/admin/api/bookshelf/series') {
+        return {
+          content: [{ id: 'group/a', libraryId: 'legacy-lib', name: 'Edition A', bgmSubjectId: 42, booksCount: 2 }],
+          totalElements: 1,
+          totalPages: 1,
+        };
+      }
+      if (req.pathname === '/admin/api/series/group%2Fa/detail') {
+        return makeSeriesDetail('group/a', { name: 'Edition A', bgmSubjectId: 42, libraryId: 'legacy-lib' });
+      }
+      if (req.pathname.startsWith('/admin/api/bookshelf/versions/')) {
+        versionRequests.push(req.url);
+        return {
+          versions: [
+            { id: 'group/a', name: 'Edition A', library: 'Library A', provider: '115', booksCount: 2 },
+            { id: 'group/b', name: 'Edition B', library: 'Library B', provider: 'local', booksCount: 1 },
+          ],
+        };
+      }
+      return undefined;
     },
   });
-  vm.runInContext([
-    extractSlice('  const mergedWorks =', '  function posterSkeletonHTML('),
-    extractSlice('  function loadSeriesVersions(', '  async function pollSeriesMaint('),
-  ].join('\n'), ctx);
-  const card = ctx.seriesCardHTML({ id: 'group/a', name: 'Edition A', bgmSubjectId: 42 }, 'legacy-lib');
-  assert.match(card, /href="\/series\/group%2Fa\?versions=1"/);
-  assert.doesNotMatch(card, /library_id/);
-  ctx.loadSeriesVersions('group/a', 42);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(requests, ['/admin/api/bookshelf/versions/group%2Fa']);
-  assert.match(box.innerHTML, /href="\/series\/group%2Fb\?versions=1"/);
-  assert.doesNotMatch(box.innerHTML, /library_id/);
+
+  const card = h.assertNodePresent('#library-cards a.poster-card[data-series-id="group/a"]');
+  assert.equal(card.getAttribute('href'), '/series/group%2Fa?versions=1');
+  assert.equal(card.getAttribute('href').includes('library_id'), false);
+
+  // Legacy bookmark URL with ?versions=1&library_id=legacy-lib must query all visible editions without library_id.
+  await h.navigateTo('/series/group%2Fa?versions=1&library_id=legacy-lib');
+  assert.deepEqual(versionRequests, ['/admin/api/bookshelf/versions/group%2Fa']);
+  const versionsBox = h.assertNodePresent('#series-versions');
+  assert.match(versionsBox.innerHTML, /href="\/series\/group%2Fb\?versions=1"/);
+  assert.doesNotMatch(versionsBox.innerHTML, /library_id/);
 });
 
-test('MiB settings use defaults for empty values and preserve explicit zero', () => {
-  const ctx = vm.createContext({});
-  vm.runInContext(extractSlice('  function bytesToMiBInput(', '  function mibInputToBytes('), ctx);
+test('MiB settings use defaults for empty values and preserve explicit zero', async (t) => {
+  const h = await bootWithPrefs(t, { url: '/libraries' });
   for (const value of [null, undefined, '', '  ', -1, 'invalid']) {
-    assert.equal(ctx.bytesToMiBInput(value, 10240), '10240');
+    assert.equal(h.MA.core.bytesToMiBInput(value, 10240), '10240');
   }
   for (const value of [0, '0', ' 0 ']) {
-    assert.equal(ctx.bytesToMiBInput(value, 10240), '0');
+    assert.equal(h.MA.core.bytesToMiBInput(value, 10240), '0');
   }
-  assert.equal(ctx.bytesToMiBInput(1572864, 1), '1.5');
+  assert.equal(h.MA.core.bytesToMiBInput(1572864, 1), '1.5');
 });
 
-const bfcacheSource = [
-  extractSlice('  function consumeWebReaderReturnHint(', '  async function handleBfcacheReturn('),
-  extractSlice('  async function handleBfcacheReturn(', "  if (typeof window !== 'undefined') {"),
-].join('\n');
+// ---------------------------------------------------------------------------
+// 4. BFCache (pageshow), Visibility Auth Check & Reader Return Contracts
+// ---------------------------------------------------------------------------
 
-function bfcacheHarness(options = {}) {
-  const storage = new Map();
-  if (options.hint !== undefined) {
-    storage.set('fk115_web_reader_return_v1', JSON.stringify(options.hint));
-  }
-  const auth = { claimed: true, authenticated: true, userId: 'u1', showNsfw: false, ...(options.auth || {}) };
-  const calls = { route: 0, api: [], returns: [], cleared: 0 };
-  const inertAttrs = new Set();
-  const retryBtn = { id: 'btn-bfcache-retry', disabled: false, textContent: '重试', onclick: null };
-  const appEl = {
-    innerHTML: 'protected shelf content',
-    style: { visibility: '' },
-    setAttribute: (name) => inertAttrs.add(name),
-    removeAttribute: (name) => inertAttrs.delete(name),
-    hasAttribute: (name) => inertAttrs.has(name),
-  };
-  const document = {
-    title: '旧作品 · MangaAlpha',
-    getElementById: (id) => {
-      if (id === 'app') return appEl;
-      if (id === 'btn-bfcache-retry') return retryBtn;
-      return null;
-    },
-  };
-  let apiImpl = options.apiHandler || (async () => {
-    if (options.apiError) throw new Error('offline');
-    return options.status;
-  });
-  const ctx = vm.createContext({
-    document,
-    sessionStorage: {
-      getItem: (key) => (storage.has(key) ? storage.get(key) : null),
-      setItem: (key, value) => storage.set(key, String(value)),
-      removeItem: (key) => storage.delete(key),
-    },
-    Date,
-    Number,
-    String,
-    Boolean,
-    JSON,
-    routeSeq: 1,
-    state: { auth, authCheckedAt: 99 },
-    currentUserId: () => (auth.authenticated ? auth.userId || '' : ''),
-    route: async () => { calls.route += 1; },
-    api: async (url, opts) => {
-      calls.api.push({ url, opts });
-      if (options.onApi) options.onApi(ctx, appEl);
-      return apiImpl(url, opts);
-    },
-    handleReaderReturn: async (detail) => {
-      calls.returns.push(detail);
-      if (options.onReturn) await options.onReturn(ctx, appEl);
-    },
-    closeModal: () => {},
-    closeConfirmModal: () => {},
-    stopPolling: () => {},
-    teardownShelfObserver: () => {},
-    clearProtectedDom: () => { calls.cleared += 1; },
-    AbortController,
-    setTimeout,
-    clearTimeout,
-  });
-  vm.runInContext(bfcacheSource, ctx);
-  const origClear = ctx.clearProtectedDom;
-  ctx.clearProtectedDom = () => {
-    calls.cleared += 1;
-    origClear();
-  };
-  return {
-    ctx,
-    calls,
-    storage,
-    auth,
-    appEl,
-    inertAttrs,
-    document,
-    retryBtn,
-    setApiHandler: (handler) => { apiImpl = handler; },
-  };
-}
-
-test('bfcache pageshow silently refreshes the same account and consumes the reader return hint', async () => {
-  const hint = { userId: 'u1', seriesId: 's1', bookId: 'b1', ts: Date.now(), progress: [{ bookId: 'b1', page: 9, total: 20 }] };
-  const h = bfcacheHarness({
-    hint,
-    status: { claimed: true, authenticated: true, userId: 'u1', showNsfw: false },
-  });
-  await h.ctx.handleBfcacheReturn();
-  assert.equal(h.calls.route, 0);
-  assert.equal(h.calls.api.length, 1);
-  assert.equal(h.calls.api[0].url, '/admin/api/auth/status');
-  assert.equal(h.calls.api[0].opts.allow401, true);
-  assert.equal(h.calls.returns.length, 1);
-  assert.equal(h.calls.returns[0].seriesId, 's1');
-  assert.equal(h.storage.has('fk115_web_reader_return_v1'), false);
-  assert.ok(h.ctx.state.authCheckedAt > 99);
-});
-
-test('bfcache return hints from another account are discarded before any refresh', async () => {
-  const h = bfcacheHarness({
-    hint: { userId: 'u2', seriesId: 'secret', ts: Date.now() },
-    status: { claimed: true, authenticated: true, userId: 'u1', showNsfw: false },
-  });
-  await h.ctx.handleBfcacheReturn();
-  assert.equal(h.calls.route, 0);
-  assert.equal(h.calls.returns.length, 1);
-  assert.equal(Object.keys(h.calls.returns[0]).length, 0);
-  assert.equal(h.storage.has('fk115_web_reader_return_v1'), false);
-});
-
-test('bfcache pageshow fails closed on account, auth or NSFW changes', async () => {
-  const cases = [
-    { status: { claimed: true, authenticated: true, userId: 'u2', showNsfw: false } },
-    { status: { claimed: true, authenticated: false, userId: 'u1', showNsfw: false } },
-    { status: { claimed: true, authenticated: true, userId: 'u1', showNsfw: true } },
-    { status: { claimed: false, authenticated: false, userId: 'u1', showNsfw: false } },
-  ];
-  for (const scenario of cases) {
-    const h = bfcacheHarness({
-      hint: { userId: 'u1', seriesId: 's1', ts: Date.now() },
-      status: scenario.status,
-    });
-    await h.ctx.handleBfcacheReturn();
-    assert.equal(h.calls.route, 1, JSON.stringify(scenario.status));
-    assert.equal(h.calls.returns.length, 0, JSON.stringify(scenario.status));
-    assert.equal(h.appEl.innerHTML, '', 'the old account DOM must not survive');
-    assert.equal(h.appEl.style.visibility, '', 'the fresh route controls visibility itself');
-    assert.equal(h.inertAttrs.has('inert'), false);
-    assert.equal(h.document.title, 'MangaAlpha', 'the revoked account title must not survive');
-  }
-});
-
-test('bfcache pageshow hides the protected DOM before auth is re-verified', async () => {
-  let visibilityDuringApi = null;
-  let inertDuringApi = null;
-  const h = bfcacheHarness({
-    status: { claimed: true, authenticated: true, userId: 'u1', showNsfw: false },
-    onApi: (_ctx, appEl) => {
-      visibilityDuringApi = appEl.style.visibility;
-      inertDuringApi = appEl.hasAttribute('inert');
-    },
-  });
-  const pending = h.ctx.handleBfcacheReturn();
-  assert.equal(h.appEl.style.visibility, 'hidden', 'masking is synchronous');
-  assert.equal(h.appEl.hasAttribute('inert'), true, 'masking is synchronous');
-  await pending;
-  assert.equal(visibilityDuringApi, 'hidden');
-  assert.equal(inertDuringApi, true);
-  assert.equal(h.appEl.style.visibility, '');
-  assert.equal(h.appEl.hasAttribute('inert'), false);
-  assert.equal(h.calls.route, 0);
-  assert.equal(h.calls.returns.length, 1);
-});
-
-test('bfcache pageshow stays visible when a 401 recovery reroutes during the silent refresh', async () => {
-  const h = bfcacheHarness({
-    status: { claimed: true, authenticated: true, userId: 'u1', showNsfw: false },
-    onReturn: (ctx, appEl) => {
-      // Simulate api() -> recoverUnauthorized() -> navigate('/login') -> route():
-      // the new route repaints #app while the bfcache mask is still active.
-      ctx.routeSeq += 1;
-      appEl.innerHTML = '<form id="login-form">login</form>';
-    },
-  });
-  await h.ctx.handleBfcacheReturn();
-  assert.equal(h.calls.returns.length, 1);
-  assert.equal(h.calls.route, 0, 'the login takeover owns routing');
-  assert.equal(h.appEl.style.visibility, '', 'a route takeover must never inherit the bfcache mask');
-  assert.equal(h.inertAttrs.has('inert'), false, 'the login form must stay interactive');
-  assert.equal(h.appEl.innerHTML, '<form id="login-form">login</form>');
-});
-
-test('bfcache pageshow renders a fail-closed retry UI when auth status cannot be verified', async () => {
-  const h = bfcacheHarness({ apiError: true });
-  await h.ctx.handleBfcacheReturn();
-  assert.equal(h.calls.route, 0, 'the retry screen replaces the stale page without bouncing to /setup');
-  assert.equal(h.calls.returns.length, 0);
-  assert.match(h.appEl.innerHTML, /auth-screen/);
-  assert.match(h.appEl.innerHTML, /暂时无法验证登录状态，请检查网络或稍后重试。/);
-  assert.match(h.appEl.innerHTML, /id="btn-bfcache-retry"/);
-  assert.match(h.appEl.innerHTML, /href="\/login" data-nav/);
-  assert.equal(h.appEl.style.visibility, '');
-  assert.equal(h.inertAttrs.has('inert'), false);
-  assert.equal(h.document.title, 'MangaAlpha');
-  assert.equal(h.ctx.state.auth.authenticated, false);
-  assert.equal(h.ctx.state.auth.claimed, true, 'a transient 503 must not bounce to /setup');
-
-  h.setApiHandler(async () => ({ claimed: true, authenticated: true, userId: 'u1', showNsfw: false }));
-  await h.retryBtn.onclick();
-  assert.equal(h.calls.route, 1, 'a successful retry re-renders the current URL');
-  assert.equal(h.ctx.state.auth.authenticated, true);
-  assert.ok(h.ctx.state.authCheckedAt > 0);
-});
-
-test('bfcache auth status check aborts and offers a retry after a bounded timeout', async () => {
-  const h = bfcacheHarness({ apiHandler: () => new Promise(() => {}) });
-  const startedAt = Date.now();
-  await h.ctx.handleBfcacheReturn({ authTimeoutMs: 25 });
-  assert.ok(Date.now() - startedAt < 1000, 'the bfcache mask must not hang indefinitely');
-  assert.match(h.appEl.innerHTML, /登录状态复核超时，请稍后重试。/);
-  assert.match(h.appEl.innerHTML, /id="btn-bfcache-retry"/);
-  assert.equal(h.document.title, 'MangaAlpha');
-  assert.equal(h.appEl.style.visibility, '');
-  assert.equal(h.inertAttrs.has('inert'), false);
-  assert.equal(h.ctx.state.auth.claimed, true);
-
-  h.setApiHandler(async () => ({ claimed: true, authenticated: true, userId: 'u1', showNsfw: false }));
-  await h.retryBtn.onclick();
-  assert.equal(h.calls.route, 1);
-});
-
-test('bfcache pageshow never hides a newer route or skips auth for a logged-out page', async () => {
-  const stale = bfcacheHarness({
-    status: { claimed: true, authenticated: true, userId: 'u1', showNsfw: false },
-    onApi: (ctx) => { ctx.routeSeq += 1; },
-  });
-  await stale.ctx.handleBfcacheReturn();
-  assert.equal(stale.calls.route, 0);
-  assert.equal(stale.calls.returns.length, 0);
-  assert.equal(stale.appEl.innerHTML, 'protected shelf content', 'a newer route owns the DOM');
-  assert.equal(stale.appEl.style.visibility, '', 'the newer route must not stay hidden');
-  assert.equal(stale.inertAttrs.has('inert'), false);
-
-  const loggedOut = bfcacheHarness({ auth: { authenticated: false, userId: '' } });
-  await loggedOut.ctx.handleBfcacheReturn();
-  assert.equal(loggedOut.calls.route, 1);
-  assert.equal(loggedOut.calls.api.length, 0);
-  assert.equal(loggedOut.calls.returns.length, 0);
-  assert.equal(loggedOut.appEl.innerHTML, '');
-});
-
-test('cold-start route consumes a residual reader hint and rechecks pending progress once', async () => {
-  const consumed = [];
-  const timers = [];
-  const returns = [];
-  const makeContext = (hint) => vm.createContext({
-    routeSeq: 0,
-    state: { auth: { claimed: true, authenticated: true, userId: 'u1', showNsfw: false }, authCheckedAt: 0 },
-    location: { pathname: '/login', search: '' },
-    history: { state: null, replaceState: () => {} },
-    document: { getElementById: () => null, title: '' },
-    localStorage: { getItem: () => null, setItem: () => {} },
-    URLSearchParams,
-    Date,
-    Number,
-    String,
-    Boolean,
-    JSON,
-    Math,
-    Array,
-    Object,
-    Promise,
-    api: async () => ({ claimed: true, authenticated: true, userId: 'u1', showNsfw: false }),
-    closeActionMenu: () => {},
-    stopPolling: () => {},
-    teardownShelfObserver: () => {},
-    closeConfirmModal: () => {},
-    bumpCoverVersion: () => {},
-    loadCoverVersion: () => {},
-    resetDisplayPrefs: () => {},
-    updateFooterVersion: () => {},
-    renderShell: () => {},
-    navigate: () => {},
-    safeRedirectTarget: (value) => value,
-    renderLogin: () => {},
-    consumeWebReaderReturnHint: (uid) => {
-      consumed.push(uid);
-      return hint;
-    },
-    handleReaderReturn: async (detail) => { returns.push(detail); },
-    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
-    console,
-  });
-  const routeSlice = extractSlice('  async function route(', '  route();\n})();');
-
-  const ctx = makeContext({ userId: 'u1', seriesId: 's1', syncPending: true });
-  vm.runInContext(`var routeSeq = 0;\n${routeSlice}`, ctx);
-  await ctx.route();
-  assert.deepEqual(consumed, ['u1'], 'the residual hint is consumed on a cold start');
-  assert.equal(returns.length, 0);
-  assert.equal(timers.length, 1);
-  assert.equal(timers[0].ms, 450);
-  timers[0].fn();
-  assert.deepEqual(JSON.parse(JSON.stringify(returns)), [{ userId: 'u1', seriesId: 's1', syncPending: false }]);
-
-  const settled = makeContext({ userId: 'u1', seriesId: 's1', syncPending: false });
-  vm.runInContext(`var routeSeq = 0;\n${routeSlice}`, settled);
-  await settled.route();
-  assert.deepEqual(consumed, ['u1', 'u1']);
-  assert.equal(timers.length, 1, 'a settled hint needs no recheck');
-  assert.equal(returns.length, 1);
-});
-
-test('shelf cold start lets route read the stored history anchor', () => {
-  assert.match(source, /shelfAnchor = undefined/);
-  assert.match(source, /shelfAnchor === undefined[\s\S]{0,200}history\.state[\s\S]{0,120}history\.state\.shelfAnchor/);
-});
-
-test('shelf navigate records the source path so explicit back links can use history.back', async () => {
-  const pushed = [];
-  const ctx = vm.createContext({
-    location: { pathname: '/libraries/lib1', search: '' },
-    history: {
-      state: null,
-      pushState: (state, title, url) => pushed.push({ state, title, url }),
-      replaceState: () => {},
-    },
-    recordShelfAnchor: () => {},
-    stopPolling: () => {},
-    closeConfirmModal: () => {},
-    closeModal: () => {},
-    route: async () => {},
-  });
-  vm.runInContext(extractSlice('  function navigate(', "  document.addEventListener('click', (e) =>"), ctx);
-  await ctx.navigate('/series/s1');
-  assert.equal(pushed.length, 1);
-  assert.equal(pushed[0].url, '/series/s1');
-  assert.equal(pushed[0].state.fromPath, '/libraries/lib1');
-});
-
-test('explicit data-nav-back links reuse history when fromPath matches and navigate otherwise', () => {
-  const navCalls = [];
-  const backCalls = [];
-  let clickHandler = null;
-  const history = {
-    state: { fromPath: '/series/S1' },
-    length: 2,
-    back: () => backCalls.push(true),
-    pushState: () => {},
-    replaceState: () => {},
-  };
-  const ctx = vm.createContext({
-    location: { pathname: '/book/B1', search: '', origin: 'http://alpha.test' },
-    history,
-    URL,
-    URLSearchParams,
-    document: { addEventListener: (type, fn) => { if (type === 'click') clickHandler = fn; } },
-    recordShelfAnchor: () => {},
-    stopPolling: () => {},
-    closeConfirmModal: () => {},
-    closeModal: () => {},
-    route: async () => {},
-  });
-  vm.runInContext([
-    extractSlice('  function navigate(', "  document.addEventListener('click', (e) =>"),
-    extractSlice("  document.addEventListener('click', (e) => {", "  window.addEventListener('popstate'"),
-  ].join('\n'), ctx);
-  ctx.navigate = (url) => navCalls.push(url);
-
-  function click(href, state, length) {
-    history.state = state;
-    history.length = length;
-    let prevented = false;
-    const link = {
-      getAttribute: (name) => (name === 'href' ? href : null),
-      hasAttribute: (name) => name === 'data-nav-back',
-      closest: (selector) => (selector === 'a[data-nav]' ? link : null),
-    };
-    clickHandler({
-      target: { closest: (selector) => (selector === 'a[data-nav]' ? link : null) },
-      metaKey: false,
-      ctrlKey: false,
-      shiftKey: false,
-      altKey: false,
-      button: 0,
-      preventDefault: () => { prevented = true; },
-    });
-    return prevented;
-  }
-
-  assert.equal(click('/series/S1', { fromPath: '/series/S1' }, 2), true);
-  assert.deepEqual(backCalls, [true]);
-  assert.deepEqual(navCalls, []);
-
-  assert.equal(click('/series/S2', { fromPath: '/series/S1' }, 2), true);
-  assert.deepEqual(navCalls, ['/series/S2']);
-
-  assert.equal(click('/series/S1', { fromPath: '/series/S1' }, 1), true);
-  assert.deepEqual(navCalls, ['/series/S2', '/series/S1']);
-});
-
-test('reader return silently refreshes readlist and history views without resetting scroll', async () => {
-  const calls = { readlist: [], history: [] };
-  const ctx = vm.createContext({
-    document: { querySelectorAll: () => [], querySelector: () => null, getElementById: () => null },
-    URLSearchParams,
-    CSS: { escape: (value) => String(value) },
-    localStorage: { getItem: () => null, setItem: () => {}, key: () => null, length: 0 },
-    location: { pathname: '/readlists/rl1', search: '', origin: 'http://alpha.test' },
-    window: { scrollX: 0, scrollY: 0, scrollTo: () => {}, addEventListener: () => {} },
-    routeSeq: 1,
-    state: { auth: { authenticated: true, userId: 'u1' }, coverVer: 1, libraries: [] },
-    currentUserId: () => 'u1',
-    esc: (value) => String(value ?? ''),
-    api: async () => ({}),
-    renderReadListDetail: async (id, opts) => { calls.readlist.push([id, opts]); },
-    renderHistory: async (opts) => { calls.history.push(opts); },
-  });
-  vm.runInContext(extractSlice('  // --- Reader Return Silent Refresh ---', '  // --- Router ---'), ctx);
-  await ctx.handleReaderReturn({ seriesId: 's1' });
-  assert.deepEqual(JSON.parse(JSON.stringify(calls.readlist)), [['rl1', { silent: true, throwOnAccessError: true }]]);
-  assert.deepEqual(calls.history, []);
-
-  ctx.location.pathname = '/history';
-  await ctx.handleReaderReturn({ seriesId: 's1' });
-  assert.deepEqual(JSON.parse(JSON.stringify(calls.history)), [{ silent: true, throwOnAccessError: true }]);
-});
-
-function createAppStub() {
-  return {
-    innerHTML: '',
-    style: { visibility: '' },
-    _attrs: new Set(),
-    setAttribute(name) { this._attrs.add(name); },
-    removeAttribute(name) { this._attrs.delete(name); },
-    hasAttribute(name) { return this._attrs.has(name); },
-  };
-}
-
-function readerReturnHarness({
-  pathname = '/',
-  search = '',
-  uid = 'u1',
-  apiHandler,
-  renderers = {},
-  querySelectorAll,
-  getElementById,
-  visibilityState = 'visible',
-} = {}) {
-  const calls = {
-    home: 0,
-    series: [],
-    books: [],
-    libraries: [],
-    collections: [],
-    readlists: [],
-    history: [],
-    api: [],
-    routed: 0,
-    scrolls: [],
-    timers: [],
-  };
-  const appEl = createAppStub();
-  const contentEl = { innerHTML: '' };
-  const retryBtn = { id: 'btn-bfcache-retry', disabled: false, textContent: '重试', onclick: null };
-  const document = {
-    visibilityState,
-    title: '旧作品 · MangaAlpha',
-    querySelectorAll: querySelectorAll || (() => []),
-    querySelector: () => null,
-    getElementById: getElementById || ((id) => {
-      if (id === 'app') return appEl;
-      if (id === 'page-content') return contentEl;
-      if (id === 'btn-bfcache-retry') return retryBtn;
-      return null;
-    }),
-    addEventListener: () => {},
-  };
-  const ctx = vm.createContext({
-    document,
-    window: { scrollX: 3, scrollY: 40, scrollTo: (x, y) => calls.scrolls.push([x, y]), addEventListener: () => {} },
-    location: { pathname, search, origin: 'http://alpha.test' },
-    URLSearchParams,
-    state: {
-      auth: { authenticated: true, userId: uid },
-      libraries: [],
-      coverVer: 1,
-      seriesDetailReqSeq: 0,
-    },
-    routeSeq: 1,
-    currentUserId: () => uid,
-    esc: (value) => String(value ?? ''),
-    displayPref: () => 0,
-    mergedWorks: () => false,
-    api: async (url, opts) => {
-      calls.api.push({ url, opts });
-      return apiHandler ? apiHandler(url, opts) : {};
-    },
-    renderHome: async () => { calls.home += 1; },
-    renderSeriesDetail: renderers.renderSeriesDetail
-      || (async (id, opts) => { calls.series.push([id, opts]); return true; }),
-    renderBookDetail: renderers.renderBookDetail
-      || (async (id, opts) => { calls.books.push([id, opts]); }),
-    renderLibraries: renderers.renderLibraries
-      || (async (id, opts) => { calls.libraries.push([id, opts]); }),
-    renderReadListDetail: renderers.renderReadListDetail
-      || (async (id, opts) => { calls.readlists.push([id, opts]); return true; }),
-    renderCollectionDetail: renderers.renderCollectionDetail
-      || (async (id, opts) => { calls.collections.push([id, opts]); }),
-    renderHistory: renderers.renderHistory
-      || (async (opts) => { calls.history.push(opts); }),
-    route: async () => { calls.routed += 1; },
-    renderShell: renderers.renderShell,
-    setTimeout: (fn, ms) => {
-      calls.timers.push({ fn, ms });
-      return calls.timers.length;
-    },
-    clearTimeout: () => {},
-    Date,
-    Number,
-    String,
-    Boolean,
-    JSON,
-    Math,
-    Array,
-    Object,
-    Map,
-    Set,
-    Promise,
-    console,
-  });
-  vm.runInContext(extractSlice('  // --- Reader Return Silent Refresh ---', '  // --- Router ---'), ctx);
-  return { ctx, calls, appEl, contentEl, document, retryBtn };
-}
-
-function revokedError(status = 403) {
-  return Object.assign(new Error(status === 404 ? 'not found' : 'forbidden'), { status });
-}
-
-test('reader return asks every access-checked surface to surface revoked access', async () => {
-  const explicit = { failOnAccessError: true };
-
-  const series = readerReturnHarness({ pathname: '/series/s1' });
-  await series.ctx.handleReaderReturn({ seriesId: 's1' }, explicit);
-  assert.deepEqual(JSON.parse(JSON.stringify(series.calls.series)), [['s1', { silent: true, throwOnAccessError: true, throwOnError: true }]]);
-
-  const book = readerReturnHarness({ pathname: '/books/b1' });
-  await book.ctx.handleReaderReturn({ seriesId: 's1' }, explicit);
-  assert.deepEqual(JSON.parse(JSON.stringify(book.calls.books)), [['b1', { silent: true, throwOnAccessError: true, throwOnError: true }]]);
-
-  const readlist = readerReturnHarness({ pathname: '/readlists/rl1' });
-  await readlist.ctx.handleReaderReturn({ seriesId: 's1' }, explicit);
-  assert.deepEqual(JSON.parse(JSON.stringify(readlist.calls.readlists)), [['rl1', { silent: true, throwOnAccessError: true, throwOnError: true }]]);
-
-  const history = readerReturnHarness({ pathname: '/history' });
-  await history.ctx.handleReaderReturn({ seriesId: 's1' }, explicit);
-  assert.deepEqual(JSON.parse(JSON.stringify(history.calls.history)), [{ silent: true, throwOnAccessError: true, throwOnError: true }]);
-
-  const libraries = readerReturnHarness({
-    pathname: '/libraries/lib1',
-    apiHandler: (url) => (url === '/api/v1/libraries' ? [{ id: 'lib1' }] : {}),
-  });
-  libraries.ctx.state.libraries = [{ id: 'old' }];
-  await libraries.ctx.handleReaderReturn({ seriesId: 's1' }, explicit);
-  assert.deepEqual(JSON.parse(JSON.stringify(libraries.calls.libraries)), [['lib1', { silent: true, throwOnAccessError: true, throwOnError: true }]]);
-
-  const collection = readerReturnHarness({ pathname: '/collections/c1' });
-  await collection.ctx.handleReaderReturn({ seriesId: 's1' }, explicit);
-  assert.deepEqual(collection.calls.api.map((entry) => entry.url), ['/api/v1/collections/c1/series?unpaged=true']);
-
-  const home = readerReturnHarness({
-    pathname: '/',
-    apiHandler: (url) => (url === '/api/v1/libraries' ? [{ id: 'lib2' }] : {}),
-  });
-  home.ctx.state.libraries = [{ id: 'lib1' }];
-  await home.ctx.handleReaderReturn({ seriesId: 's1' }, explicit);
-  assert.equal(home.calls.home, 1, 'home rerenders when the visible library set changed');
-});
-
-test('normal reader return keeps transient refresh failures non-disruptive', async () => {
-  for (const pathname of ['/series/s1', '/books/b1', '/readlists/rl1', '/history']) {
-    const h = readerReturnHarness({ pathname });
-    await h.ctx.handleReaderReturn({ seriesId: 's1' });
-    const calls = pathname.startsWith('/series') ? h.calls.series
-      : pathname.startsWith('/books') ? h.calls.books
-        : pathname.startsWith('/readlists') ? h.calls.readlists : h.calls.history;
-    const opts = calls[0][1] || calls[0];
-    assert.deepEqual(JSON.parse(JSON.stringify(opts)), { silent: true, throwOnAccessError: true }, pathname);
-    assert.equal(h.calls.routed, 0, pathname);
-  }
-});
-
-test('reader return clears protected DOM and reroutes when any surface reports revoked access', async () => {
-  const cases = [
-    ['/series/s1', { renderSeriesDetail: async () => { throw revokedError(403); } }],
-    ['/books/b1', { renderBookDetail: async () => { throw revokedError(404); } }],
-    ['/readlists/rl1', { renderReadListDetail: async () => { throw revokedError(403); } }],
-    ['/history', { renderHistory: async () => { throw revokedError(403); } }],
-  ];
-  for (const [pathname, renderers] of cases) {
-    const h = readerReturnHarness({ pathname, renderers });
-    h.appEl.innerHTML = 'stale protected content';
-    await h.ctx.handleReaderReturn({ seriesId: 's1' }, { failOnAccessError: true });
-    assert.equal(h.calls.routed, 1, pathname);
-    assert.equal(h.appEl.innerHTML, '', pathname);
-  }
-
-  const libraries = readerReturnHarness({
-    pathname: '/libraries',
-    apiHandler: () => { throw revokedError(403); },
-  });
-  libraries.appEl.innerHTML = 'stale protected content';
-  await libraries.ctx.handleReaderReturn({ seriesId: 's1' }, { failOnAccessError: true });
-  assert.equal(libraries.calls.routed, 1);
-  assert.equal(libraries.appEl.innerHTML, '');
-
-  const collection = readerReturnHarness({
-    pathname: '/collections/c1',
-    apiHandler: () => { throw revokedError(404); },
-  });
-  collection.appEl.innerHTML = 'stale protected content';
-  await collection.ctx.handleReaderReturn({ seriesId: 's1' }, { failOnAccessError: true });
-  assert.equal(collection.calls.routed, 1);
-  assert.equal(collection.appEl.innerHTML, '');
-
-  const home = readerReturnHarness({
-    pathname: '/',
-    apiHandler: () => { throw revokedError(403); },
-  });
-  home.appEl.innerHTML = 'stale protected content';
-  await home.ctx.handleReaderReturn({ seriesId: 's1' }, { failOnAccessError: true });
-  assert.equal(home.calls.routed, 1);
-  assert.equal(home.appEl.innerHTML, '');
-});
-
-test('bfcache visibility recheck fails closed on 5xx or network errors across protected surfaces', async () => {
-  const transient = (status) => Object.assign(new Error(status ? 'service unavailable' : 'network down'), status ? { status } : {});
-  const cases = [
-    ['/series/s1', { renderers: { renderSeriesDetail: async () => { throw transient(503); } } }],
-    ['/books/b1', { renderers: { renderBookDetail: async () => { throw transient(503); } } }],
-    ['/readlists/rl1', { renderers: { renderReadListDetail: async () => { throw transient(503); } } }],
-    ['/history', { renderers: { renderHistory: async () => { throw transient(0); } } }],
-    ['/libraries/lib1', { apiHandler: () => { throw transient(503); } }],
-    ['/collections/c1', { apiHandler: () => { throw transient(0); } }],
-    ['/', { apiHandler: () => { throw transient(503); } }],
-  ];
-  for (const [pathname, setup] of cases) {
-    const h = readerReturnHarness({ pathname, ...setup });
-    h.appEl.innerHTML = 'stale protected content';
-    h.document.title = '已撤权的漫画 · MangaAlpha';
-    await h.ctx.handleReaderReturn({ seriesId: 's1', syncPending: true }, { failOnAccessError: true });
-    assert.equal(h.calls.routed, 0, `${pathname} must not route away from the retry screen`);
-    assert.equal(h.appEl.innerHTML.includes('stale protected content'), false, pathname);
-    assert.match(h.appEl.innerHTML, /暂时无法验证当前页面的最新内容与访问权限/, pathname);
-    assert.match(h.appEl.innerHTML, /id="btn-bfcache-retry"/, pathname);
-    assert.match(h.appEl.innerHTML, /href="\/" data-nav/, pathname);
-    assert.equal(h.document.title, 'MangaAlpha', `${pathname} must scrub the revoked title`);
-    assert.equal(h.appEl.style.visibility, '', pathname);
-    assert.equal(h.appEl.hasAttribute('inert'), false, pathname);
-    assert.equal(h.calls.timers.length, 0, 'no progress recheck may run over the fail-closed error screen');
-    await h.retryBtn.onclick();
-    assert.equal(h.calls.routed, 1, `${pathname} retry re-renders the current URL`);
-  }
-});
-
-test('revoked access resets the document title as well as the protected DOM', async () => {
-  const h = readerReturnHarness({
-    pathname: '/series/s1',
-    renderers: { renderSeriesDetail: async () => { throw revokedError(403); } },
-  });
-  h.document.title = '已撤权的漫画 · MangaAlpha';
-  await h.ctx.handleReaderReturn({ seriesId: 's1' }, { failOnAccessError: true });
-  assert.equal(h.calls.routed, 1);
-  assert.equal(h.appEl.innerHTML, '');
-  assert.equal(h.document.title, 'MangaAlpha');
-  assert.equal(h.appEl.style.visibility, '');
-  assert.equal(h.appEl.hasAttribute('inert'), false);
-});
-
-test('reader return reroutes when the current library disappeared from the account', async () => {
-  const h = readerReturnHarness({
-    pathname: '/libraries/lib1',
-    apiHandler: (url) => (url === '/api/v1/libraries' ? [{ id: 'lib2' }] : {}),
-  });
-  h.appEl.innerHTML = 'stale library shelf';
-  await h.ctx.handleReaderReturn({ seriesId: 's1' }, { failOnAccessError: true });
-  assert.equal(h.calls.routed, 1);
-  assert.equal(h.appEl.innerHTML, '');
-  assert.equal(h.calls.libraries.length, 0, 'the vanished library is never rendered');
-});
-
-test('reader return performs one bounded recheck when progress was still syncing', async () => {
-  const h = readerReturnHarness({ pathname: '/history' });
-  await h.ctx.handleReaderReturn({ seriesId: 's1', syncPending: true }, { failOnAccessError: true });
-  assert.equal(h.calls.history.length, 1);
-  assert.equal(h.calls.timers.length, 1);
-  assert.equal(h.calls.timers[0].ms, 450);
-  h.calls.timers[0].fn();
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(h.calls.history.length, 2, 'the recheck refreshes once the progress write lands');
-  assert.equal(h.calls.timers.length, 1, 'the recheck is one-shot, never a polling loop');
-});
-
-test('reader return cancels the sync recheck when the route, user or visibility moved on', async () => {
-  const moved = readerReturnHarness({ pathname: '/history' });
-  await moved.ctx.handleReaderReturn({ seriesId: 's1', syncPending: true }, { failOnAccessError: true });
-  moved.ctx.location.pathname = '/series/s1';
-  moved.calls.timers[0].fn();
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(moved.calls.history.length, 1);
-
-  const hidden = readerReturnHarness({ pathname: '/history', visibilityState: 'hidden' });
-  await hidden.ctx.handleReaderReturn({ seriesId: 's1', syncPending: true }, { failOnAccessError: true });
-  hidden.calls.timers[0].fn();
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(hidden.calls.history.length, 1, 'background tabs do not recheck');
-});
-
-test('silent history refresh keeps loaded pages, expanded groups and scroll', async () => {
-  const apiPages = [];
-  const toggleBtn = {
-    _attrs: new Map(),
-    textContent: '',
-    getAttribute(name) { return name === 'data-hist-count' ? '2' : 'g1'; },
-    setAttribute(name, value) { this._attrs.set(name, value); },
-  };
-  const childrenList = {
-    hidden: true,
-    removeAttribute(name) { if (name === 'hidden') this.hidden = false; },
-    hasAttribute(name) { return name === 'hidden' && this.hidden; },
-    setAttribute(name) { if (name === 'hidden') this.hidden = true; },
-  };
-  const content = {
-    innerHTML: '',
-    querySelector(sel) {
-      if (sel === 'button[data-hist-toggle="g1"]') return toggleBtn;
-      if (sel === '[data-hist-children="g1"]') return childrenList;
-      return null;
-    },
-    querySelectorAll() { return []; },
-  };
-  const scrolls = [];
-  const ctx = vm.createContext({
-    routeSeq: 1,
-    location: { pathname: '/history', search: '' },
-    state: { historyView: { key: '|0', pages: 3 } },
-    window: { scrollX: 0, scrollY: 240, scrollTo: (x, y) => scrolls.push([x, y]) },
-    document: {
-      title: '',
-      querySelectorAll: (sel) => (sel === '[data-hist-toggle][aria-expanded="true"]'
-        ? [{ getAttribute: () => 'g1' }] : []),
-      getElementById: (id) => {
-        if (id === 'page-content') return content;
-        if (id === 'history-filter-form' || id === 'btn-history-refresh' || id === 'history-merge-bgm') return {};
-        return null;
-      },
-    },
-    URLSearchParams,
-    api: async (url) => {
-      apiPages.push(url);
-      return { content: [], totalElements: 0, totalPages: 3 };
-    },
-    ensureLibrariesLoaded: async () => {},
-    mergedWorks: () => false,
-    groupHistoryDays: () => [{ label: '今天', entries: [{}] }],
-    renderHistoryEntryHTML: () => '<div></div>',
-    historyDayKey: () => '',
-    historyTimestampMs: () => 0,
-    esc: (value) => String(value ?? ''),
-    renderShell: () => {},
-    navigate: () => {},
-    toast: () => {},
-    CSS: { escape: (value) => String(value) },
-    localStorage: { getItem: () => null, setItem: () => {} },
-    Date,
-    Number,
-    String,
-    Boolean,
-    JSON,
-    Math,
-    Array,
-    Object,
-    Promise,
-    console,
-  });
-  vm.runInContext([
-    'var historyRenderSeq = 0;',
-    extractSlice('  async function renderHistory(', '  // --- Personal Account Settings Page (/account) ---'),
-  ].join('\n'), ctx);
-
-  await ctx.renderHistory({ silent: true });
-  assert.equal(apiPages.length, 3, 'every previously loaded page is refreshed');
-  assert.match(apiPages[2], /page=2/);
-  assert.equal(ctx.state.historyView.pages, 3);
-  assert.equal(toggleBtn._attrs.get('aria-expanded'), 'true');
-  assert.match(toggleBtn.textContent, /▾ 收起当天其余 2 卷/);
-  assert.equal(childrenList.hidden, false);
-  assert.deepEqual(scrolls, [[0, 240]]);
-});
-
-test('silent history refresh never truncates more than ten loaded pages', async () => {
-  const apiPages = [];
-  const content = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
-  const ctx = vm.createContext({
-    routeSeq: 1,
-    location: { pathname: '/history', search: '' },
-    state: { historyView: { key: '|0', pages: 12 } },
-    window: { scrollX: 0, scrollY: 0, scrollTo: () => {} },
-    document: {
-      title: '',
-      querySelectorAll: () => [],
-      getElementById: (id) => {
-        if (id === 'page-content') return content;
-        if (id === 'history-filter-form' || id === 'btn-history-refresh' || id === 'history-merge-bgm') return {};
-        return null;
-      },
-    },
-    URLSearchParams,
-    api: async (url) => {
-      apiPages.push(url);
-      return { content: [], totalElements: 0, totalPages: 12 };
-    },
-    ensureLibrariesLoaded: async () => {},
-    mergedWorks: () => false,
-    groupHistoryDays: () => [],
-    renderHistoryEntryHTML: () => '',
-    historyDayKey: () => '',
-    historyTimestampMs: () => 0,
-    esc: (value) => String(value ?? ''),
-    renderShell: () => {},
-    navigate: () => {},
-    toast: () => {},
-    CSS: { escape: (value) => String(value) },
-    localStorage: { getItem: () => null, setItem: () => {} },
-    Date,
-    Number,
-    String,
-    Boolean,
-    JSON,
-    Math,
-    Array,
-    Object,
-    Promise,
-    console,
-  });
-  vm.runInContext([
-    'var historyRenderSeq = 0;',
-    extractSlice('  async function renderHistory(', '  // --- Personal Account Settings Page (/account) ---'),
-  ].join('\n'), ctx);
-
-  await ctx.renderHistory({ silent: true });
-  assert.equal(apiPages.length, 12, 'all twelve loaded pages are refreshed');
-  assert.match(apiPages[11], /page=11/);
-  assert.equal(ctx.state.historyView.pages, 12);
-});
-
-test('a stale readlist render cannot overwrite a newer navigation', async () => {
-  let resolveStale;
-  const staleGate = new Promise((resolve) => { resolveStale = resolve; });
-  const apiCalls = [];
-  const ctx = vm.createContext({
-    routeSeq: 1,
-    location: { pathname: '/readlists/rl1' },
-    window: { scrollX: 0, scrollY: 0, scrollTo: () => {} },
-    document: { title: '', getElementById: () => null },
-    state: { coverVer: 1 },
-    esc: (value) => String(value ?? ''),
-    ensureLibrariesLoaded: async () => {},
-    api: async (url) => {
-      apiCalls.push(url);
-      if (url.includes('/rl1')) return staleGate;
-      throw new Error('gone');
-    },
-    Date,
-    Number,
-    String,
-    Boolean,
-    JSON,
-    Math,
-    Array,
-    Object,
-    Promise,
-    console,
-  });
-  vm.runInContext([
-    'var readListRenderSeq = 0;',
-    extractSlice('  async function renderReadListDetail(', '  // --- Reading History Timeline (/history) ---'),
-  ].join('\n'), ctx);
-  const stale = ctx.renderReadListDetail('rl1', { silent: true });
-  const fresh = ctx.renderReadListDetail('rl2', { silent: true });
-  resolveStale({ name: 'rl1' });
-  assert.equal(await stale, false, 'the superseded render is discarded');
-  assert.equal(await fresh, false);
-  assert.equal(ctx.readListRenderSeq, 2);
-  assert.equal(apiCalls.filter((url) => url.includes('/rl1')).length, 2);
-});
-
-test('home bfcache return clears DOM and reroutes when target series access is revoked', async () => {
-  const card = { getAttribute: (name) => (name === 'data-series-id' ? 's1' : null) };
-  const h = readerReturnHarness({
-    pathname: '/',
-    querySelectorAll: (selector) => (selector === '[data-series-id]' ? [card] : []),
-    apiHandler: (url) => {
-      if (url === '/api/v1/series/s1') throw revokedError(403);
-      return url === '/api/v1/libraries' ? [] : {};
-    },
-  });
-  h.appEl.innerHTML = 'stale home with series s1';
-  await h.ctx.handleReaderReturn({ seriesId: 's1' }, { failOnAccessError: true });
-  assert.equal(h.calls.routed, 1);
-  assert.equal(h.appEl.innerHTML, '');
-});
-
-test('collection bfcache return rerenders when partial library revocation hides rendered cards', async () => {
-  const cards = ['s1', 's2'].map((sid) => ({
-    getAttribute: (name) => (name === 'data-series-id' ? sid : null),
-  }));
-  const h = readerReturnHarness({
-    pathname: '/collections/c1',
-    querySelectorAll: (selector) => (selector === '[data-series-id]' ? cards : []),
-    apiHandler: (url) => {
-      if (url === '/api/v1/collections/c1/series?unpaged=true') {
-        return { content: [{ id: 's1' }] };
+test('bfcache pageshow silently refreshes the same account and consumes the reader return hint', async (t) => {
+  let detailCalls = 0;
+  const h = await bootWithPrefs(t, {
+    url: '/series/s1',
+    auth: { userId: 'u1', showNsfw: false },
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/series/s1/detail') {
+        detailCalls += 1;
+        return makeSeriesDetail('s1', { name: '作品 S1', readProgress: { page: detailCalls > 1 ? 9 : 1, completed: false } });
       }
-      return {};
+      return undefined;
     },
+    clearBootLogs: true,
   });
-  await h.ctx.handleReaderReturn({ seriesId: 's1' }, { failOnAccessError: true });
-  assert.deepEqual(
-    JSON.parse(JSON.stringify(h.calls.collections)),
-    [['c1', { throwOnAccessError: true, throwOnError: true }]],
-  );
-  assert.deepEqual(h.calls.scrolls, [[3, 40]]);
-});
 
-function fullBfcacheHarness({
-  pathname = '/series/s1',
-  search = '',
-  auth = {},
-  status,
-  apiHandler,
-  onNavigate,
-  handleReaderReturn: customReaderReturn,
-} = {}) {
-  const authState = {
-    claimed: true,
-    authenticated: true,
+  const beforeCheckedAt = h.MA.state.authCheckedAt;
+  h.sessionStorage.setItem('fk115_web_reader_return_v1', JSON.stringify({
     userId: 'u1',
-    isAdmin: false,
-    allowNsfw: false,
-    showNsfw: false,
-    ...auth,
-  };
-  const calls = { route: [], navigate: [], api: [], returns: [], cleared: 0, recoverUnauthorized: 0, coverBumps: 0 };
-  const location = { pathname, search, origin: 'http://alpha.test' };
-  const appEl = createAppStub();
-  appEl.innerHTML = 'protected sensitive content';
-  const retryBtn = { id: 'btn-bfcache-retry', disabled: false, textContent: '重试', isConnected: true, onclick: null };
-  const document = {
-    visibilityState: 'visible',
-    title: '敏感作品 · MangaAlpha',
-    getElementById: (id) => {
-      if (id === 'app') return appEl;
-      if (id === 'btn-bfcache-retry') return retryBtn;
-      return null;
-    },
-    querySelectorAll: () => [],
-  };
-  let apiImpl = apiHandler || (async () => status);
-  const ctx = vm.createContext({
-    document,
-    location,
-    URLSearchParams,
-    sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
-    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
-    Date,
-    Number,
-    String,
-    Boolean,
-    JSON,
-    Math,
-    Array,
-    Object,
-    Map,
-    Set,
-    Promise,
-    AbortController,
-    setTimeout,
-    clearTimeout,
-    console,
-    routeSeq: 1,
-    state: { auth: authState, authCheckedAt: 99 },
-    esc: (v) => String(v ?? ''),
-    currentUserId: () => (ctx.state.auth.authenticated ? ctx.state.auth.userId || '' : ''),
-    route: async (opts) => { calls.route.push(opts || {}); },
-    navigate: (url, replace) => {
-      calls.navigate.push({ url, replace });
-      if (onNavigate) onNavigate(url, replace, location);
-      else location.pathname = String(url).split('?')[0];
-    },
-    api: async (url, opts) => {
-      calls.api.push({ url, opts });
-      return apiImpl(url, opts);
-    },
-    handleReaderReturn: customReaderReturn || (async (detail, opts) => { calls.returns.push({ detail, opts }); }),
-    closeModal: () => {},
-    closeConfirmModal: () => {},
-    stopPolling: () => {},
-    teardownShelfObserver: () => {},
-    clearProtectedDom: () => {
-      calls.cleared += 1;
-      appEl.innerHTML = '';
-      appEl.style.visibility = '';
-      appEl.removeAttribute('inert');
-      document.title = 'MangaAlpha';
-    },
-    recoverUnauthorized: () => { calls.recoverUnauthorized += 1; },
-    bumpCoverVersion: () => { calls.coverBumps += 1; },
-  });
-  vm.runInContext(bfcacheSource, ctx);
-  const origClear = ctx.clearProtectedDom;
-  ctx.clearProtectedDom = () => {
-    calls.cleared += 1;
-    origClear();
-  };
-  return {
-    ctx,
-    calls,
-    location,
-    appEl,
-    document,
-    retryBtn,
-    setApiHandler: (handler) => { apiImpl = handler; },
-  };
-}
+    seriesId: 's1',
+    bookId: 's1_b1',
+    ts: h.nowMs,
+    progress: [{ bookId: 's1_b1', page: 9, total: 24 }],
+  }));
+  await h.advanceTime(100);
 
-test('P1A bfcache handles 401/403 redirect, non-2xx fail-closed (409/500/502), downgrade and uncovered routes', async () => {
-  // 1. 401 / 403 on session endpoint clears auth/DOM and redirects to /login?redirect=...
-  for (const statusCode of [401, 403]) {
-    const h = fullBfcacheHarness({
-      pathname: '/series/s1',
-      search: '?v=2',
-      apiHandler: async () => { throw Object.assign(new Error('denied'), { status: statusCode }); },
-    });
-    await h.ctx.handleBfcacheReturn();
-    assert.equal(h.calls.cleared, 1);
-    assert.equal(h.ctx.state.auth.authenticated, false);
-    assert.equal(h.calls.navigate.length, 1);
-    assert.equal(h.calls.navigate[0].url, '/login?redirect=%2Fseries%2Fs1%3Fv%3D2');
-    assert.equal(h.appEl.innerHTML, '');
-  }
+  dispatchPageshow(h, true);
+  await h.settle();
 
-  // 2. Non-2xx (409/429/500/502) and network TypeError fail closed: clear DOM, keep URL, unmask & render retry UI
-  for (const err of [
-    Object.assign(new Error('conflict'), { status: 409 }),
-    Object.assign(new Error('rate limit'), { status: 429 }),
-    Object.assign(new Error('server error'), { status: 500 }),
-    Object.assign(new Error('bad gateway'), { status: 502 }),
-    new TypeError('Failed to fetch'),
-  ]) {
-    const h = fullBfcacheHarness({
-      pathname: '/series/s1',
-      apiHandler: async () => { throw err; },
-    });
-    await h.ctx.handleBfcacheReturn();
-    assert.equal(h.calls.cleared, 1);
-    assert.equal(h.calls.navigate.length, 0, 'transient errors must preserve original URL');
-    assert.equal(h.location.pathname, '/series/s1');
-    assert.equal(h.appEl.style.visibility, '');
-    assert.equal(h.appEl.hasAttribute('inert'), false);
-    assert.equal(h.document.title, 'MangaAlpha');
-    assert.match(h.appEl.innerHTML, /id="btn-bfcache-retry"/);
-    assert.match(h.appEl.innerHTML, /href="\/" data-nav/);
-  }
-
-  // 3. Permission downgrade (isAdmin true->false, allowNsfw true->false) and uncovered routes rerun full route()
-  const downgraded = fullBfcacheHarness({
-    pathname: '/series/s1',
-    auth: { isAdmin: true, allowNsfw: true, showNsfw: true },
-    status: { claimed: true, authenticated: true, userId: 'u1', isAdmin: false, allowNsfw: true, showNsfw: true },
-  });
-  await downgraded.ctx.handleBfcacheReturn();
-  assert.equal(downgraded.calls.cleared, 1);
-  assert.equal(downgraded.calls.route.length, 1);
-  assert.equal(downgraded.calls.returns.length, 0);
-
-  const nsfwRevoked = fullBfcacheHarness({
-    pathname: '/series/s1',
-    auth: { isAdmin: false, allowNsfw: true, showNsfw: true },
-    status: { claimed: true, authenticated: true, userId: 'u1', isAdmin: false, allowNsfw: false, showNsfw: true },
-  });
-  await nsfwRevoked.ctx.handleBfcacheReturn();
-  assert.equal(nsfwRevoked.calls.cleared, 1);
-  assert.equal(nsfwRevoked.calls.route.length, 1);
-  assert.equal(nsfwRevoked.calls.returns.length, 0);
-
-  for (const uncovered of ['/admin', '/account', '/collections', '/readlists', '/kobo-send']) {
-    const u = fullBfcacheHarness({
-      pathname: uncovered,
-      auth: { isAdmin: true },
-      status: { claimed: true, authenticated: true, userId: 'u1', isAdmin: true, allowNsfw: false, showNsfw: false },
-    });
-    await u.ctx.handleBfcacheReturn();
-    assert.equal(u.calls.cleared, 1, uncovered);
-    assert.equal(u.calls.route.length, 1, uncovered);
-    assert.equal(u.calls.returns.length, 0, uncovered);
-  }
-
-  // 4. Non-USER_CONTEXT_MISMATCH 409 in handleReaderReturn must NOT bypass fail-closed retry UI
-  const rr409 = readerReturnHarness({
-    pathname: '/series/s1',
-    renderers: {
-      renderSeriesDetail: async () => { throw Object.assign(new Error('stale version'), { status: 409, code: 'CONFLICT' }); },
-    },
-  });
-  rr409.appEl.innerHTML = 'stale sensitive detail';
-  await rr409.ctx.handleReaderReturn({ seriesId: 's1' }, { failOnAccessError: true });
-  assert.equal(rr409.calls.routed, 0);
-  assert.match(rr409.appEl.innerHTML, /暂时无法验证当前页面的最新内容与访问权限/);
-  assert.match(rr409.appEl.innerHTML, /id="btn-bfcache-retry"/);
-  assert.equal(rr409.document.title, 'MangaAlpha');
+  assert.equal(h.requests.filter((r) => r.pathname === '/admin/api/auth/status').length, 1);
+  assert.equal(detailCalls, 2, 'bfcache return must silently refresh the active series detail');
+  assert.equal(h.sessionStorage.getItem('fk115_web_reader_return_v1'), null);
+  assert.ok(h.MA.state.authCheckedAt > beforeCheckedAt);
+  assert.equal(h.assertNodePresent('#app').style.visibility, '');
 });
 
-test('P1A smooth visibilitychange preserves DOM/modal on transient failures and clears on 401 or downgrade', async () => {
-  // 1. 502 / TypeError / timeout silently keep existing DOM untouched
-  for (const err of [
-    Object.assign(new Error('bad gateway'), { status: 502 }),
-    new TypeError('Failed to fetch'),
-  ]) {
-    const h = fullBfcacheHarness({
-      pathname: '/series/s1',
-      auth: { isAdmin: true, allowNsfw: true, showNsfw: true },
-      apiHandler: async () => { throw err; },
-    });
-    h.appEl.innerHTML = 'active reading series + open edit modal';
-    await h.ctx.handleVisibilityAuthCheck({ minIntervalMs: 0 });
-    assert.equal(h.calls.cleared, 0);
-    assert.equal(h.calls.route.length, 0);
-    assert.equal(h.calls.recoverUnauthorized, 0);
-    assert.equal(h.appEl.innerHTML, 'active reading series + open edit modal');
-    assert.equal(h.ctx.state.auth.authenticated, true);
-  }
-
-  // Timeout on visibility check is also silently ignored
-  const hang = fullBfcacheHarness({
-    pathname: '/series/s1',
-    apiHandler: () => new Promise(() => {}),
+test('bfcache return hints from another account are discarded before any refresh', async (t) => {
+  const h = await bootWithPrefs(t, {
+    url: '/',
+    auth: { userId: 'u1', showNsfw: false },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      if (req.pathname === '/api/v1/series') {
+        return { content: [{ id: 'secret', libraryId: 'lib1', name: 'Secret' }], totalElements: 1, totalPages: 1 };
+      }
+      if (req.pathname === '/admin/api/bookshelf/continue-reading') return { content: [] };
+      return undefined;
+    },
+    clearBootLogs: true,
   });
-  hang.appEl.innerHTML = 'active page kept';
-  await hang.ctx.handleVisibilityAuthCheck({ authTimeoutMs: 25, minIntervalMs: 0 });
-  assert.equal(hang.calls.cleared, 0);
-  assert.equal(hang.appEl.innerHTML, 'active page kept');
 
-  // 2. Throttle avoids duplicate checks within minIntervalMs
-  const throttled = fullBfcacheHarness({
-    status: { claimed: true, authenticated: true, userId: 'u1', isAdmin: false, allowNsfw: false, showNsfw: false },
-  });
-  await throttled.ctx.handleVisibilityAuthCheck({ minIntervalMs: 5000 });
-  await throttled.ctx.handleVisibilityAuthCheck({ minIntervalMs: 5000 });
-  assert.equal(throttled.calls.api.length, 1);
+  h.sessionStorage.setItem('fk115_web_reader_return_v1', JSON.stringify({
+    userId: 'u2',
+    seriesId: 'secret',
+    ts: h.nowMs,
+  }));
 
-  // 3. Explicit 401 and isAdmin downgrade clear DOM and trigger recovery/routing
-  const unauth = fullBfcacheHarness({
-    pathname: '/admin',
-    auth: { isAdmin: true },
-    apiHandler: async () => { throw Object.assign(new Error('unauthorized'), { status: 401 }); },
-  });
-  await unauth.ctx.handleVisibilityAuthCheck({ minIntervalMs: 0 });
-  assert.equal(unauth.calls.cleared, 1);
-  assert.equal(unauth.calls.recoverUnauthorized, 1);
+  dispatchPageshow(h, true);
+  await h.settle();
 
-  const adminDropped = fullBfcacheHarness({
-    pathname: '/admin',
-    auth: { isAdmin: true },
-    status: { claimed: true, authenticated: true, userId: 'u1', isAdmin: false, allowNsfw: false, showNsfw: false },
-  });
-  await adminDropped.ctx.handleVisibilityAuthCheck({ minIntervalMs: 0 });
-  assert.equal(adminDropped.calls.cleared, 1);
-  assert.equal(adminDropped.calls.route.length, 1);
-  assert.equal(adminDropped.calls.coverBumps, 1, 'permission downgrade must bump cover version');
-
-  const userSwitched = fullBfcacheHarness({
-    pathname: '/series/s1',
-    auth: { userId: 'u1', showNsfw: true },
-    status: { claimed: true, authenticated: true, userId: 'u2', isAdmin: false, allowNsfw: false, showNsfw: false },
-  });
-  await userSwitched.ctx.handleBfcacheReturn();
-  assert.equal(userSwitched.calls.cleared, 1);
-  assert.equal(userSwitched.calls.route.length, 1);
-  assert.equal(userSwitched.calls.coverBumps, 1, 'bfcache account switch must bump cover version');
+  assert.equal(h.sessionStorage.getItem('fk115_web_reader_return_v1'), null);
+  assert.equal(
+    h.requests.filter((r) => r.pathname === '/api/v1/series/secret').length,
+    0,
+    'hint scoped to u2 must be discarded before refreshing any series card',
+  );
 });
 
-test('P2A AbortController timeout & anti-double-click retry cover bfcache detail, cold route, recovery, and login', async () => {
-  // 1. handleBfcacheReturn succeeds auth 200, then handleReaderReturn detail request hangs past timeoutMs
-  const appEl = createAppStub();
-  appEl.innerHTML = 'stale protected detail';
-  const retryBtn = { id: 'btn-bfcache-retry', disabled: false, textContent: '重试', isConnected: true, onclick: null };
-  let abortedSignals = 0;
-  let routeResolve;
-  let routeCalls = 0;
-  const rrCtx = vm.createContext({
-    document: {
-      visibilityState: 'visible',
-      title: '作品 · MangaAlpha',
-      querySelectorAll: () => [],
-      querySelector: () => null,
-      getElementById: (id) => (id === 'app' ? appEl : id === 'btn-bfcache-retry' ? retryBtn : null),
-      addEventListener: () => {},
-    },
-    window: { scrollX: 0, scrollY: 0, scrollTo: () => {}, addEventListener: () => {} },
-    location: { pathname: '/series/s1', search: '', origin: 'http://alpha.test' },
-    URLSearchParams,
-    state: {
+test('bfcache pageshow fails closed on account, auth or NSFW changes', async (t) => {
+  const scenarios = [
+    { name: 'user-switch', status: { claimed: true, authenticated: true, userId: 'u2', showNsfw: false }, expectedPath: '/series/s1' },
+    { name: 'logged-out', status: { claimed: true, authenticated: false, userId: '', showNsfw: false }, expectedPath: '/login' },
+    { name: 'nsfw-toggle', status: { claimed: true, authenticated: true, userId: 'u1', showNsfw: true }, expectedPath: '/series/s1' },
+    { name: 'unclaimed', status: { claimed: false, authenticated: false, userId: '', showNsfw: false }, expectedPath: '/setup' },
+  ];
+
+  for (const sc of scenarios) {
+    let nextAuth = null;
+    let routeDetailGate = null;
+    const h = await bootWithPrefs(t, {
+      url: '/series/s1',
       auth: { claimed: true, authenticated: true, userId: 'u1', showNsfw: false },
-      authCheckedAt: 0,
-      libraries: [],
-      seriesDetailReqSeq: 0,
-    },
-    routeSeq: 1,
-    currentUserId: () => 'u1',
-    esc: (v) => String(v ?? ''),
-    displayPref: () => 0,
-    mergedWorks: () => false,
-    api: async (url, opts) => {
-      if (url === '/admin/api/auth/status') {
-        return { claimed: true, authenticated: true, userId: 'u1', showNsfw: false };
-      }
-      if (opts && opts.signal) {
-        opts.signal.addEventListener('abort', () => { abortedSignals += 1; });
-      }
-      return new Promise(() => {});
-    },
-    renderSeriesDetail: async (_id, opts) => {
-      if (opts && opts.signal) {
-        return new Promise((_resolve, reject) => {
-          opts.signal.addEventListener('abort', () => {
-            abortedSignals += 1;
-            reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
-          });
-        });
-      }
-      return new Promise(() => {});
-    },
-    route: async () => {
-      routeCalls += 1;
-      return new Promise((r) => { routeResolve = r; });
-    },
-    AbortController,
-    setTimeout,
-    clearTimeout,
-    Date,
-    Number,
-    String,
-    Boolean,
-    JSON,
-    Math,
-    Array,
-    Object,
-    Map,
-    Set,
-    Promise,
-    console,
-  });
-  vm.runInContext(extractSlice('  // --- Reader Return Silent Refresh ---', '  // --- Router ---'), rrCtx);
+      onApi: (req) => {
+        if (req.pathname === '/admin/api/auth/status' && nextAuth) return nextAuth;
+        if (req.pathname === '/admin/api/series/s1/detail') {
+          if (routeDetailGate) return routeDetailGate.promise;
+          return makeSeriesDetail('s1', { name: '敏感旧作品' });
+        }
+        return undefined;
+      },
+      clearBootLogs: true,
+    });
 
-  await rrCtx.handleBfcacheReturn({ authTimeoutMs: 25 });
-  assert.ok(abortedSignals >= 1, 'detail timeout must abort underlying AbortController');
-  assert.equal(appEl.style.visibility, '', 'app must unmask on detail timeout');
+    assert.match(h.document.title, /敏感旧作品/, sc.name);
+    h.sessionStorage.setItem('fk115_web_reader_return_v1', JSON.stringify({ userId: 'u1', seriesId: 's1', ts: h.nowMs }));
+    nextAuth = sc.status;
+    if (sc.status.authenticated) routeDetailGate = createDeferred();
+
+    dispatchPageshow(h, true);
+    await h.flushMicrotasks();
+
+    const appEl = h.assertNodePresent('#app');
+    assert.equal(appEl.style.visibility, '', sc.name);
+    assert.equal(appEl.hasAttribute('inert'), false, sc.name);
+    assert.equal(appEl.innerHTML.includes('敏感旧作品'), false, `${sc.name}: old account DOM must not survive`);
+    assert.equal(h.document.title.includes('敏感旧作品'), false, `${sc.name}: revoked title must not survive`);
+    assert.equal(h.window.location.pathname, sc.expectedPath, sc.name);
+
+    if (routeDetailGate) {
+      routeDetailGate.resolve(makeSeriesDetail('s1', { name: '新视图作品' }));
+      await h.settle();
+    }
+  }
+});
+
+test('bfcache pageshow hides the protected DOM before auth is re-verified', async (t) => {
+  let authGate = null;
+  let visibilityDuringAuth = null;
+  let inertDuringAuth = null;
+  const h = await bootWithPrefs(t, {
+    url: '/series/s1',
+    auth: { userId: 'u1', showNsfw: false },
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/auth/status' && authGate) {
+        const app = h.document.getElementById('app');
+        visibilityDuringAuth = app.style.visibility;
+        inertDuringAuth = app.hasAttribute('inert');
+        return authGate.promise;
+      }
+      if (req.pathname === '/admin/api/series/s1/detail') return makeSeriesDetail('s1', { name: '作品 S1' });
+      return undefined;
+    },
+    clearBootLogs: true,
+  });
+
+  const appEl = h.assertNodePresent('#app');
+  authGate = createDeferred();
+  dispatchPageshow(h, true);
+  // Masking must be synchronous before awaiting any microtask.
+  assert.equal(appEl.style.visibility, 'hidden');
+  assert.equal(appEl.hasAttribute('inert'), true);
+
+  await h.flushMicrotasks();
+  assert.equal(visibilityDuringAuth, 'hidden');
+  assert.equal(inertDuringAuth, true);
+
+  authGate.resolve({ ...DEFAULT_AUTH, userId: 'u1', showNsfw: false });
+  await h.settle();
+  assert.equal(appEl.style.visibility, '');
   assert.equal(appEl.hasAttribute('inert'), false);
-  assert.equal(rrCtx.document.title, 'MangaAlpha');
-  assert.match(appEl.innerHTML, /连接超时/);
-  assert.match(appEl.innerHTML, /id="btn-bfcache-retry"/);
-
-  // Anti-double-click lock during retry
-  const firstClick = retryBtn.onclick();
-  const secondClick = retryBtn.onclick();
-  assert.equal(routeCalls, 1, 'double clicking retry while in flight must only invoke route once');
-  routeResolve();
-  await Promise.all([firstClick, secondClick]);
-
-  // 2. Cold-start route() and recoverUnauthorized() timeout paths
-  const makeRouteHarness = ({ pathname = '/series/s1', auth = {}, apiHandler }) => {
-    const rApp = createAppStub();
-    rApp.innerHTML = 'old stale';
-    const rBtn = { id: 'btn-bfcache-retry', disabled: false, textContent: '重试', isConnected: true, onclick: null };
-    const counts = { loginRenders: 0, navigates: 0 };
-    const rCtx = vm.createContext({
-      routeSeq: 0,
-      state: {
-        auth: { claimed: true, authenticated: false, userId: '', ...auth },
-        authCheckedAt: 0,
-        authTimeoutMs: 25,
-      },
-      location: { pathname, search: '' },
-      history: { state: null, replaceState: (_s, _t, u) => { rCtx.location.pathname = String(u).split('?')[0]; } },
-      document: {
-        title: 'Old',
-        getElementById: (id) => (id === 'app' ? rApp : id === 'btn-bfcache-retry' ? rBtn : null),
-      },
-      localStorage: { getItem: () => null, setItem: () => {} },
-      URLSearchParams,
-      AbortController,
-      setTimeout,
-      clearTimeout,
-      Date,
-      Number,
-      String,
-      Boolean,
-      JSON,
-      Math,
-      Array,
-      Object,
-      Promise,
-      api: apiHandler,
-      closeActionMenu: () => {},
-      stopPolling: () => {},
-      teardownShelfObserver: () => {},
-      closeConfirmModal: () => {},
-      bumpCoverVersion: () => {},
-      loadCoverVersion: () => {},
-      resetDisplayPrefs: () => {},
-      updateFooterVersion: () => {},
-      renderShell: () => {},
-      navigate: () => { counts.navigates += 1; },
-      safeRedirectTarget: (v) => v,
-      renderLogin: () => { counts.loginRenders += 1; },
-      renderSetup: () => {},
-      renderHome: async () => {},
-      console,
-    });
-    const routeSlice = extractSlice('  async function route(', '  route();\n})();');
-    vm.runInContext(`var routeSeq = 0;\n${routeSlice}`, rCtx);
-    return { rCtx, rApp, rBtn, counts };
-  };
-
-  // Cold-start route hanging on /series/s1 shows retry card without bouncing to /setup or /login
-  const coldHang = makeRouteHarness({ pathname: '/series/s1', apiHandler: () => new Promise(() => {}) });
-  await coldHang.rCtx.route();
-  assert.equal(coldHang.rCtx.location.pathname, '/series/s1');
-  assert.equal(coldHang.counts.loginRenders, 0);
-  assert.equal(coldHang.rApp.style.visibility, '');
-  assert.match(coldHang.rApp.innerHTML, /id="btn-bfcache-retry"/);
-  assert.match(coldHang.rApp.innerHTML, /连接超时/);
-
-  // recoverUnauthorized -> /login with claimed:true & hanging auth/status falls through to login box
-  const recoveredTimeout = makeRouteHarness({
-    pathname: '/login',
-    auth: { claimed: true, authenticated: false, recoveredUnauthorized: true },
-    apiHandler: () => new Promise(() => {}),
-  });
-  await recoveredTimeout.rCtx.route();
-  assert.equal(recoveredTimeout.counts.loginRenders, 1, 'recoverUnauthorized->/login never traps user behind blank screen on timeout');
-
-  // 3. Login form submission aborts on timeout, shows error toast and re-enables submit button
-  const loginFormSlice = extractSlice('  function renderLogin(', '  // --- Home View (/) ---');
-  const loginToasts = [];
-  const loginBtn = { disabled: false };
-  const loginForm = { onsubmit: null };
-  const loginNav = [];
-  const lCtx = vm.createContext({
-    state: { theme: 'light', themeMode: 'light', auth: { claimed: true, authenticated: false }, authTimeoutMs: 25 },
-    document: {
-      title: '',
-      getElementById: (id) => {
-        if (id === 'app') return createAppStub();
-        if (id === 'login-theme-btn') return {};
-        if (id === 'login-user') return { value: 'alice' };
-        if (id === 'login-pass') return { value: 'password123' };
-        if (id === 'login-submit') return loginBtn;
-        if (id === 'login-form') return loginForm;
-        return null;
-      },
-    },
-    location: { search: '' },
-    URLSearchParams,
-    AbortController,
-    setTimeout,
-    clearTimeout,
-    esc: (v) => String(v ?? ''),
-    brandIconURL: () => '',
-    themeButtonTitle: () => '',
-    themeButtonLabel: () => '',
-    isAndroidClient: () => false,
-    androidSettingsLink: () => '',
-    focusIfDesktop: () => {},
-    bumpCoverVersion: () => {},
-    resetDisplayPrefs: () => {},
-    safeRedirectTarget: (v) => v,
-    navigate: (u) => loginNav.push(u),
-    toast: (msg, type) => loginToasts.push({ msg, type }),
-    api: () => new Promise(() => {}),
-    Date,
-    Number,
-    String,
-    Boolean,
-    Object,
-    Array,
-    Promise,
-    console,
-  });
-  vm.runInContext(`
-    ${extractSlice('  function resolveAuthTimeoutMs(', '  function isAdminAuth(')}
-    ${loginFormSlice}
-  `, lCtx);
-  lCtx.renderLogin();
-  await loginForm.onsubmit({ preventDefault: () => {} });
-  assert.equal(loginBtn.disabled, false);
-  assert.ok(loginToasts.some((t) => t.type === 'error' && /超时/.test(t.msg)));
-  assert.equal(loginNav.length, 0);
 });
 
-test('P3A main site merges per-user localStorage pending progress, replays idempotently after grace period, and clears on reset', async () => {
-  const localMap = new Map();
-  const sessionMap = new Map();
-  const timers = [];
-  const apiCalls = [];
-  let apiResponder = async () => ({});
-  const pendingBookBadge = {
-    attrs: { 'data-pending-sync-book': 'b1' },
-    removed: false,
-    getAttribute(n) { return this.attrs[n] || null; },
-    remove() { this.removed = true; },
-  };
-  const pendingSeriesBadge = {
-    attrs: { 'data-pending-sync-series': 's1' },
-    removed: false,
-    getAttribute(n) { return this.attrs[n] || null; },
-    remove() { this.removed = true; },
-  };
-  const writerId = '0123456789abcdef0123456789abcdef';
-
-  const ctx = vm.createContext({
-    document: {
-      visibilityState: 'visible',
-      title: 'MangaAlpha',
-      querySelectorAll: (sel) => {
-        if (sel === '[data-pending-sync-book]') return pendingBookBadge.removed ? [] : [pendingBookBadge];
-        if (sel === '[data-pending-sync-series]') return pendingSeriesBadge.removed ? [] : [pendingSeriesBadge];
-        return [];
-      },
-      querySelector: () => null,
-      getElementById: () => null,
-      addEventListener: () => {},
+test('bfcache pageshow stays visible when a 401 recovery reroutes during the silent refresh', async (t) => {
+  let failDetail401 = false;
+  let authResponse = { ...DEFAULT_AUTH, userId: 'u1', showNsfw: false };
+  const h = await bootWithPrefs(t, {
+    url: '/series/s1',
+    auth: { userId: 'u1', showNsfw: false },
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/auth/status') return authResponse;
+      if (req.pathname === '/admin/api/series/s1/detail') {
+        if (failDetail401) {
+          authResponse = { claimed: true, authenticated: false, userId: '' };
+          return mockResponse(401, { error: 'UNAUTHORIZED' });
+        }
+        return makeSeriesDetail('s1', { name: '作品 S1' });
+      }
+      return undefined;
     },
-    window: { scrollX: 0, scrollY: 0, scrollTo: () => {}, addEventListener: () => {} },
-    navigator: { onLine: true },
-    location: { pathname: '/', search: '', origin: 'http://alpha.test' },
-    URLSearchParams,
-    state: {
-      auth: { claimed: true, authenticated: true, userId: 'u1', showNsfw: false },
-      libraries: [{ id: 'lib1', name: 'Lib 1' }],
-      coverVer: 1,
-      seriesDetailReqSeq: 0,
-    },
-    routeSeq: 1,
-    currentUserId: () => (ctx.state.auth.authenticated ? ctx.state.auth.userId : ''),
-    esc: (v) => String(v ?? ''),
-    ...createHtmlHelpers((v) => String(v ?? '')),
-    mergedWorks: () => false,
-    seriesVersionURL: (id) => `/series/${id}`,
-    coverThumbURL: (t, id) => `/${t}/${id}`,
-    librarySourceText: () => 'Lib 1',
-    displayPref: () => 8,
-    isAdminUser: () => false,
-    localStorage: {
-      getItem: (k) => (localMap.has(k) ? localMap.get(k) : null),
-      setItem: (k, v) => localMap.set(k, String(v)),
-      removeItem: (k) => localMap.delete(k),
-    },
-    sessionStorage: {
-      getItem: (k) => (sessionMap.has(k) ? sessionMap.get(k) : null),
-      setItem: (k, v) => sessionMap.set(k, String(v)),
-      removeItem: (k) => sessionMap.delete(k),
-      get length() { return sessionMap.size; },
-      key: (i) => Array.from(sessionMap.keys())[i] ?? null,
-    },
-    api: async (url, opts) => {
-      apiCalls.push({ url, opts });
-      return apiResponder(url, opts);
-    },
-    setTimeout: (fn, ms) => {
-      timers.push({ fn, ms });
-      return timers.length;
-    },
-    clearTimeout: () => {},
-    Date,
-    Number,
-    String,
-    Boolean,
-    JSON,
-    Math,
-    Array,
-    Object,
-    Map,
-    Set,
-    Promise,
-    console,
+    clearBootLogs: true,
   });
 
-  vm.runInContext([
-    extractSlice('  function seriesCardHTML(', '  function posterSkeletonHTML('),
-    extractSlice('  function renderHomeContinueHTML(', '  // --- Libraries Browse View ---'),
-    extractSlice('  function historyTimestampMs(', '  function groupHistoryDays('),
-    extractSlice('  function renderHistoryEntryHTML(', '  let historyRenderSeq = 0;'),
-    extractSlice('  // --- Reader Return Silent Refresh ---', '  // --- Router ---'),
-  ].join('\n'), ctx);
+  failDetail401 = true;
+  dispatchPageshow(h, true);
+  await h.settle();
 
-  // Legacy sessionStorage item migrates into localStorage and preserves JSON writerId format
-  sessionMap.set('fk115_reader_progress_writer_v1:u1', JSON.stringify({ id: writerId, sequence: 3 }));
-  sessionMap.set('fk115_reader_pending_progress_v1:u1:b_legacy', JSON.stringify({
+  const appEl = h.assertNodePresent('#app');
+  assert.equal(h.window.location.pathname, '/login');
+  h.assertNodePresent('#login-form');
+  assert.equal(appEl.style.visibility, '', 'a route takeover must never inherit the bfcache mask');
+  assert.equal(appEl.hasAttribute('inert'), false, 'the login form must stay interactive');
+});
+
+test('bfcache pageshow renders a fail-closed retry UI when auth status cannot be verified', async (t) => {
+  let failAuth = false;
+  const h = await bootWithPrefs(t, {
+    url: '/series/s1',
+    auth: { userId: 'u1', showNsfw: false },
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/auth/status' && failAuth) return Promise.reject(new Error('offline'));
+      if (req.pathname === '/admin/api/series/s1/detail') return makeSeriesDetail('s1', { name: '作品 S1' });
+      return undefined;
+    },
+    clearBootLogs: true,
+  });
+
+  failAuth = true;
+  dispatchPageshow(h, true);
+  await h.settle();
+
+  const appEl = h.assertNodePresent('#app');
+  assert.equal(h.window.location.pathname, '/series/s1', 'retry screen keeps original URL without bouncing to /setup');
+  h.assertNodePresent('.auth-screen');
+  assert.match(appEl.innerHTML, /暂时无法验证登录状态，请检查网络或稍后重试。/);
+  h.assertNodePresent('#btn-bfcache-retry');
+  h.assertNodePresent('a[href="/login"][data-nav]');
+  assert.equal(appEl.style.visibility, '');
+  assert.equal(appEl.hasAttribute('inert'), false);
+  assert.equal(h.document.title, 'MangaAlpha');
+  assert.equal(h.MA.state.auth.authenticated, false);
+  assert.equal(h.MA.state.auth.claimed, true);
+
+  failAuth = false;
+  await h.click('#btn-bfcache-retry');
+  assert.equal(h.MA.state.auth.authenticated, true);
+  assert.ok(h.MA.state.authCheckedAt > 0);
+  assert.match(h.document.title, /作品 S1/);
+});
+
+test('bfcache auth status check aborts and offers a retry after a bounded timeout', async (t) => {
+  let authGate = null;
+  const h = await bootWithPrefs(t, {
+    url: '/series/s1',
+    auth: { userId: 'u1', showNsfw: false },
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/auth/status' && authGate) return authGate.promise;
+      if (req.pathname === '/admin/api/series/s1/detail') return makeSeriesDetail('s1', { name: '作品 S1' });
+      return undefined;
+    },
+    clearBootLogs: true,
+  });
+
+  authGate = createDeferred();
+  dispatchPageshow(h, true);
+  await h.flushMicrotasks();
+  const authReq = h.requests.find((r) => r.pathname === '/admin/api/auth/status');
+  assert.ok(authReq, 'expected /admin/api/auth/status request on pageshow');
+  assert.equal(h.assertNodePresent('#app').style.visibility, 'hidden');
+
+  await h.advanceTime(8000);
+  await h.settle();
+
+  assert.equal(authReq.aborted, true, 'auth status timeout must abort the underlying signal');
+  const appEl = h.assertNodePresent('#app');
+  assert.match(appEl.innerHTML, /登录状态复核超时，请稍后重试。/);
+  h.assertNodePresent('#btn-bfcache-retry');
+  assert.equal(h.document.title, 'MangaAlpha');
+  assert.equal(appEl.style.visibility, '');
+  assert.equal(appEl.hasAttribute('inert'), false);
+  assert.equal(h.MA.state.auth.claimed, true);
+
+  authGate = null;
+  await h.click('#btn-bfcache-retry');
+  assert.match(h.document.title, /作品 S1/);
+});
+
+test('bfcache pageshow never hides a newer route or skips auth for a logged-out page', async (t) => {
+  // 1. Stale bfcache auth resolution after a newer navigation never overwrites or re-hides the new route.
+  let staleBfcacheAuthGate = null;
+  const stale = await bootWithPrefs(t, {
+    url: '/series/s1',
+    auth: { userId: 'u1', showNsfw: false },
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/auth/status' && staleBfcacheAuthGate) {
+        const pending = staleBfcacheAuthGate;
+        staleBfcacheAuthGate = null;
+        return pending.promise;
+      }
+      if (req.pathname === '/admin/api/series/s1/detail') return makeSeriesDetail('s1', { name: '旧作品' });
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      if (req.pathname === '/api/v1/series') return { content: [{ id: 's2', name: '新书架作品' }], totalElements: 1, totalPages: 1 };
+      return undefined;
+    },
+    clearBootLogs: true,
+  });
+
+  const bfcacheAuthDeferred = createDeferred();
+  staleBfcacheAuthGate = bfcacheAuthDeferred;
+  dispatchPageshow(stale, true);
+  await stale.flushMicrotasks();
+  // Newer navigation supersedes the in-flight bfcache recheck.
+  await stale.MA.core.navigate('/libraries');
+  await stale.settle();
+  bfcacheAuthDeferred.resolve({ ...DEFAULT_AUTH, userId: 'u1', showNsfw: false });
+  await stale.settle();
+
+  assert.equal(stale.window.location.pathname, '/libraries');
+  assert.match(stale.assertNodePresent('#library-cards').innerHTML, /新书架作品/);
+  assert.equal(stale.assertNodePresent('#app').style.visibility, '');
+  assert.equal(stale.assertNodePresent('#app').hasAttribute('inert'), false);
+
+  // 2. Logged-out page clears stale DOM and re-runs route() on pageshow.
+  const loggedOut = await bootWithPrefs(t, {
+    url: '/login',
+    auth: null,
+    clearBootLogs: true,
+  });
+  dispatchPageshow(loggedOut, true);
+  await loggedOut.settle();
+  assert.equal(loggedOut.requests.filter((r) => r.pathname === '/admin/api/auth/status').length, 1);
+  loggedOut.assertNodePresent('#login-form');
+});
+
+test('cold-start route consumes a residual reader hint and rechecks pending progress once', async (t) => {
+  let detailCallsPending = 0;
+  const hPending = await bootWithPrefs(t, {
+    url: '/series/s1',
+    auth: { userId: 'u1', showNsfw: false },
+    sessionStorage: {
+      fk115_web_reader_return_v1: JSON.stringify({
+        userId: 'u1',
+        seriesId: 's1',
+        syncPending: true,
+        ts: Date.parse('2026-12-27T04:00:00.000Z'),
+      }),
+    },
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/series/s1/detail') {
+        detailCallsPending += 1;
+        return makeSeriesDetail('s1', { name: '作品 S1' });
+      }
+      return undefined;
+    },
+  });
+
+  assert.equal(hPending.sessionStorage.getItem('fk115_web_reader_return_v1'), null);
+  assert.equal(detailCallsPending, 1);
+
+  await hPending.advanceTime(449);
+  assert.equal(detailCallsPending, 1);
+  await hPending.advanceTime(1);
+  assert.equal(detailCallsPending, 2, 'residual syncPending hint must trigger one 450ms recheck');
+
+  // One-shot only: advancing further must not poll.
+  await hPending.advanceTime(5000);
+  assert.equal(detailCallsPending, 2);
+
+  // Settled hint (syncPending: false) needs no recheck.
+  let detailCallsSettled = 0;
+  const hSettled = await bootWithPrefs(t, {
+    url: '/series/s1',
+    auth: { userId: 'u1', showNsfw: false },
+    sessionStorage: {
+      fk115_web_reader_return_v1: JSON.stringify({
+        userId: 'u1',
+        seriesId: 's1',
+        syncPending: false,
+        ts: Date.parse('2026-12-27T04:00:00.000Z'),
+      }),
+    },
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/series/s1/detail') {
+        detailCallsSettled += 1;
+        return makeSeriesDetail('s1', { name: '作品 S1' });
+      }
+      return undefined;
+    },
+  });
+
+  assert.equal(hSettled.sessionStorage.getItem('fk115_web_reader_return_v1'), null);
+  assert.equal(detailCallsSettled, 1);
+  await hSettled.advanceTime(2000);
+  assert.equal(detailCallsSettled, 1);
+});
+
+test('shelf navigate records the source path so explicit back links can use history.back', async (t) => {
+  const h = await bootWithPrefs(t, {
+    url: '/libraries/lib1',
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      if (req.pathname === '/api/v1/series') return { content: [{ id: 's1', name: 'S1' }], totalElements: 1, totalPages: 1 };
+      if (req.pathname === '/admin/api/series/s1/detail') return makeSeriesDetail('s1');
+      return undefined;
+    },
+  });
+
+  await h.MA.core.navigate('/series/s1');
+  await h.settle();
+  const pushed = h.window.history.pushCalls.at(-1);
+  assert.ok(pushed, 'expected history.pushState call');
+  assert.equal(pushed.url, '/series/s1');
+  assert.equal(pushed.state.fromPath, '/libraries/lib1');
+  assert.equal(h.window.location.pathname, '/series/s1');
+});
+
+test('explicit data-nav-back links reuse history when fromPath matches and navigate otherwise', async (t) => {
+  const h = await bootWithPrefs(t, {
+    url: '/series/S1',
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/series/S1/detail') return makeSeriesDetail('S1');
+      if (req.pathname === '/admin/api/series/S2/detail') return makeSeriesDetail('S2');
+      if (req.pathname === '/admin/api/books/B1/detail') return makeBookDetail('B1', 'S1');
+      return undefined;
+    },
+  });
+
+  // Navigate S1 -> B1 so history.length === 2 and state.fromPath === '/series/S1'.
+  await h.MA.core.navigate('/book/B1');
+  await h.settle();
+  assert.equal(h.window.history.length, 2);
+  assert.equal(h.window.history.state.fromPath, '/series/S1');
+
+  let backCalls = 0;
+  const origBack = h.window.history.back.bind(h.window.history);
+  h.window.history.back = () => {
+    backCalls += 1;
+    origBack();
+  };
+
+  // Matching fromPath uses history.back() instead of pushing a new entry.
+  const backLink = h.document.createElement('a');
+  backLink.setAttribute('href', '/series/S1');
+  backLink.setAttribute('data-nav', '');
+  backLink.setAttribute('data-nav-back', '');
+  h.assertNodePresent('#page-content').appendChild(backLink);
+  const pushCountBefore = h.window.history.pushCalls.length;
+  await h.click(backLink);
+  assert.equal(backCalls, 1);
+  assert.equal(h.window.history.pushCalls.length, pushCountBefore);
+  assert.equal(h.window.location.pathname, '/series/S1');
+  assert.equal(h.window.history.length, 1);
+
+  // Mismatched href navigates normally via pushState instead of history.back().
+  await h.MA.core.navigate('/book/B1');
+  await h.settle();
+  const mismatchLink = h.document.createElement('a');
+  mismatchLink.setAttribute('href', '/series/S2');
+  mismatchLink.setAttribute('data-nav', '');
+  mismatchLink.setAttribute('data-nav-back', '');
+  h.assertNodePresent('#page-content').appendChild(mismatchLink);
+  const pushBeforeMismatch = h.window.history.pushCalls.length;
+  await h.click(mismatchLink);
+  assert.equal(backCalls, 1, 'mismatched back target must not call history.back()');
+  assert.equal(h.window.history.pushCalls.length, pushBeforeMismatch + 1);
+  assert.equal(h.window.location.pathname, '/series/S2');
+
+  // Direct cold entry (history.length === 1) navigates instead of calling history.back().
+  const cold = await bootWithPrefs(t, {
+    url: '/book/B1',
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/books/B1/detail') return makeBookDetail('B1', 'S1');
+      if (req.pathname === '/admin/api/series/S1/detail') return makeSeriesDetail('S1');
+      return undefined;
+    },
+  });
+  cold.window.history.replaceState({ fromPath: '/series/S1' }, '', '/book/B1');
+  assert.equal(cold.window.history.length, 1);
+  let coldBackCalls = 0;
+  cold.window.history.back = () => { coldBackCalls += 1; };
+  const coldLink = cold.document.createElement('a');
+  coldLink.setAttribute('href', '/series/S1');
+  coldLink.setAttribute('data-nav', '');
+  coldLink.setAttribute('data-nav-back', '');
+  cold.assertNodePresent('#page-content').appendChild(coldLink);
+  await cold.click(coldLink);
+  assert.equal(coldBackCalls, 0);
+  assert.equal(cold.window.location.pathname, '/series/S1');
+});
+
+test('reader return silently refreshes readlist and history views without resetting scroll', async (t) => {
+  const h = await bootWithPrefs(t, {
+    url: '/readlists/rl1',
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/readlists/rl1') return { id: 'rl1', name: '我的阅读列表', ordered: false };
+      if (req.pathname === '/api/v1/readlists/rl1/books') {
+        return { content: [{ id: 'b1', seriesId: 's1', libraryId: 'lib1', name: 'Vol 1', media: { pagesCount: 20 }, readProgress: { page: 8, completed: false } }] };
+      }
+      if (req.pathname === '/admin/api/bookshelf/history') {
+        return { content: [makeHistoryGroup('s1', 'b1')], totalBooks: 1, totalElements: 1, totalPages: 1 };
+      }
+      return undefined;
+    },
+    clearBootLogs: true,
+  });
+
+  h.window.scrollX = 4;
+  h.window.scrollY = 180;
+  await h.window.__mangaalphaOnReaderReturn({ seriesId: 's1' });
+  await h.settle();
+  assert.ok(h.requests.some((r) => r.pathname === '/api/v1/readlists/rl1'));
+  assert.ok(h.requests.some((r) => r.pathname === '/api/v1/readlists/rl1/books'));
+  assert.equal(h.window.scrollY, 180);
+  assert.equal(h.window.scrollX, 4);
+
+  await h.navigateTo('/history');
+  h.clearLogs();
+  h.window.scrollX = 0;
+  h.window.scrollY = 240;
+  await h.window.__mangaalphaOnReaderReturn({ seriesId: 's1' });
+  await h.settle();
+  assert.ok(h.requests.some((r) => r.pathname === '/admin/api/bookshelf/history'));
+  assert.equal(h.window.scrollY, 240);
+});
+
+test('normal reader return keeps transient refresh failures non-disruptive', async (t) => {
+  const cases = [
+    { url: '/series/s1', failPath: '/admin/api/series/s1/detail', marker: '作品 S1' },
+    { url: '/books/b1', failPath: '/admin/api/books/b1/detail', marker: 'Vol b1' },
+    { url: '/readlists/rl1', failPath: '/api/v1/readlists/rl1', marker: '列表 RL1' },
+    { url: '/history', failPath: '/admin/api/bookshelf/history', marker: '系列 s1' },
+  ];
+
+  for (const sc of cases) {
+    let failNow = false;
+    const h = await bootWithPrefs(t, {
+      url: sc.url,
+      onApi: (req) => {
+        if (failNow && req.pathname === sc.failPath) return mockResponse(503, { message: 'service unavailable' });
+        if (req.pathname === '/admin/api/series/s1/detail') return makeSeriesDetail('s1', { name: '作品 S1' });
+        if (req.pathname === '/admin/api/books/b1/detail') return makeBookDetail('b1', 's1', { name: 'Vol b1' });
+        if (req.pathname === '/api/v1/readlists/rl1') return { id: 'rl1', name: '列表 RL1', ordered: false };
+        if (req.pathname === '/api/v1/readlists/rl1/books') return { content: [] };
+        if (req.pathname === '/admin/api/bookshelf/history') {
+          return { content: [makeHistoryGroup('s1', 'b1', { seriesTitle: '系列 s1' })], totalBooks: 1, totalElements: 1, totalPages: 1 };
+        }
+        return undefined;
+      },
+      clearBootLogs: true,
+    });
+
+    assert.match(h.assertNodePresent('#page-content').textContent, new RegExp(sc.marker), sc.url);
+    failNow = true;
+    await h.window.__mangaalphaOnReaderReturn({ seriesId: 's1' });
+    await h.settle();
+
+    assert.match(h.assertNodePresent('#page-content').textContent, new RegExp(sc.marker), `${sc.url}: existing content must remain intact`);
+    h.assertNodeAbsent('#btn-bfcache-retry');
+    assert.equal(h.toastHistory.length, 0, `${sc.url}: transient reader return must not show error toasts`);
+  }
+});
+
+test('bfcache reader return surfaces revoked access across all 7 protected surfaces, scrubs DOM & title, and handles library changes', async (t) => {
+  const revokedCases = [
+    { url: '/series/s1', revokePath: '/admin/api/series/s1/detail', status: 403, secret: '机密系列S1' },
+    { url: '/books/b1', revokePath: '/admin/api/books/b1/detail', status: 404, secret: '机密单卷B1' },
+    { url: '/readlists/rl1', revokePath: '/api/v1/readlists/rl1', status: 403, secret: '机密列表RL1' },
+    { url: '/history', revokePath: '/admin/api/bookshelf/history', status: 403, secret: '机密历史S1' },
+    { url: '/libraries/lib1', revokePath: '/api/v1/libraries', status: 403, secret: '机密书库作品' },
+    { url: '/collections/c1', revokePath: '/api/v1/collections/c1/series', status: 404, secret: '机密收藏夹C1' },
+    { url: '/', revokePath: '/api/v1/libraries', status: 403, secret: '机密首页作品' },
+  ];
+
+  for (const sc of revokedCases) {
+    let revoked = false;
+    const h = await bootWithPrefs(t, {
+      url: sc.url,
+      onApi: (req) => {
+        if (revoked && req.pathname === sc.revokePath) {
+          return mockResponse(sc.status, { error: sc.status === 404 ? 'NOT_FOUND' : 'FORBIDDEN', message: 'access revoked' });
+        }
+        if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+        if (req.pathname === '/api/v1/series') {
+          if (revoked) return mockResponse(sc.status, { error: sc.status === 404 ? 'NOT_FOUND' : 'FORBIDDEN', message: 'access revoked' });
+          return { content: [{ id: 's1', libraryId: 'lib1', name: sc.secret }], totalElements: 1, totalPages: 1 };
+        }
+        if (req.pathname === '/admin/api/bookshelf/continue-reading') return { content: [] };
+        if (req.pathname === '/admin/api/series/s1/detail') return makeSeriesDetail('s1', { name: sc.secret });
+        if (req.pathname === '/admin/api/books/b1/detail') return makeBookDetail('b1', 's1', { name: sc.secret });
+        if (req.pathname === '/api/v1/collections/c1') return { id: 'c1', name: sc.secret, ordered: false };
+        if (req.pathname === '/api/v1/collections/c1/series') {
+          return { content: [{ id: 's1', libraryId: 'lib1', name: sc.secret }] };
+        }
+        if (req.pathname === '/api/v1/readlists/rl1') return { id: 'rl1', name: sc.secret, ordered: false };
+        if (req.pathname === '/api/v1/readlists/rl1/books') return { content: [] };
+        if (req.pathname === '/admin/api/bookshelf/history') {
+          return { content: [makeHistoryGroup('s1', 'b1', { seriesTitle: sc.secret })], totalBooks: 1, totalElements: 1, totalPages: 1 };
+        }
+        return undefined;
+      },
+      clearBootLogs: true,
+    });
+
+    assert.match(h.assertNodePresent('#page-content').textContent, new RegExp(sc.secret), sc.url);
+    revoked = true;
+    dispatchPageshow(h, true);
+    await h.settle();
+
+    const appEl = h.assertNodePresent('#app');
+    assert.equal(appEl.textContent.includes(sc.secret), false, `${sc.url}: revoked secret must be scrubbed from DOM`);
+    assert.equal(h.document.title.includes(sc.secret), false, `${sc.url}: revoked secret must be scrubbed from title`);
+    assert.equal(appEl.style.visibility, '', sc.url);
+    assert.equal(appEl.hasAttribute('inert'), false, sc.url);
+  }
+
+  // Home bfcache return re-renders when visible library set changes.
+  let homeLibs = [{ id: 'lib1', name: '主库 1', providerType: '115' }];
+  const hHome = await bootWithPrefs(t, {
+    url: '/',
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return homeLibs;
+      if (req.pathname === '/api/v1/series') {
+        const lib = homeLibs[0];
+        return { content: [{ id: 's1', libraryId: lib.id, name: `作品-${lib.id}` }], totalElements: 1, totalPages: 1 };
+      }
+      if (req.pathname === '/admin/api/bookshelf/continue-reading') return { content: [] };
+      return undefined;
+    },
+    clearBootLogs: true,
+  });
+  assert.match(hHome.assertNodePresent('#home-updated').textContent, /主库 1/);
+  homeLibs = [{ id: 'lib2', name: '新书库 2', providerType: '115' }];
+  dispatchPageshow(hHome, true);
+  await hHome.settle();
+  assert.match(hHome.assertNodePresent('#home-updated').textContent, /新书库 2/);
+
+  // Vanished library on /libraries/lib1 clears stale shelf and reroutes without rendering lib1.
+  let libList = [{ id: 'lib1', name: '主库 1', providerType: '115' }];
+  const hLib = await bootWithPrefs(t, {
+    url: '/libraries/lib1',
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return libList;
+      if (req.pathname === '/api/v1/series') {
+        if (libList.every((l) => l.id !== 'lib1')) return { content: [], totalElements: 0, totalPages: 0 };
+        return { content: [{ id: 's1', libraryId: 'lib1', name: '已撤权书库作品' }], totalElements: 1, totalPages: 1 };
+      }
+      return undefined;
+    },
+    clearBootLogs: true,
+  });
+  assert.match(hLib.assertNodePresent('#library-cards').textContent, /已撤权书库作品/);
+  libList = [{ id: 'lib2', name: '仅剩书库 2', providerType: '115' }];
+  dispatchPageshow(hLib, true);
+  await hLib.settle();
+  assert.equal(hLib.assertNodePresent('#app').textContent.includes('已撤权书库作品'), false);
+});
+
+test('bfcache visibility recheck fails closed on 5xx or network errors across protected surfaces', async (t) => {
+  const cases = [
+    { url: '/series/s1', failPath: '/admin/api/series/s1/detail', mode: 503, secret: '机密系列' },
+    { url: '/books/b1', failPath: '/admin/api/books/b1/detail', mode: 503, secret: '机密单卷' },
+    { url: '/readlists/rl1', failPath: '/api/v1/readlists/rl1', mode: 503, secret: '机密列表' },
+    { url: '/history', failPath: '/admin/api/bookshelf/history', mode: 'net', secret: '机密历史' },
+    { url: '/libraries/lib1', failPath: '/api/v1/libraries', mode: 503, secret: '机密书库' },
+    { url: '/collections/c1', failPath: '/api/v1/collections/c1/series', mode: 'net', secret: '机密收藏' },
+    { url: '/', failPath: '/api/v1/libraries', mode: 503, secret: '机密首页' },
+  ];
+
+  for (const sc of cases) {
+    let failing = false;
+    let callsAfterFail = 0;
+    const h = await bootWithPrefs(t, {
+      url: sc.url,
+      onApi: (req) => {
+        if (failing && req.pathname === sc.failPath) {
+          callsAfterFail += 1;
+          return sc.mode === 'net'
+            ? Promise.reject(new TypeError('network down'))
+            : mockResponse(503, { message: 'service unavailable' });
+        }
+        if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+        if (req.pathname === '/api/v1/series') {
+          return { content: [{ id: 's1', libraryId: 'lib1', name: sc.secret }], totalElements: 1, totalPages: 1 };
+        }
+        if (req.pathname === '/admin/api/bookshelf/continue-reading') return { content: [] };
+        if (req.pathname === '/admin/api/series/s1/detail') return makeSeriesDetail('s1', { name: sc.secret });
+        if (req.pathname === '/admin/api/books/b1/detail') return makeBookDetail('b1', 's1', { name: sc.secret });
+        if (req.pathname === '/api/v1/collections/c1') return { id: 'c1', name: sc.secret, ordered: false };
+        if (req.pathname === '/api/v1/collections/c1/series') return { content: [{ id: 's1', libraryId: 'lib1', name: sc.secret }] };
+        if (req.pathname === '/api/v1/readlists/rl1') return { id: 'rl1', name: sc.secret, ordered: false };
+        if (req.pathname === '/api/v1/readlists/rl1/books') return { content: [] };
+        if (req.pathname === '/admin/api/bookshelf/history') {
+          return { content: [makeHistoryGroup('s1', 'b1', { seriesTitle: sc.secret })], totalBooks: 1, totalElements: 1, totalPages: 1 };
+        }
+        return undefined;
+      },
+      clearBootLogs: true,
+    });
+
+    h.sessionStorage.setItem('fk115_web_reader_return_v1', JSON.stringify({
+      userId: 'u1', seriesId: 's1', syncPending: true, ts: h.nowMs,
+    }));
+    failing = true;
+    dispatchPageshow(h, true);
+    await h.settle();
+
+    const appEl = h.assertNodePresent('#app');
+    assert.equal(appEl.textContent.includes(sc.secret), false, sc.url);
+    assert.match(appEl.innerHTML, /暂时无法验证当前页面的最新内容与访问权限/, sc.url);
+    h.assertNodePresent('#btn-bfcache-retry');
+    h.assertNodePresent('a[href="/"][data-nav]');
+    assert.equal(h.document.title, 'MangaAlpha', `${sc.url}: must scrub revoked title`);
+    assert.equal(appEl.style.visibility, '', sc.url);
+    assert.equal(appEl.hasAttribute('inert'), false, sc.url);
+
+    // No sync recheck timer may fire over the fail-closed error screen.
+    const failCountSnapshot = callsAfterFail;
+    await h.advanceTime(1000);
+    assert.equal(callsAfterFail, failCountSnapshot, `${sc.url}: no progress recheck may run over fail-closed screen`);
+
+    // Clicking retry re-renders the current URL cleanly once backend recovers.
+    failing = false;
+    await h.click('#btn-bfcache-retry');
+    assert.match(h.assertNodePresent('#page-content').textContent, new RegExp(sc.secret), `${sc.url}: retry recovers page`);
+  }
+});
+
+test('reader return performs one bounded recheck when progress was still syncing and cancels when route, user or visibility moved on', async (t) => {
+  // 1. Performs exactly one recheck at 450ms.
+  const h = await bootWithPrefs(t, {
+    url: '/history',
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/bookshelf/history') {
+        return { content: [makeHistoryGroup('s1', 'b1')], totalBooks: 1, totalElements: 1, totalPages: 1 };
+      }
+      return undefined;
+    },
+    clearBootLogs: true,
+  });
+
+  await h.window.__mangaalphaOnReaderReturn({ seriesId: 's1', syncPending: true });
+  await h.settle();
+  assert.equal(h.requests.filter((r) => r.pathname === '/admin/api/bookshelf/history').length, 1);
+
+  await h.advanceTime(449);
+  assert.equal(h.requests.filter((r) => r.pathname === '/admin/api/bookshelf/history').length, 1);
+  await h.advanceTime(1);
+  assert.equal(h.requests.filter((r) => r.pathname === '/admin/api/bookshelf/history').length, 2);
+  await h.advanceTime(3000);
+  assert.equal(h.requests.filter((r) => r.pathname === '/admin/api/bookshelf/history').length, 2, 'one-shot only, never a polling loop');
+
+  // 2. Cancels when route moved on before 450ms.
+  h.clearLogs();
+  await h.window.__mangaalphaOnReaderReturn({ seriesId: 's1', syncPending: true });
+  await h.settle();
+  assert.equal(h.requests.filter((r) => r.pathname === '/admin/api/bookshelf/history').length, 1);
+  await h.navigateTo('/libraries');
+  await h.advanceTime(1000);
+  assert.equal(h.requests.filter((r) => r.pathname === '/admin/api/bookshelf/history').length, 1);
+
+  // 3. Cancels when tab is hidden before 450ms.
+  await h.navigateTo('/history');
+  h.clearLogs();
+  h.document.visibilityState = 'hidden';
+  h.document.hidden = true;
+  await h.window.__mangaalphaOnReaderReturn({ seriesId: 's1', syncPending: true });
+  await h.settle();
+  assert.equal(h.requests.filter((r) => r.pathname === '/admin/api/bookshelf/history').length, 1);
+  await h.advanceTime(1000);
+  assert.equal(h.requests.filter((r) => r.pathname === '/admin/api/bookshelf/history').length, 1, 'background tabs do not recheck');
+
+  // 4. Cancels when user switches before 450ms.
+  h.document.visibilityState = 'visible';
+  h.document.hidden = false;
+  h.clearLogs();
+  await h.window.__mangaalphaOnReaderReturn({ seriesId: 's1', syncPending: true });
+  await h.settle();
+  assert.equal(h.requests.filter((r) => r.pathname === '/admin/api/bookshelf/history').length, 1);
+  h.MA.state.auth.userId = 'u2';
+  await h.advanceTime(1000);
+  assert.equal(h.requests.filter((r) => r.pathname === '/admin/api/bookshelf/history').length, 1);
+});
+
+test('silent history refresh keeps loaded pages, expanded groups and scroll', async (t) => {
+  const h = await bootWithPrefs(t, {
+    url: '/history',
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/bookshelf/history') {
+        const p = Number(req.searchParams.get('page'));
+        const content = p === 0
+          ? [makeHistoryGroup('s0', 'b0', {
+              groupKey: 'g1',
+              dayKey: '2026-12-27',
+              others: [
+                { id: 'b0_2', seriesId: 's0', libraryId: 'lib1', name: 'Vol 2', media: { pagesCount: 20 }, readProgress: { page: 5, completed: false, readDate: '2026-12-27T02:00:00Z' } },
+                { id: 'b0_3', seriesId: 's0', libraryId: 'lib1', name: 'Vol 3', media: { pagesCount: 20 }, readProgress: { page: 20, completed: true, readDate: '2026-12-27T01:00:00Z' } },
+              ],
+            })]
+          : [makeHistoryGroup(`s${p}`, `b${p}`, { dayKey: `2026-12-2${7 - p}` })];
+        return { content, totalBooks: 5, totalElements: 5, totalPages: 3 };
+      }
+      return undefined;
+    },
+  });
+
+  // Load pages 1 and 2 via real "加载更多历史" button clicks -> 3 pages loaded.
+  await h.click('#btn-history-more');
+  await h.click('#btn-history-more');
+  assert.equal(h.MA.state.historyView.pages, 3);
+
+  // Expand group g1.
+  const toggleBefore = h.assertNodePresent('button[data-hist-toggle="2026-12-27::g1"]');
+  await h.click(toggleBefore);
+  assert.equal(toggleBefore.getAttribute('aria-expanded'), 'true');
+  assert.equal(h.assertNodePresent('[data-hist-children="2026-12-27::g1"]').hidden, false);
+
+  h.clearLogs();
+  h.window.scrollX = 0;
+  h.window.scrollY = 240;
+  await h.MA.shelf.renderHistory({ silent: true });
+  await h.settle();
+
+  const histReqs = h.requests.filter((r) => r.pathname === '/admin/api/bookshelf/history');
+  assert.deepEqual(histReqs.map((r) => Number(r.searchParams.get('page'))), [0, 1, 2]);
+  assert.equal(h.MA.state.historyView.pages, 3);
+  const toggleAfter = h.assertNodePresent('button[data-hist-toggle="2026-12-27::g1"]');
+  assert.equal(toggleAfter.getAttribute('aria-expanded'), 'true');
+  assert.match(toggleAfter.textContent, /▾ 收起当天其余 2 卷/);
+  assert.equal(h.assertNodePresent('[data-hist-children="2026-12-27::g1"]').hidden, false);
+  assert.equal(h.window.scrollY, 240);
+  assert.deepEqual(h.scrollCalls.at(-1), { left: 0, top: 240 });
+});
+
+test('silent history refresh never truncates more than ten loaded pages', async (t) => {
+  const h = await bootWithPrefs(t, {
+    url: '/history',
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/bookshelf/history') {
+        const p = Number(req.searchParams.get('page'));
+        return {
+          content: [makeHistoryGroup(`s${p}`, `b${p}`, { dayKey: `2026-12-${String(27 - p).padStart(2, '0')}` })],
+          totalBooks: 12,
+          totalElements: 12,
+          totalPages: 12,
+        };
+      }
+      return undefined;
+    },
+  });
+
+  for (let i = 1; i < 12; i += 1) {
+    await h.click('#btn-history-more');
+  }
+  assert.equal(h.MA.state.historyView.pages, 12);
+
+  h.clearLogs();
+  await h.MA.shelf.renderHistory({ silent: true });
+  await h.settle();
+
+  const pages = h.requests
+    .filter((r) => r.pathname === '/admin/api/bookshelf/history')
+    .map((r) => Number(r.searchParams.get('page')));
+  assert.equal(pages.length, 12, 'all twelve loaded pages must be refreshed');
+  assert.equal(pages[11], 11);
+  assert.equal(h.MA.state.historyView.pages, 12);
+});
+
+test('a stale readlist render cannot overwrite a newer navigation', async (t) => {
+  const staleGate = createDeferred();
+  const h = createWithPrefs(t, {
+    url: '/readlists/rl1',
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/readlists/rl1') return staleGate.promise;
+      if (req.pathname === '/api/v1/readlists/rl1/books') return { content: [] };
+      if (req.pathname === '/api/v1/readlists/rl2') return { id: 'rl2', name: 'New List RL2', ordered: false };
+      if (req.pathname === '/api/v1/readlists/rl2/books') return { content: [] };
+      return undefined;
+    },
+  });
+
+  await h.flushMicrotasks();
+  await h.MA.core.navigate('/readlists/rl2');
+  await h.settle();
+  assert.match(h.assertNodePresent('#page-content').textContent, /New List RL2/);
+
+  staleGate.resolve({ id: 'rl1', name: 'Stale List RL1', ordered: false });
+  await h.settle();
+  assert.match(h.assertNodePresent('#page-content').textContent, /New List RL2/);
+  assert.equal(h.assertNodePresent('#page-content').textContent.includes('Stale List RL1'), false);
+});
+
+test('home bfcache return clears DOM and reroutes when target series access is revoked', async (t) => {
+  let s1Revoked = false;
+  const h = await bootWithPrefs(t, {
+    url: '/',
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      if (req.pathname === '/api/v1/series') {
+        return s1Revoked
+          ? { content: [], totalElements: 0, totalPages: 0 }
+          : { content: [{ id: 's1', libraryId: 'lib1', name: 'Revoked Home Series' }], totalElements: 1, totalPages: 1 };
+      }
+      if (req.pathname === '/admin/api/bookshelf/continue-reading') return { content: [] };
+      if (req.pathname === '/api/v1/series/s1') {
+        return mockResponse(403, { error: 'FORBIDDEN', message: 'revoked' });
+      }
+      return undefined;
+    },
+    clearBootLogs: true,
+  });
+
+  assert.match(h.assertNodePresent('#home-updated').textContent, /Revoked Home Series/);
+  h.sessionStorage.setItem('fk115_web_reader_return_v1', JSON.stringify({
+    userId: 'u1', seriesId: 's1', ts: h.nowMs,
+  }));
+  s1Revoked = true;
+  dispatchPageshow(h, true);
+  await h.settle();
+
+  assert.equal(h.assertNodePresent('#app').textContent.includes('Revoked Home Series'), false);
+});
+
+test('collection bfcache return rerenders when partial library revocation hides rendered cards', async (t) => {
+  let visibleSeries = [
+    { id: 's1', libraryId: 'lib1', name: 'Still Visible' },
+    { id: 's2', libraryId: 'lib2', name: 'Revoked Card' },
+  ];
+  const h = await bootWithPrefs(t, {
+    url: '/collections/c1',
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      if (req.pathname === '/api/v1/collections/c1') return { id: 'c1', name: '收藏夹 1', ordered: false };
+      if (req.pathname === '/api/v1/collections/c1/series') return { content: visibleSeries };
+      return undefined;
+    },
+    clearBootLogs: true,
+  });
+
+  assert.equal(h.document.querySelectorAll('[data-series-id]').length, 2);
+  h.window.scrollX = 3;
+  h.window.scrollY = 40;
+
+  visibleSeries = [{ id: 's1', libraryId: 'lib1', name: 'Still Visible' }];
+  dispatchPageshow(h, true);
+  await h.settle();
+
+  assert.deepEqual(
+    h.document.querySelectorAll('[data-series-id]').map((el) => el.getAttribute('data-series-id')),
+    ['s1'],
+  );
+  assert.equal(h.window.scrollX, 3);
+  assert.equal(h.window.scrollY, 40);
+});
+
+test('P1A bfcache handles 401/403 redirect, non-2xx fail-closed (409/429/500/502/TypeError), downgrade, uncovered routes, and non-mismatch 409', async (t) => {
+  // 1. 401 / 403 on auth status clears DOM and redirects to /login?redirect=...
+  for (const statusCode of [401, 403]) {
+    let deny = false;
+    const h = await bootWithPrefs(t, {
+      url: '/series/s1?v=2',
+      auth: { userId: 'u1', isAdmin: false, allowNsfw: false, showNsfw: false },
+      onApi: (req) => {
+        if (req.pathname === '/admin/api/auth/status' && deny) {
+          return mockResponse(statusCode, { error: 'DENIED', message: 'denied' });
+        }
+        if (req.pathname === '/admin/api/series/s1/detail') return makeSeriesDetail('s1', { name: '敏感作品' });
+        return undefined;
+      },
+      clearBootLogs: true,
+    });
+    deny = true;
+    dispatchPageshow(h, true);
+    await h.settle();
+    assert.equal(h.MA.state.auth.authenticated, false);
+    assert.equal(h.window.location.pathname + h.window.location.search, '/login?redirect=%2Fseries%2Fs1%3Fv%3D2');
+    assert.equal(h.assertNodePresent('#app').textContent.includes('敏感作品'), false);
+  }
+
+  // 2. Non-2xx (409/429/500/502) and network TypeError fail closed: keep URL, unmask & render retry UI.
+  for (const spec of [
+    mockResponse(409, { message: 'conflict' }),
+    mockResponse(429, { message: 'rate limit' }),
+    mockResponse(500, { message: 'server error' }),
+    mockResponse(502, { message: 'bad gateway' }),
+    'type-error',
+  ]) {
+    let fail = false;
+    const h = await bootWithPrefs(t, {
+      url: '/series/s1',
+      auth: { userId: 'u1', isAdmin: false, allowNsfw: false, showNsfw: false },
+      onApi: (req) => {
+        if (req.pathname === '/admin/api/auth/status' && fail) {
+          return spec === 'type-error' ? Promise.reject(new TypeError('Failed to fetch')) : spec;
+        }
+        if (req.pathname === '/admin/api/series/s1/detail') return makeSeriesDetail('s1', { name: '敏感作品' });
+        return undefined;
+      },
+      clearBootLogs: true,
+    });
+    fail = true;
+    dispatchPageshow(h, true);
+    await h.settle();
+
+    const appEl = h.assertNodePresent('#app');
+    assert.equal(h.window.location.pathname, '/series/s1', 'transient errors must preserve original URL');
+    assert.equal(appEl.style.visibility, '');
+    assert.equal(appEl.hasAttribute('inert'), false);
+    assert.equal(h.document.title, 'MangaAlpha');
+    assert.equal(appEl.textContent.includes('敏感作品'), false);
+    h.assertNodePresent('#btn-bfcache-retry');
+    h.assertNodePresent('a[href="/"][data-nav]');
+  }
+
+  // 3. Permission downgrade (isAdmin true->false, allowNsfw true->false) bumps coverVer and reruns full route().
+  for (const downgrade of [
+    { from: { isAdmin: true, allowNsfw: true, showNsfw: true }, to: { isAdmin: false, role: 'user', allowNsfw: true, showNsfw: true } },
+    { from: { isAdmin: false, role: 'user', allowNsfw: true, showNsfw: true }, to: { isAdmin: false, role: 'user', allowNsfw: false, showNsfw: true } },
+  ]) {
+    let nextAuth = null;
+    const h = await bootWithPrefs(t, {
+      url: '/series/s1',
+      auth: { userId: 'u1', ...downgrade.from },
+      onApi: (req) => {
+        if (req.pathname === '/admin/api/auth/status' && nextAuth) return nextAuth;
+        if (req.pathname === '/admin/api/series/s1/detail') return makeSeriesDetail('s1', { name: '作品 S1' });
+        return undefined;
+      },
+      clearBootLogs: true,
+    });
+    const prevCoverVer = h.MA.state.coverVer;
+    const prevRouteSeq = h.MA.state.routeSeq;
+    nextAuth = { ...DEFAULT_AUTH, userId: 'u1', ...downgrade.to };
+    dispatchPageshow(h, true);
+    await h.settle();
+    assert.ok(h.MA.state.routeSeq > prevRouteSeq, 'permission downgrade must rerun full route()');
+    assert.ok(h.MA.state.coverVer > prevCoverVer, 'permission downgrade must bump cover version');
+  }
+
+  // 4. Uncovered routes (/admin, /account, /collections, /readlists, /kobo-send) rerun full route() on bfcache.
+  for (const uncovered of ['/admin', '/account', '/collections', '/readlists', '/kobo-send']) {
+    const h = await bootWithPrefs(t, {
+      url: uncovered,
+      auth: { userId: 'u1', isAdmin: true, allowNsfw: false, showNsfw: false },
+      onApi: (req) => {
+        if (req.pathname === '/admin/api/account/profile') return { userId: 'u1', username: 'admin', role: 'admin', isAdmin: true };
+        if (req.pathname === '/admin/api/account/api-keys') return [];
+        if (req.pathname === '/admin/api/kobo/devices') return [];
+        return undefined;
+      },
+      clearBootLogs: true,
+    });
+    const prevRouteSeq = h.MA.state.routeSeq;
+    dispatchPageshow(h, true);
+    await h.settle();
+    assert.ok(h.MA.state.routeSeq > prevRouteSeq, `${uncovered}: uncovered route must rerun full route()`);
+  }
+
+  // 5. Non-USER_CONTEXT_MISMATCH 409 in detail refresh must NOT bypass fail-closed retry UI.
+  let conflictDetail = false;
+  const h409 = await bootWithPrefs(t, {
+    url: '/series/s1',
+    auth: { userId: 'u1', isAdmin: false, allowNsfw: false, showNsfw: false },
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/series/s1/detail') {
+        if (conflictDetail) return mockResponse(409, { code: 'CONFLICT', message: 'stale version' });
+        return makeSeriesDetail('s1', { name: '敏感详情' });
+      }
+      return undefined;
+    },
+    clearBootLogs: true,
+  });
+  conflictDetail = true;
+  dispatchPageshow(h409, true);
+  await h409.settle();
+  assert.match(h409.assertNodePresent('#app').innerHTML, /暂时无法验证当前页面的最新内容与访问权限/);
+  h409.assertNodePresent('#btn-bfcache-retry');
+  assert.equal(h409.document.title, 'MangaAlpha');
+});
+
+test('P1A smooth visibilitychange preserves DOM/modal on transient failures and clears on 401 or downgrade', async (t) => {
+  // 1. 502 / TypeError / timeout keep active DOM & open modal untouched.
+  for (const mode of ['502', 'net', 'timeout']) {
+    let fail = false;
+    const h = await bootWithPrefs(t, {
+      url: '/series/s1',
+      auth: { userId: 'u1', isAdmin: true, allowNsfw: true, showNsfw: true },
+      onApi: (req) => {
+        if (req.pathname === '/admin/api/auth/status' && fail) {
+          if (mode === '502') return mockResponse(502, { message: 'bad gateway' });
+          if (mode === 'net') return Promise.reject(new TypeError('Failed to fetch'));
+          return createDeferred().promise;
+        }
+        if (req.pathname === '/admin/api/series/s1/detail') return makeSeriesDetail('s1', { name: '在读作品' });
+        return undefined;
+      },
+      clearBootLogs: true,
+    });
+    h.MA.core.openModal({ title: '编辑弹窗', bodyHTML: '<p id="keep-modal">keep</p>' });
+    await h.advanceTime(6000);
+    fail = true;
+    dispatchVisibilityChange(h, 'visible');
+    if (mode === 'timeout') await h.advanceTime(8000);
+    await h.settle();
+
+    assert.match(h.assertNodePresent('#page-content').textContent, /在读作品/, mode);
+    h.assertNodePresent('#keep-modal');
+    assert.equal(h.MA.state.auth.authenticated, true, mode);
+  }
+
+  // 2. Throttle avoids duplicate checks within 5000ms.
+  const throttled = await bootWithPrefs(t, {
+    url: '/series/s1',
+    auth: { userId: 'u1', isAdmin: false, role: 'user', allowNsfw: false, showNsfw: false },
+    onApi: (req) => (req.pathname === '/admin/api/series/s1/detail' ? makeSeriesDetail('s1') : undefined),
+    clearBootLogs: true,
+  });
+  await throttled.MA.core.handleVisibilityAuthCheck({ minIntervalMs: 5000 });
+  await throttled.MA.core.handleVisibilityAuthCheck({ minIntervalMs: 5000 });
+  assert.equal(throttled.requests.filter((r) => r.pathname === '/admin/api/auth/status').length, 1);
+
+  // 3. Explicit 401 clears DOM and redirects to /login?redirect=/admin.
+  let fail401 = false;
+  const unauth = await bootWithPrefs(t, {
+    url: '/admin',
+    auth: { userId: 'u1', isAdmin: true },
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/auth/status' && fail401) {
+        return mockResponse(401, { error: 'UNAUTHORIZED', message: 'unauthorized' });
+      }
+      return undefined;
+    },
+    clearBootLogs: true,
+  });
+  await unauth.advanceTime(6000);
+  fail401 = true;
+  await unauth.MA.core.handleVisibilityAuthCheck({ minIntervalMs: 0 });
+  await unauth.settle();
+  assert.equal(unauth.window.location.pathname, '/login');
+  assert.equal(unauth.MA.state.auth.authenticated, false);
+
+  // 4. isAdmin downgrade clears DOM, bumps cover version, and reroutes.
+  let downgradedAuth = null;
+  const adminDropped = await bootWithPrefs(t, {
+    url: '/admin',
+    auth: { userId: 'u1', isAdmin: true },
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/auth/status' && downgradedAuth) return downgradedAuth;
+      return undefined;
+    },
+    clearBootLogs: true,
+  });
+  const prevVer = adminDropped.MA.state.coverVer;
+  const prevSeq = adminDropped.MA.state.routeSeq;
+  downgradedAuth = { ...DEFAULT_AUTH, userId: 'u1', isAdmin: false, role: 'user', allowNsfw: false, showNsfw: false };
+  await adminDropped.MA.core.handleVisibilityAuthCheck({ minIntervalMs: 0 });
+  await adminDropped.settle();
+  assert.ok(adminDropped.MA.state.coverVer > prevVer, 'permission downgrade must bump cover version');
+  assert.ok(adminDropped.MA.state.routeSeq > prevSeq);
+
+  // 5. Account switch on bfcache bumps cover version and reroutes.
+  let switchedAuth = null;
+  const userSwitched = await bootWithPrefs(t, {
+    url: '/series/s1',
+    auth: { userId: 'u1', showNsfw: true },
+    localStorage: { fk115_cover_ver_u2: '100' },
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/auth/status' && switchedAuth) return switchedAuth;
+      if (req.pathname === '/admin/api/series/s1/detail') return makeSeriesDetail('s1');
+      return undefined;
+    },
+    clearBootLogs: true,
+  });
+  const prevUserVer = userSwitched.MA.state.coverVer;
+  await userSwitched.advanceTime(10);
+  switchedAuth = { ...DEFAULT_AUTH, userId: 'u2', isAdmin: false, role: 'user', allowNsfw: false, showNsfw: false };
+  dispatchPageshow(userSwitched, true);
+  await userSwitched.settle();
+  assert.ok(userSwitched.MA.state.coverVer > prevUserVer, 'bfcache account switch must bump cover version');
+  assert.ok(Number(userSwitched.localStorage.getItem('fk115_cover_ver_u2')) > 100, 'u2 stored cover version must be bumped');
+  assert.equal(userSwitched.MA.state.auth.userId, 'u2');
+});
+
+test('P2A AbortController timeout & anti-double-click retry cover bfcache detail, cold route, recovery, and login', async (t) => {
+  // 1. bfcache auth 200 -> detail request hangs past timeout -> aborts, shows retry UI, anti-double-click locks retry.
+  let detailMode = 'ok';
+  let retryDetailGate = null;
+  const h = await bootWithPrefs(t, {
+    url: '/series/s1',
+    auth: { userId: 'u1', showNsfw: false },
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/series/s1/detail') {
+        if (detailMode === 'hang') return createDeferred().promise;
+        if (detailMode === 'retry-gate') return retryDetailGate.promise;
+        return makeSeriesDetail('s1', { name: '作品 S1' });
+      }
+      return undefined;
+    },
+    clearBootLogs: true,
+  });
+
+  detailMode = 'hang';
+  dispatchPageshow(h, true);
+  await h.flushMicrotasks();
+  const hungDetailReq = h.requests.find((r) => r.pathname === '/admin/api/series/s1/detail');
+  assert.ok(hungDetailReq, 'expected detail refresh request after auth status 200');
+
+  await h.advanceTime(8000);
+  await h.settle();
+
+  assert.equal(hungDetailReq.aborted, true, 'detail timeout must abort underlying AbortController');
+  const appEl = h.assertNodePresent('#app');
+  assert.equal(appEl.style.visibility, '');
+  assert.equal(appEl.hasAttribute('inert'), false);
+  assert.equal(h.document.title, 'MangaAlpha');
+  assert.match(appEl.innerHTML, /连接超时/);
+
+  // Anti-double-click lock during retry.
+  detailMode = 'retry-gate';
+  retryDetailGate = createDeferred();
+  h.clearLogs();
+  const retryBtn = h.assertNodePresent('#btn-bfcache-retry');
+  retryBtn.click();
+  retryBtn.click();
+  await h.flushMicrotasks();
+  assert.equal(
+    h.requests.filter((r) => r.pathname === '/admin/api/auth/status').length,
+    1,
+    'double clicking retry while in flight must only invoke route once',
+  );
+  retryDetailGate.resolve(makeSeriesDetail('s1', { name: '重试成功作品' }));
+  await h.settle();
+  assert.match(h.document.title, /重试成功作品/);
+
+  // 2. Cold-start route hanging on /series/s1 shows retry card without bouncing to /setup or /login.
+  const coldHang = createWithPrefs(t, {
+    url: '/series/s1',
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/auth/status') return createDeferred().promise;
+      return undefined;
+    },
+  });
+  await coldHang.flushMicrotasks();
+  await coldHang.advanceTime(8000);
+  await coldHang.settle();
+  assert.equal(coldHang.window.location.pathname, '/series/s1');
+  coldHang.assertNodeAbsent('#login-form');
+  coldHang.assertNodePresent('#btn-bfcache-retry');
+  assert.match(coldHang.assertNodePresent('#app').innerHTML, /超时/);
+
+  // 3. recoverUnauthorized -> /login with claimed:true & hanging auth/status falls through to login box.
+  let hangAuthAfter401 = false;
+  const recovered = await bootWithPrefs(t, {
+    url: '/series/s1',
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/auth/status' && hangAuthAfter401) return createDeferred().promise;
+      if (req.pathname === '/admin/api/series/s1/detail') return makeSeriesDetail('s1');
+      if (req.pathname === '/api/v1/trigger-401') return mockResponse(401, { error: 'UNAUTHORIZED' });
+      return undefined;
+    },
+  });
+  hangAuthAfter401 = true;
+  await assert.rejects(recovered.MA.core.api('/api/v1/trigger-401'));
+  await recovered.advanceTime(8000);
+  await recovered.settle();
+  assert.equal(recovered.window.location.pathname, '/login');
+  recovered.assertNodePresent('#login-form');
+
+  // 4. Login form submission aborts on timeout, shows error toast, and re-enables submit button.
+  const hLogin = await bootWithPrefs(t, {
+    url: '/login',
+    auth: null,
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/auth/login') return createDeferred().promise;
+      return undefined;
+    },
+    clearBootLogs: true,
+  });
+  await hLogin.input('#login-user', 'alice');
+  await hLogin.input('#login-pass', 'password123');
+  const loginForm = hLogin.assertNodePresent('#login-form');
+  loginForm.requestSubmit();
+  await hLogin.flushMicrotasks();
+  assert.equal(hLogin.assertNodePresent('#login-submit').disabled, true);
+  const loginReq = hLogin.requests.find((r) => r.pathname === '/admin/api/auth/login');
+  assert.ok(loginReq, 'expected POST /admin/api/auth/login');
+
+  await hLogin.advanceTime(8000);
+  await hLogin.settle();
+  assert.equal(loginReq.aborted, true);
+  assert.equal(hLogin.assertNodePresent('#login-submit').disabled, false);
+  assert.ok(hLogin.toastHistory.some((item) => item.kind === 'error' && /超时/.test(item.text)));
+  assert.equal(hLogin.window.location.pathname, '/login');
+});
+
+test('P3A main site merges per-user localStorage pending progress, replays idempotently after grace period, and clears on reset', async (t) => {
+  const writerId = '0123456789abcdef0123456789abcdef';
+  let progressStatus = 503;
+
+  const h = await bootWithPrefs(t, {
+    url: '/',
+    auth: { userId: 'u1', showNsfw: false },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: 'Lib 1', providerType: '115' }];
+      if (req.pathname === '/admin/api/bookshelf/continue-reading') {
+        return {
+          content: [{
+            id: 'b1',
+            seriesId: 's1',
+            libraryId: 'lib1',
+            name: 'Vol 1',
+            seriesTitle: 'S1',
+            media: { pagesCount: 30 },
+            readProgress: { page: 2, completed: false },
+          }],
+          totalElements: 1,
+        };
+      }
+      if (req.pathname === '/api/v1/series') {
+        return {
+          content: [{ id: 's1', libraryId: 'lib1', name: 'S1', booksCount: 1, booksUnreadCount: 1, booksReadCount: 0, oneshot: true }],
+          totalElements: 1,
+          totalPages: 1,
+        };
+      }
+      if (req.pathname === '/admin/api/bookshelf/history') {
+        return {
+          content: [makeHistoryGroup('s1', 'b1', {
+            seriesTitle: 'S1',
+            bookName: 'Vol 1',
+            pagesCount: 30,
+            readProgress: { page: 2, completed: false, readDate: '2026-01-01T00:00:00Z' },
+          })],
+          totalBooks: 1,
+          totalElements: 1,
+          totalPages: 1,
+        };
+      }
+      if (req.pathname.endsWith('/read-progress') && req.method === 'PATCH') {
+        if (progressStatus === 503) return mockResponse(503, { message: 'busy' });
+        if (progressStatus === 404) return mockResponse(404, { message: 'gone' });
+        return mockResponse(204, null);
+      }
+      return undefined;
+    },
+    clearBootLogs: true,
+  });
+
+  // 1. Legacy sessionStorage item migrates into localStorage and preserves JSON writerId format.
+  h.sessionStorage.setItem('fk115_reader_progress_writer_v1:u1', JSON.stringify({ id: writerId, sequence: 3 }));
+  h.sessionStorage.setItem('fk115_reader_pending_progress_v1:u1:b_legacy', JSON.stringify({
     sequence: 3,
-    updatedAt: Date.now() - 2000,
+    updatedAt: h.nowMs - 2000,
     payload: { page: 5, completed: false },
   }));
-  const migratedMap = ctx.readPendingProgressMap('u1');
-  assert.equal(migratedMap.b_legacy.page, 5);
-  assert.equal(migratedMap.b_legacy.writerId, writerId);
-  assert.equal(sessionMap.has('fk115_reader_pending_progress_v1:u1:b_legacy'), false);
-  ctx.clearPendingProgressForBook('u1', 'b_legacy');
-  pendingBookBadge.removed = false;
-  pendingSeriesBadge.removed = false;
+  const mergedLegacy = h.MA.shelf.mergePendingBookProgress({ id: 'b_legacy', seriesId: '', readProgress: { page: 1, completed: false } }, 'u1');
+  assert.equal(mergedLegacy.readProgress.page, 5);
+  assert.equal(h.sessionStorage.getItem('fk115_reader_pending_progress_v1:u1:b_legacy'), null);
+  const migratedJson = JSON.parse(h.localStorage.getItem('fk115_reader_pending_progress_v1:u1'));
+  assert.equal(migratedJson.b_legacy.writerId, writerId);
+  h.MA.shelf.clearPendingProgressForBook('u1', 'b_legacy');
 
-  // Seed user u1 and user u2 records (isolated!)
-  const now = Date.now();
-  localMap.set('fk115_reader_pending_progress_v1:u1', JSON.stringify({
+  // 2. Seed isolated u1 and u2 pending progress records in localStorage.
+  h.localStorage.setItem('fk115_reader_pending_progress_v1:u1', JSON.stringify({
     b1: {
       bookId: 'b1',
       seriesId: 's1',
@@ -2804,10 +2696,10 @@ test('P3A main site merges per-user localStorage pending progress, replays idemp
       completed: false,
       writerId,
       sequence: 7,
-      updatedAt: now,
+      updatedAt: h.nowMs,
     },
   }));
-  localMap.set('fk115_reader_pending_progress_v1:u2', JSON.stringify({
+  h.localStorage.setItem('fk115_reader_pending_progress_v1:u2', JSON.stringify({
     b_other: {
       bookId: 'b_other',
       seriesId: 's_other',
@@ -2816,36 +2708,30 @@ test('P3A main site merges per-user localStorage pending progress, replays idemp
       completed: false,
       writerId,
       sequence: 9,
-      updatedAt: now,
+      updatedAt: h.nowMs,
     },
   }));
 
-  // Merging ignores u2 completely
-  const otherBook = ctx.mergePendingBookProgress({ id: 'b_other', seriesId: 's_other', readProgress: { page: 1, completed: false } });
+  // Merging ignores u2 completely.
+  const otherBook = h.MA.shelf.mergePendingBookProgress({ id: 'b_other', seriesId: 's_other', readProgress: { page: 1, completed: false } });
   assert.equal(otherBook.readProgress.page, 1);
   assert.equal(Boolean(otherBook._pendingSync), false);
 
-  // Merging overlays u1 book progress + renders 待同步 on continue-reading, shelf card & history
-  const contHtml = ctx.renderHomeContinueHTML({
-    content: [{ id: 'b1', seriesId: 's1', name: 'Vol 1', seriesTitle: 'S1', media: { pagesCount: 30 }, readProgress: { page: 2, completed: false } }],
-  });
+  // Overlays u1 pending progress and renders 待同步 on continue-reading, shelf card & history.
+  await h.MA.shelf.renderHome();
+  await h.settle();
+  const contHtml = h.assertNodePresent('#home-continue').innerHTML;
   assert.match(contHtml, /第 14 \/ 30 页/);
-  assert.match(contHtml, /data-pending-sync-book="b1">待同步/);
+  h.assertNodePresent('[data-pending-sync-book="b1"]');
+  h.assertNodePresent('[data-pending-sync-series="s1"]');
 
-  const cardHtml = ctx.seriesCardHTML({ id: 's1', name: 'S1', booksCount: 1, booksUnreadCount: 1, booksReadCount: 0, oneshot: true });
+  const cardHtml = h.MA.core.seriesCardHTML({ id: 's1', name: 'S1', booksCount: 1, booksUnreadCount: 1, booksReadCount: 0, oneshot: true });
   assert.match(cardHtml, /data-pending-sync-series="s1">待同步/);
 
-  const histHtml = ctx.renderHistoryEntryHTML({
-    primary: { id: 'b1', seriesId: 's1', name: 'Vol 1', seriesTitle: 'S1', media: { pagesCount: 30 }, readProgress: { page: 2, completed: false, readDate: '2026-01-01T00:00:00Z' } },
-    others: [],
-  });
-  assert.match(histHtml, /第 14 \/ 30 页/);
-  assert.match(histHtml, /data-pending-sync-book="b1">待同步/);
-
-  // Multi-book detail startTarget picks updated pending page & readBooksCount
-  const mergedDetail = ctx.mergePendingSeriesDetailTarget(
+  // Multi-book detail startTarget picks updated pending page.
+  const mergedDetail = h.MA.shelf.mergePendingSeriesDetailTarget(
     's1',
-    [ctx.mergePendingBookProgress({ id: 'b1', name: 'Vol 1', media: { pagesCount: 30 }, readProgress: { page: 2, completed: false } })],
+    [h.MA.shelf.mergePendingBookProgress({ id: 'b1', name: 'Vol 1', media: { pagesCount: 30 }, readProgress: { page: 2, completed: false } })],
     [{ id: 'b1', name: 'Vol 1', media: { pagesCount: 30 }, readProgress: { page: 2, completed: false } }],
     { bookId: 'b1', bookName: 'Vol 1', page: 2, completed: false, inProgress: true },
     0,
@@ -2854,1059 +2740,862 @@ test('P3A main site merges per-user localStorage pending progress, replays idemp
   );
   assert.equal(mergedDetail.startTarget.page, 14);
 
-  // Grace period defers immediate PATCH when updatedAt is fresh
-  await ctx.replayPendingProgressQueue();
-  assert.equal(apiCalls.length, 0, 'must wait 500ms grace period before replaying fresh pending write');
-  assert.equal(timers.length, 1);
-  assert.ok(timers[0].ms > 0 && timers[0].ms <= 500);
+  // Grace period defers immediate PATCH when updatedAt is fresh.
+  h.clearLogs();
+  await h.MA.shelf.replayPendingProgressQueue();
+  assert.equal(h.requests.filter((r) => r.method === 'PATCH').length, 0, 'must wait 500ms grace period before replaying fresh pending write');
 
-  // On 503 during replay: retain record and badges
-  apiResponder = async () => { throw Object.assign(new Error('503'), { status: 503 }); };
-  await ctx.replayPendingProgressQueue({ immediate: true });
-  assert.equal(apiCalls.length, 1);
-  assert.equal(apiCalls[0].opts.method, 'PATCH');
-  assert.equal(apiCalls[0].opts.headers['X-FK115-User-Id'], 'u1');
-  assert.equal(apiCalls[0].opts.headers['X-FK115-Progress-Order'], `${writerId}:7`);
-  assert.equal(localMap.has('fk115_reader_pending_progress_v1:u1'), true);
-  assert.equal(pendingBookBadge.removed, false);
-  assert.equal(pendingSeriesBadge.removed, false);
+  // On 503 during replay (triggered after 500ms grace period): retain record & badges.
+  progressStatus = 503;
+  await h.advanceTime(500);
+  const patchReqs = h.requests.filter((r) => r.method === 'PATCH' && r.pathname === '/api/v1/books/b1/read-progress');
+  assert.equal(patchReqs.length, 1);
+  assert.equal(patchReqs[0].getHeader('X-FK115-User-Id'), 'u1');
+  assert.equal(patchReqs[0].getHeader('X-FK115-Progress-Order'), `${writerId}:7`);
+  assert.deepEqual(patchReqs[0].body, { page: 14, completed: false });
+  assert.ok(h.localStorage.getItem('fk115_reader_pending_progress_v1:u1'));
+  h.assertNodePresent('[data-pending-sync-book="b1"]');
+  h.assertNodePresent('[data-pending-sync-series="s1"]');
 
-  // On 204 during next replay: clear u1 record, remove 待同步 badges, keep u2 untouched
-  apiResponder = async () => ({});
-  await ctx.replayPendingProgressQueue({ immediate: true });
-  assert.equal(localMap.has('fk115_reader_pending_progress_v1:u1'), false);
-  assert.equal(localMap.has('fk115_reader_pending_progress_v1:u2'), true);
-  assert.equal(pendingBookBadge.removed, true);
-  assert.equal(pendingSeriesBadge.removed, true);
+  // Verify history view also merges pending progress before sync completes.
+  await h.navigateTo('/history');
+  const histHtml = h.assertNodePresent('#page-content').innerHTML;
+  assert.match(histHtml, /第 14 \/ 30 页/);
+  h.assertNodePresent('[data-pending-sync-book="b1"]');
 
-  // 404 cleanup & manual clearPendingProgressForSeries
-  localMap.set('fk115_reader_pending_progress_v1:u1', JSON.stringify({
-    b404: { bookId: 'b404', seriesId: 's404', page: 3, totalPages: 10, completed: false, writerId, sequence: 1, updatedAt: now - 2000 },
+  // Go back home so both book and series badges exist in DOM, then replay with 204.
+  await h.navigateTo('/');
+  h.assertNodePresent('[data-pending-sync-book="b1"]');
+  h.assertNodePresent('[data-pending-sync-series="s1"]');
+
+  progressStatus = 204;
+  await h.MA.shelf.replayPendingProgressQueue({ immediate: true, skipReturnRefresh: true });
+  await h.settle();
+  assert.equal(h.localStorage.getItem('fk115_reader_pending_progress_v1:u1'), null);
+  assert.ok(h.localStorage.getItem('fk115_reader_pending_progress_v1:u2'), 'u2 pending progress must stay untouched');
+  h.assertNodeAbsent('[data-pending-sync-book="b1"]');
+  h.assertNodeAbsent('[data-pending-sync-series="s1"]');
+
+  // 404 cleanup removes stale pending record.
+  h.localStorage.setItem('fk115_reader_pending_progress_v1:u1', JSON.stringify({
+    b404: { bookId: 'b404', seriesId: 's404', page: 3, totalPages: 10, completed: false, writerId, sequence: 1, updatedAt: h.nowMs - 2000 },
   }));
-  apiResponder = async () => { throw Object.assign(new Error('gone'), { status: 404 }); };
-  await ctx.replayPendingProgressQueue({ immediate: true });
-  assert.equal(localMap.has('fk115_reader_pending_progress_v1:u1'), false, '404 book must clear stale pending record');
+  progressStatus = 404;
+  await h.MA.shelf.replayPendingProgressQueue({ immediate: true, skipReturnRefresh: true });
+  assert.equal(h.localStorage.getItem('fk115_reader_pending_progress_v1:u1'), null, '404 book must clear stale pending record');
 
-  localMap.set('fk115_reader_pending_progress_v1:u1', JSON.stringify({
-    b_reset: { bookId: 'b_reset', seriesId: 's_reset', page: 9, totalPages: 20, completed: false, writerId, sequence: 2, updatedAt: now },
+  // Manual reset clears series pending records.
+  h.localStorage.setItem('fk115_reader_pending_progress_v1:u1', JSON.stringify({
+    b_reset: { bookId: 'b_reset', seriesId: 's_reset', page: 9, totalPages: 20, completed: false, writerId, sequence: 2, updatedAt: h.nowMs },
   }));
-  ctx.clearPendingProgressForSeries('u1', 's_reset', ['b_reset']);
-  assert.equal(localMap.has('fk115_reader_pending_progress_v1:u1'), false, 'manual reset clears series pending records');
+  h.MA.shelf.clearPendingProgressForSeries('u1', 's_reset', ['b_reset']);
+  assert.equal(h.localStorage.getItem('fk115_reader_pending_progress_v1:u1'), null);
 });
 
-test('shelf and cover volume batch sizes fill rows with a headless fallback', () => {
-  const h = createShelfHarness({ apiHandler: async () => [] });
-  for (const [cols, expected] of [[7, 35], [6, 36], [5, 35], [4, 36], [3, 36], [2, 36], [1, 36], [0, 36], [NaN, 36]]) {
-    assert.equal(h.ctx.alignedGridPageSize(36, cols), expected);
-  }
-  assert.equal(h.ctx.alignedGridPageSize(2, 7), 7);
-  assert.equal(h.ctx.pageGridColumns({ clientWidth: 0 }), 1);
-  vm.runInContext('const SERIES_BOOKS_BATCH_SIZE = 60;\n' + extractSlice(
-    '  function seriesBooksBatchSize(', '  async function renderSeriesDetail(',
-  ), h.ctx);
-  assert.equal(h.ctx.seriesBooksBatchSize('cover', { clientWidth: 1250 }), 56);
-  assert.equal(h.ctx.seriesBooksBatchSize('cover', { clientWidth: 1100 }), 60);
-  assert.equal(h.ctx.seriesBooksBatchSize('cover', { clientWidth: 0 }), 60);
-  assert.equal(h.ctx.seriesBooksBatchSize('list', { clientWidth: 1250 }), 60);
-});
+// ---------------------------------------------------------------------------
+// 5. Grid Column Sizing, Resize Reflow, NSFW Gating, Taxonomy Picker & Context Menu
+// ---------------------------------------------------------------------------
 
-test('paged shelf refreshes at the same offset on a debounced resize and keeps pager requests contiguous', async () => {
-  const pages = [];
-  const h = createShelfHarness({
-    search: '?page=3', pageSize: 36, infinite: false,
-    apiHandler: async (url) => {
-      if (!url.startsWith('/admin/api/bookshelf/series?')) return [];
-      const params = new URLSearchParams(url.split('?')[1]);
-      const page = Number(params.get('page'));
-      const size = Number(params.get('size'));
-      pages.push([page, size]);
-      const content = Array.from({ length: size }, (_, i) => ({ id: `s${page * size + i}`, name: '作品' }));
-      return { content, totalElements: 260, totalPages: Math.ceil(260 / size) };
+test('shelf and cover volume batch sizes fill rows with a headless fallback', async (t) => {
+  let simCols = 7;
+  const h = createWithPrefs(t, {
+    url: '/series/s1',
+    prefs: { seriesBooksView: 'cover' },
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/series/s1/detail') return makeSeriesDetail('s1');
+      return undefined;
     },
   });
-  h.ctx.mergedWorks = () => true;
-  h.doc.getElementById('page-content').clientWidth = 1286;
-  h.win.innerWidth = 1350;
-  await h.ctx.renderLibraries('lib1');
+  attachGridColumnMock(h, () => simCols);
+  await h.settle();
+
+  for (const [cols, expected] of [[7, 35], [6, 36], [5, 35], [4, 36], [3, 36], [2, 36], [1, 36], [0, 36], [NaN, 36]]) {
+    assert.equal(h.MA.shelf.alignedGridPageSize(36, cols), expected);
+  }
+  assert.equal(h.MA.shelf.alignedGridPageSize(2, 7), 7);
+  assert.equal(h.MA.shelf.pageGridColumns({ clientWidth: 0 }, { clientWidth: 0 }), 1);
+
+  // Verify cover volume batch sizing via live /series/:id detail booksLimit requests:
+  // 7 cols -> 56 (aligned <= 60), 6 cols -> 60, 0 cols (headless fallback) -> 60, list mode -> 60.
+  const firstDetail = h.requests.find((r) => r.pathname === '/admin/api/series/s1/detail');
+  assert.ok(firstDetail);
+  assert.equal(Number(firstDetail.searchParams.get('booksLimit')), 56);
+
+  simCols = 6;
+  h.clearLogs();
+  await h.MA.shelf.renderSeriesDetail('s1');
+  assert.equal(Number(h.requests.find((r) => r.pathname === '/admin/api/series/s1/detail').searchParams.get('booksLimit')), 60);
+
+  simCols = 0;
+  h.window.innerWidth = 0;
+  h.clearLogs();
+  await h.MA.shelf.renderSeriesDetail('s1');
+  assert.equal(Number(h.requests.find((r) => r.pathname === '/admin/api/series/s1/detail').searchParams.get('booksLimit')), 60);
+
+  simCols = 7;
+  h.window.innerWidth = 1350;
+  h.MA.state.seriesBooksViewOverride = { seriesId: 's1', mode: 'list' };
+  h.clearLogs();
+  await h.MA.shelf.renderSeriesDetail('s1');
+  assert.equal(Number(h.requests.find((r) => r.pathname === '/admin/api/series/s1/detail').searchParams.get('booksLimit')), 60);
+});
+
+test('paged shelf refreshes at the same offset on a debounced resize and keeps pager requests contiguous', async (t) => {
+  let simCols = 7;
+  const pages = [];
+  const h = createWithPrefs(t, {
+    url: '/libraries/lib1?page=3',
+    innerWidth: 1350,
+    localStorage: { fk115_merge_bangumi: '1' },
+    prefs: { shelfInfiniteScroll: false, shelfPageSize: 36 },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      if (req.pathname === '/admin/api/bookshelf/series') {
+        const page = Number(req.searchParams.get('page'));
+        const size = Number(req.searchParams.get('size'));
+        pages.push([page, size]);
+        const content = Array.from({ length: size }, (_, i) => ({ id: `s${page * size + i}`, name: '作品' }));
+        return { content, totalElements: 260, totalPages: Math.ceil(260 / size) };
+      }
+      return undefined;
+    },
+  });
+  attachGridColumnMock(h, () => simCols);
+  await h.settle();
   assert.deepEqual(pages, [[3, 35]]);
 
-  h.doc.getElementById('page-content').clientWidth = 1140;
-  const resize = h.win.events.get('resize');
-  resize();
-  resize();
-  await new Promise((resolve) => setTimeout(resolve, 225));
+  // Two rapid resize events debounce into a single 200ms refresh keeping the same offset (105 -> page 2 of 36).
+  simCols = 6;
+  h.window.dispatchEvent(new DomEvent('resize', { bubbles: false }));
+  h.window.dispatchEvent(new DomEvent('resize', { bubbles: false }));
+  await h.advanceTime(199);
+  assert.deepEqual(pages, [[3, 35]], 'resize refresh must wait full 200ms debounce');
+  await h.advanceTime(1);
   assert.deepEqual(pages, [[3, 35], [2, 36]]);
-  assert.equal(h.replacedURLs.at(-1), '/libraries/lib1?page=2');
-  assert.equal(h.doc.getElementById('library-cards').querySelectorAll('[data-series-id]')[0].getAttribute('data-series-id'), 's72');
+  assert.equal(h.window.location.pathname + h.window.location.search, '/libraries/lib1?page=2');
+  assert.equal(h.document.querySelectorAll('#library-cards [data-series-id]')[0].getAttribute('data-series-id'), 's72');
 
-  h.doc.getElementById('page-content').clientWidth = 1286;
-  h.win.events.get('resize')();
-  await new Promise((resolve) => setTimeout(resolve, 225));
+  // Resize back to 7 columns -> restores page 3 of 35.
+  simCols = 7;
+  h.window.dispatchEvent(new DomEvent('resize', { bubbles: false }));
+  await h.advanceTime(200);
   assert.deepEqual(pages, [[3, 35], [2, 36], [3, 35]]);
-  assert.equal(h.replacedURLs.at(-1), '/libraries/lib1?page=3');
-  assert.equal(h.doc.getElementById('library-cards').querySelectorAll('[data-series-id]')[0].getAttribute('data-series-id'), 's105');
+  assert.equal(h.window.location.pathname + h.window.location.search, '/libraries/lib1?page=3');
+  assert.equal(h.document.querySelectorAll('#library-cards [data-series-id]')[0].getAttribute('data-series-id'), 's105');
 
-  h.doc.getElementById('pg-next-top').onclick();
-  assert.equal(h.navigated.at(-1), '/libraries/lib1?page=4');
-  h.ctx.location.search = '?page=4';
-  await h.ctx.renderLibraries('lib1');
+  // Next page stays contiguous at s140.
+  await h.click('#pg-next-top');
+  assert.equal(h.window.location.pathname + h.window.location.search, '/libraries/lib1?page=4');
   assert.deepEqual(pages.at(-1), [4, 35]);
-  assert.equal(h.doc.getElementById('library-cards').querySelectorAll('[data-series-id]')[0].getAttribute('data-series-id'), 's140');
-  h.ctx.teardownShelfObserver();
-  assert.equal(h.win.events.has('resize'), false);
+  assert.equal(h.document.querySelectorAll('#library-cards [data-series-id]')[0].getAttribute('data-series-id'), 's140');
+
+  // Teardown removes resize listener cleanly.
+  h.MA.core.teardownShelfObserver();
+  simCols = 6;
+  h.window.dispatchEvent(new DomEvent('resize', { bubbles: false }));
+  await h.advanceTime(250);
+  assert.equal(pages.length, 4);
 });
 
-test('infinite shelf backfills and appends contiguous pages after a change in column count', async () => {
+test('infinite shelf backfills and appends contiguous pages after a change in column count', async (t) => {
+  let simCols = 7;
   const pages = [];
-  const h = createShelfHarness({
-    pageSize: 36, withObserver: false,
-    apiHandler: async (url) => {
-      if (!url.startsWith('/api/v1/series?')) return [];
-      const params = new URLSearchParams(url.split('?')[1]);
-      const page = Number(params.get('page'));
-      const size = Number(params.get('size'));
-      pages.push([page, size]);
-      return {
-        content: Array.from({ length: size }, (_, i) => ({ id: `s${page * size + i}`, name: '作品' })),
-        totalElements: 260, totalPages: Math.ceil(260 / size),
-      };
+  const h = createWithPrefs(t, {
+    url: '/libraries/lib1',
+    innerWidth: 1350,
+    disableIntersectionObserver: true,
+    prefs: { shelfInfiniteScroll: true, shelfPageSize: 36 },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      if (req.pathname === '/api/v1/series') {
+        const page = Number(req.searchParams.get('page'));
+        const size = Number(req.searchParams.get('size'));
+        pages.push([page, size]);
+        return {
+          content: Array.from({ length: size }, (_, i) => ({ id: `s${page * size + i}`, name: '作品' })),
+          totalElements: 260,
+          totalPages: Math.ceil(260 / size),
+        };
+      }
+      return undefined;
     },
   });
-  h.doc.getElementById('page-content').clientWidth = 1286;
-  h.win.innerWidth = 1350;
-  await h.ctx.renderLibraries('lib1');
-  await h.doc.getElementById('shelf-load-more').onclick();
+  attachGridColumnMock(h, () => simCols);
+  await h.settle();
+
+  await h.click('#shelf-load-more');
   assert.deepEqual(pages, [[0, 35], [1, 35]]);
-  const gridCards = () => h.doc.getElementById('library-cards').querySelectorAll('[data-series-id]');
-  h.ctx.recordShelfAnchor(gridCards()[51]);
-  const anchor = h.ctx.history.state.shelfAnchor;
 
-  h.doc.getElementById('page-content').clientWidth = 1140;
-  await h.ctx.renderLibraries('lib1', { shelfAnchor: anchor });
+  const gridCardIds = () => h.document.querySelectorAll('#library-cards [data-series-id]').map((c) => c.getAttribute('data-series-id'));
+  const cards = h.document.querySelectorAll('#library-cards [data-series-id]');
+  h.MA.shelf.recordShelfAnchor(cards[51]);
+  const anchor = h.window.history.state.shelfAnchor;
+
+  simCols = 6;
+  await h.MA.shelf.renderLibraries('lib1', { shelfAnchor: anchor });
   assert.deepEqual(pages.slice(-2), [[0, 36], [1, 36]]);
-  await h.doc.getElementById('shelf-load-more').onclick();
-  assert.deepEqual(pages.at(-1), [2, 36]);
-  assert.deepEqual(gridCards().map((card) => card.getAttribute('data-series-id')), Array.from({ length: 108 }, (_, i) => `s${i}`));
 
-  h.doc.getElementById('page-content').clientWidth = 1286;
-  h.win.events.get('resize')();
-  await new Promise((resolve) => setTimeout(resolve, 225));
+  await h.click('#shelf-load-more');
+  assert.deepEqual(pages.at(-1), [2, 36]);
+  assert.deepEqual(gridCardIds(), Array.from({ length: 108 }, (_, i) => `s${i}`));
+
+  simCols = 7;
+  h.window.dispatchEvent(new DomEvent('resize', { bubbles: false }));
+  await h.advanceTime(200);
   assert.deepEqual(pages.slice(-4), [[0, 35], [1, 35], [2, 35], [3, 35]]);
-  assert.deepEqual(gridCards().map((card) => card.getAttribute('data-series-id')), Array.from({ length: 140 }, (_, i) => `s${i}`));
+  assert.deepEqual(gridCardIds(), Array.from({ length: 140 }, (_, i) => `s${i}`));
 });
 
-test('bookshelf #f-nsfw permission gating, comma-safe multi-value URL serialization, and exclude filter chips', async () => {
-  // 1. Unauthorized or showNsfw=false account must NOT render #f-nsfw
+test('bookshelf #f-nsfw permission gating, comma-safe multi-value URL serialization, and exclude filter chips', async (t) => {
+  // 1. Unauthorized or showNsfw=false account must NOT render #f-nsfw.
   for (const auth of [
-    { authenticated: true, userId: 'u-no-perm', allowNsfw: false, showNsfw: false },
-    { authenticated: true, userId: 'u-hidden', allowNsfw: true, showNsfw: false },
+    { userId: 'u-no-perm', allowNsfw: false, showNsfw: false },
+    { userId: 'u-hidden', allowNsfw: true, showNsfw: false },
   ]) {
-    const h = createShelfHarness({
-      infinite: false,
-      userId: auth.userId,
-      apiHandler: async (url) => (url.startsWith('/api/v1/series?')
-        ? { content: [], totalElements: 0, totalPages: 0 }
-        : [{ id: 'LIB0000000001', name: '主库', providerType: 'local' }]),
+    const hDenied = await bootWithPrefs(t, {
+      url: '/libraries',
+      auth,
+      prefs: { shelfInfiniteScroll: false },
+      onApi: (req) => {
+        if (req.pathname === '/api/v1/libraries') return [{ id: 'LIB0000000001', name: '主库', providerType: 'local' }];
+        return undefined;
+      },
     });
-    h.ctx.state.auth = auth;
-    await h.ctx.renderLibraries('');
-    assert.equal(h.doc.getElementById('f-nsfw'), null, `must hide #f-nsfw for ${auth.userId}`);
+    hDenied.assertNodeAbsent('#f-nsfw');
   }
 
-  // 2. Authorized account with allowNsfw && showNsfw renders #f-nsfw, changes URL only without mutating state.auth.showNsfw
-  const seriesRequests = [];
-  const h = createShelfHarness({
-    infinite: false,
-    search: '?tag_all=Sci-Fi%2C%20Action&exclude_tag=%E6%81%8B%E7%88%B1&exclude_genre=%E6%81%90%E6%80%96&nsfw=exclude',
-    apiHandler: async (url) => {
-      if (url.startsWith('/api/v1/series?')) {
-        seriesRequests.push(url);
+  // 2. Authorized account with allowNsfw && showNsfw renders #f-nsfw, changes URL only without mutating state.auth.showNsfw.
+  const h = await bootWithPrefs(t, {
+    url: '/libraries?tag_all=Sci-Fi%2C%20Action&exclude_tag=%E6%81%8B%E7%88%B1&exclude_genre=%E6%81%90%E6%80%96&nsfw=exclude',
+    auth: { userId: 'u-nsfw', allowNsfw: true, showNsfw: true },
+    prefs: { shelfInfiniteScroll: false },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'LIB0000000001', name: '主库', providerType: 'local' }];
+      if (req.pathname === '/api/v1/series') {
         return { content: [{ id: 'SER0000000001', name: '作品 1' }], totalElements: 1, totalPages: 1 };
       }
-      return [{ id: 'LIB0000000001', name: '主库', providerType: 'local' }];
+      return undefined;
     },
   });
-  h.ctx.state.auth = { authenticated: true, userId: 'u-nsfw', allowNsfw: true, showNsfw: true };
-  await h.ctx.renderLibraries('');
 
-  const nsfwEl = h.doc.getElementById('f-nsfw');
-  assert.ok(nsfwEl, '#f-nsfw must render when allowNsfw && showNsfw');
-  const lastQuery = new URLSearchParams(seriesRequests.at(-1).split('?')[1]);
-  assert.deepEqual(lastQuery.getAll('tag_all'), ['Sci-Fi, Action'], 'comma inside tag must remain intact');
-  assert.deepEqual(lastQuery.getAll('exclude_tag'), ['恋爱']);
-  assert.deepEqual(lastQuery.getAll('exclude_genre'), ['恐怖']);
-  assert.equal(lastQuery.get('nsfw'), 'exclude');
+  const nsfwEl = h.assertNodePresent('#f-nsfw');
+  const seriesReq = h.requests.filter((r) => r.pathname === '/api/v1/series').at(-1);
+  assert.ok(seriesReq);
+  assert.deepEqual(seriesReq.searchParams.getAll('tag_all'), ['Sci-Fi, Action'], 'comma inside tag must remain intact');
+  assert.deepEqual(seriesReq.searchParams.getAll('exclude_tag'), ['恋爱']);
+  assert.deepEqual(seriesReq.searchParams.getAll('exclude_genre'), ['恐怖']);
+  assert.equal(seriesReq.searchParams.get('nsfw'), 'exclude');
 
-  const chipsHtml = h.doc.getElementById('f-active').innerHTML;
+  const chipsHtml = h.assertNodePresent('#f-active').innerHTML;
   assert.match(chipsHtml, /filter-chip-exclude[^>]*data-filter-clear="nsfw"[^>]*>分级<strong>排除 NSFW<\/strong>/);
   assert.match(chipsHtml, /data-filter-clear="tag_all" data-filter-value="Sci-Fi, Action"/);
   assert.match(chipsHtml, /filter-chip-exclude[^>]*data-filter-clear="exclude_tag" data-filter-value="恋爱"/);
   assert.match(chipsHtml, /filter-chip-exclude[^>]*data-filter-clear="exclude_genre" data-filter-value="恐怖"/);
 
-  nsfwEl.value = 'only';
-  nsfwEl.onchange();
-  assert.equal(h.ctx.state.auth.showNsfw, true, '#f-nsfw change must never mutate account showNsfw preference');
-  assert.match(h.navigated.at(-1), /[?&]nsfw=only\b/);
-  assert.match(h.navigated.at(-1), /tag_all=Sci-Fi%2C\+Action/);
+  await h.change(nsfwEl, 'only');
+  assert.equal(h.MA.state.auth.showNsfw, true, '#f-nsfw change must never mutate account showNsfw preference');
+  const nextSearch = h.window.location.search;
+  assert.match(nextSearch, /[?&]nsfw=only\b/);
+  assert.match(nextSearch, /tag_all=Sci-Fi%2C\+Action/);
+
+  // Removing a single exclude chip strips only that chip and preserves the rest.
+  await h.click('button[data-filter-clear="exclude_tag"][data-filter-value="恋爱"]');
+  const afterRemove = new URLSearchParams(h.window.location.search);
+  assert.deepEqual(afterRemove.getAll('exclude_tag'), []);
+  assert.deepEqual(afterRemove.getAll('tag_all'), ['Sci-Fi, Action']);
+  assert.equal(afterRemove.get('nsfw'), 'only');
 });
 
-test('createTaxonomyFilterPicker supports Top 20, 180ms debounced search, IME composition guard, and include/exclude mutual exclusion', async () => {
-  const modalAndShelfSlice = extractSlice('  let activeShelfPopoverCleanup = null;', '  // --- Series Detail View (/series/:id) ---');
-
-  function makeMiniNode(tagName = 'DIV') {
-    const attrs = new Map();
-    const listeners = new Map();
-    const classSet = new Set();
-    const children = [];
-    const node = {
-      tagName: tagName.toUpperCase(),
-      id: '',
-      value: '',
-      textContent: '',
-      isConnected: true,
-      style: {},
-      children,
-      _html: '',
-      classList: {
-        add(c) { classSet.add(c); },
-        remove(c) { classSet.delete(c); },
-        contains(c) { return classSet.has(c); },
-        toggle(c, force) { if (force === undefined) { if (classSet.has(c)) classSet.delete(c); else classSet.add(c); } else if (force) classSet.add(c); else classSet.delete(c); },
-      },
-      get className() { return Array.from(classSet).join(' '); },
-      set className(v) { classSet.clear(); String(v || '').split(/\s+/).filter(Boolean).forEach((c) => classSet.add(c)); },
-      setAttribute(k, v) { attrs.set(k, String(v)); },
-      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
-      addEventListener(ev, fn) {
-        if (!listeners.has(ev)) listeners.set(ev, []);
-        listeners.get(ev).push(fn);
-      },
-      removeEventListener(ev, fn) {
-        if (!listeners.has(ev)) return;
-        listeners.set(ev, listeners.get(ev).filter((f) => f !== fn));
-      },
-      dispatch(ev, payload = {}) {
-        for (const fn of (listeners.get(ev) || []).slice()) fn(payload);
-      },
-      appendChild(child) {
-        children.push(child);
-        return child;
-      },
-      remove() { this.isConnected = false; },
-      contains(target) { return target === this || children.includes(target); },
-      getBoundingClientRect() { return { left: 20, top: 80, right: 160, bottom: 116 }; },
-      focus() {},
-      querySelector(sel) {
-        if (sel === '.tax-picker-search') return this._search || null;
-        if (sel === '.tax-picker-list') return this._list || null;
-        if (sel === '.tax-picker-meta') return this._meta || null;
-        if (sel === '.tax-picker-clear-btn') return this._clear || null;
-        return null;
-      },
-      querySelectorAll(sel) {
-        if (sel === 'button[data-tax-act]') return this._actButtons || [];
-        if (sel === '.tax-picker-item') return this._items || [];
-        return [];
-      },
-    };
-    Object.defineProperty(node, 'innerHTML', {
-      get() { return this._html; },
-      set(val) {
-        this._html = String(val || '');
-        if (this._html.includes('tax-picker-search')) {
-          this._search = makeMiniNode('INPUT');
-          this._list = makeMiniNode('DIV');
-          this._meta = makeMiniNode('SPAN');
-          this._clear = this._html.includes('tax-picker-clear-btn') ? makeMiniNode('BUTTON') : null;
-        }
-        this._actButtons = [];
-        for (const m of this._html.matchAll(/<button[^>]*class="([^"]*)"[^>]*data-tax-act="(include|exclude)"[^>]*data-tax-val="([^"]*)"/g)) {
-          const btn = makeMiniNode('BUTTON');
-          btn.className = m[1];
-          btn.setAttribute('data-tax-act', m[2]);
-          btn.setAttribute('data-tax-val', m[3]);
-          this._actButtons.push(btn);
-        }
-      },
-    });
-    return node;
-  }
-
-  const body = makeMiniNode('BODY');
-  const docListeners = new Map();
-  const doc = {
-    body,
-    documentElement: { clientWidth: 1280, clientHeight: 800 },
-    createElement: (tag) => makeMiniNode(tag),
-    getElementById: () => null,
-    addEventListener(ev, fn) {
-      if (!docListeners.has(ev)) docListeners.set(ev, []);
-      docListeners.get(ev).push(fn);
-    },
-    removeEventListener(ev, fn) {
-      if (!docListeners.has(ev)) return;
-      docListeners.set(ev, docListeners.get(ev).filter((f) => f !== fn));
-    },
-  };
-
-  const ctx = vm.createContext({
-    document: doc,
-    window: { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} },
-    Set, Map, Array, Number, String, Boolean, Math, setTimeout, clearTimeout,
-    state: {},
-    esc: (v) => String(v == null ? '' : v),
-  });
-  vm.runInContext(modalAndShelfSlice, ctx);
-
-  // 1. Pure mutual-exclusion toggle helper
-  const plain = (v) => JSON.parse(JSON.stringify(v));
-  let sel = ctx.toggleTaxonomySelection([], [], '科幻, 机甲', 'include');
-  assert.deepEqual(plain(sel), { include: ['科幻, 机甲'], exclude: [] });
-  sel = ctx.toggleTaxonomySelection(sel.include, sel.exclude, '科幻, 机甲', 'exclude');
-  assert.deepEqual(plain(sel), { include: [], exclude: ['科幻, 机甲'] }, 'switching to exclude must remove from include');
-  sel = ctx.toggleTaxonomySelection(sel.include, sel.exclude, '科幻, 机甲', 'exclude');
-  assert.deepEqual(plain(sel), { include: [], exclude: [] }, 'clicking active exclude toggles it back off');
-
-  // 2. Live picker with Top 20, IME composition guard, 180ms debounce, and exclude click
+test('taxonomy filter picker supports Top 20, 180ms debounced search, IME composition guard, and include/exclude mutual exclusion', async (t) => {
   const fetchLog = [];
-  const changes = [];
-  const trigger = makeMiniNode('BUTTON');
-  ctx.createTaxonomyFilterPicker({
-    kind: 'tags',
-    label: '标签',
-    trigger,
-    include: ['热门'],
-    exclude: [],
-    isStillCurrent: () => true,
-    fetchStats: async (q) => {
-      fetchLog.push(q);
-      if (!q) {
+  const h = await bootWithPrefs(t, {
+    url: '/libraries?tag_all=%E7%83%AD%E9%97%A8',
+    prefs: { shelfExpandAdvanced: true, shelfInfiniteScroll: false },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: 'local' }];
+      if (req.pathname === '/admin/api/bookshelf/tags') {
+        const q = req.searchParams.get('q') || '';
+        fetchLog.push(q);
+        if (!q) {
+          return {
+            items: [
+              { name: '热门', count: 42 },
+              { name: '恋爱', count: 18 },
+              { name: '科幻, 机甲', count: 9 },
+            ],
+            totalUnique: 65,
+            truncated: true,
+          };
+        }
         return {
-          items: [{ name: '热门', count: 42 }, { name: '恋爱', count: 18 }],
+          items: [{ name: '冷門繁體', count: 2 }],
           totalUnique: 65,
-          truncated: true,
+          truncated: false,
         };
       }
-      return {
-        items: [{ name: '冷門繁體', count: 2 }],
-        totalUnique: 65,
-        truncated: false,
-      };
+      return undefined;
     },
-    onChange: (next) => changes.push(next),
   });
 
-  trigger.onclick({ preventDefault() {} });
-  await new Promise((r) => setImmediate(r));
+  await h.click('#f-tag');
   assert.deepEqual(fetchLog, ['']);
-  const panel = body.children[0];
-  assert.ok(panel);
-  assert.match(panel._meta.textContent, /热门前 2.*共 65 个标签/);
+  const panel = h.assertNodePresent('.tax-picker-popover[data-tax-picker="tags"]');
+  assert.match(h.assertNodePresent('.tax-picker-meta').textContent, /热门前 3.*共 65 个标签/);
 
-  // IME composing input MUST NOT trigger debounced fetch
-  panel._search.value = 'lengmen';
-  panel._search.dispatch('compositionstart');
-  panel._search.dispatch('input', { isComposing: true });
-  await new Promise((r) => setTimeout(r, 220));
+  // IME composing input MUST NOT trigger debounced fetch.
+  const searchInput = h.assertNodePresent('.tax-picker-search');
+  searchInput.value = 'lengmen';
+  searchInput.dispatchEvent(new DomEvent('compositionstart', { bubbles: true }));
+  searchInput.dispatchEvent(new DomEvent('input', { bubbles: true, isComposing: true }));
+  await h.advanceTime(220);
   assert.deepEqual(fetchLog, [''], 'input during IME composition must not fire search');
 
-  // compositionend triggers 180ms debounced search
-  panel._search.value = '冷门繁体';
-  panel._search.dispatch('compositionend');
-  await new Promise((r) => setTimeout(r, 220));
+  // compositionend triggers 180ms debounced search.
+  searchInput.value = '冷门繁体';
+  searchInput.dispatchEvent(new DomEvent('compositionend', { bubbles: true }));
+  await h.advanceTime(179);
+  assert.deepEqual(fetchLog, [''], 'debounce must wait full 180ms');
+  await h.advanceTime(1);
   assert.deepEqual(fetchLog, ['', '冷门繁体']);
 
-  // Click exclude button on the searched rare tag
-  const excBtn = panel._list._actButtons.find((b) => b.getAttribute('data-tax-act') === 'exclude' && b.getAttribute('data-tax-val') === '冷門繁體');
+  // Click exclude button on the searched rare tag -> closes popover & updates URL.
+  const excBtn = panel.querySelector('button[data-tax-act="exclude"][data-tax-val="冷門繁體"]');
   assert.ok(excBtn, 'rare tag row must render exclude button');
-  excBtn.onclick({ stopPropagation() {} });
-  assert.deepEqual(plain(changes.at(-1)), { include: ['热门'], exclude: ['冷門繁體'] });
-  assert.equal(panel.isConnected, false, 'selecting tag closes popover cleanly');
+  await h.click(excBtn);
+  h.assertNodeAbsent('.tax-picker-popover');
+  const sp1 = new URLSearchParams(h.window.location.search);
+  assert.deepEqual(sp1.getAll('tag_all'), ['热门']);
+  assert.deepEqual(sp1.getAll('exclude_tag'), ['冷門繁體']);
+
+  // Include -> Exclude mutual exclusion -> Toggle off on comma-containing tag ('科幻, 机甲').
+  await h.click('#f-tag');
+  const incComma = h.assertNodePresent('.tax-picker-popover button[data-tax-act="include"][data-tax-val="科幻, 机甲"]');
+  await h.click(incComma);
+  assert.deepEqual(new URLSearchParams(h.window.location.search).getAll('tag_all'), ['热门', '科幻, 机甲']);
+
+  await h.click('#f-tag');
+  const excComma = h.assertNodePresent('.tax-picker-popover button[data-tax-act="exclude"][data-tax-val="科幻, 机甲"]');
+  await h.click(excComma);
+  const sp2 = new URLSearchParams(h.window.location.search);
+  assert.deepEqual(sp2.getAll('tag_all'), ['热门'], 'switching to exclude must remove from include');
+  assert.deepEqual(sp2.getAll('exclude_tag'), ['冷門繁體', '科幻, 机甲']);
+
+  await h.click('#f-tag');
+  const excCommaOff = h.assertNodePresent('.tax-picker-popover button[data-tax-act="exclude"][data-tax-val="科幻, 机甲"]');
+  await h.click(excCommaOff);
+  const sp3 = new URLSearchParams(h.window.location.search);
+  assert.deepEqual(sp3.getAll('exclude_tag'), ['冷門繁體'], 'clicking active exclude toggles it back off');
 });
 
-test('bindShelfLibraryContextMenu enforces admin-only desktop right-click/Shift+F10, 1A no-delete, touch ignore, and hide redirect', async () => {
-  const ctxSlice = extractSlice('  let activeShelfPopoverCleanup = null;', '  // --- Series Detail View (/series/:id) ---');
-  const cryptSectionSlice = extractSlice('  function renderLibraryCryptSectionHTML(', '  function openWebDAVModal(');
-  const controllerSlice = extractSlice('  function createLibraryActionController(', '  async function browse115Drawer(');
-
-  function makeNode(tagName = 'DIV') {
-    const attrs = new Map();
-    const listeners = new Map();
-    const children = [];
-    const node = {
-      tagName,
-      id: '',
-      style: {},
-      offsetWidth: 180,
-      offsetHeight: 220,
-      isConnected: true,
-      children,
-      _html: '',
-      setAttribute(k, v) { attrs.set(k, String(v)); },
-      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
-      addEventListener(ev, fn) {
-        if (!listeners.has(ev)) listeners.set(ev, []);
-        listeners.get(ev).push(fn);
-      },
-      removeEventListener(ev, fn) {
-        if (!listeners.has(ev)) return;
-        listeners.set(ev, listeners.get(ev).filter((f) => f !== fn));
-      },
-      dispatch(ev, payload = {}) {
-        for (const fn of (listeners.get(ev) || []).slice()) fn(payload);
-      },
-      appendChild(c) { children.push(c); return c; },
-      remove() {
-        this.isConnected = false;
-        const idx = body.children.indexOf(this);
-        if (idx >= 0) body.children.splice(idx, 1);
-      },
-      contains(t) { return t === this; },
-      getBoundingClientRect() { return { left: 40, bottom: 90 }; },
-      focus() {},
-      closest(sel) {
-        if (sel === 'a.lib-pill[data-shelf-lib-id]' && this.getAttribute('data-shelf-lib-id')) return this;
-        return null;
-      },
-      querySelector(sel) {
-        if (sel === '.action-menu-item') return (this._menuBtns || [])[0] || null;
-        return null;
-      },
-      querySelectorAll(sel) {
-        if (sel === 'button[data-shelf-ctx-act]') return this._menuBtns || [];
-        return [];
-      },
-    };
-    Object.defineProperty(node, 'innerHTML', {
-      get() { return this._html; },
-      set(val) {
-        this._html = String(val || '');
-        this._menuBtns = [];
-        for (const m of this._html.matchAll(/<button[^>]*data-shelf-ctx-act="([^"]+)"[^>]*>([^<]*)<\/button>/g)) {
-          const btn = makeNode('BUTTON');
-          btn.setAttribute('data-shelf-ctx-act', m[1]);
-          btn.textContent = m[2];
-          this._menuBtns.push(btn);
-        }
-      },
-    });
-    return node;
-  }
-
-  const body = makeNode('BODY');
-  const doc = {
-    body,
-    documentElement: { clientWidth: 1280, clientHeight: 800 },
-    createElement: (tag) => makeNode(tag),
-    getElementById: () => null,
-    addEventListener() {},
-    removeEventListener() {},
-  };
-
-  const apiCalls = [];
-  const navigated = [];
-  const mutated = [];
-  const toasts = [];
-  const ctx = vm.createContext({
-    document: doc,
-    window: { innerWidth: 1280, innerHeight: 800, matchMedia: () => ({ matches: false }), addEventListener() {}, removeEventListener() {} },
-    Set, Map, Array, Number, String, Boolean, Math, Object, JSON, Promise, encodeURIComponent,
-    state: { auth: { authenticated: true, userId: 'admin-1', isAdmin: true }, libraries: [], taxonomies: { loaded: true } },
-    esc: (v) => String(v == null ? '' : v),
-    providerLabel: (p) => p,
-    toast: (msg, kind) => toasts.push({ msg, kind }),
-    navigate: (url) => navigated.push(url),
-    closeModal: () => {},
-    openModal: () => {},
-    confirmModal: async () => true,
-    api: async (url, opts = {}) => {
-      apiCalls.push({ url, method: opts.method || 'GET', body: opts.body });
-      return { ok: true };
+test('shelf library pill context menu enforces admin-only desktop right-click/Shift+F10, 1A no-delete, touch ignore, and hide redirect', async (t) => {
+  // 0. Non-admin user must never open shelf library context menu.
+  const nonAdmin = await bootWithPrefs(t, {
+    url: '/libraries/LIB000000000L',
+    auth: { userId: 'u-regular', role: 'user', isAdmin: false },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') {
+        return [{ id: 'LIB000000000L', name: '本地书库', providerType: 'local', enabled: true }];
+      }
+      return undefined;
     },
   });
-  vm.runInContext(ctxSlice + '\n' + cryptSectionSlice + '\n' + controllerSlice, ctx);
+  const nonAdminPill = nonAdmin.assertNodePresent('a.lib-pill[data-shelf-lib-id="LIB000000000L"]');
+  nonAdminPill.dispatchEvent(new DomEvent('contextmenu', { bubbles: true, cancelable: true, pointerType: 'mouse', clientX: 80, clientY: 80 }));
+  await nonAdmin.settle();
+  nonAdmin.assertNodeAbsent('#shelf-lib-context-menu');
 
-  const strip = makeNode('DIV');
-  const allPill = makeNode('A'); // no data-shelf-lib-id
-  const unionPill = makeNode('A');
-  unionPill.setAttribute('data-shelf-lib-id', 'LIB000000000U');
-  const localPill = makeNode('A');
-  localPill.setAttribute('data-shelf-lib-id', 'LIB000000000L');
-
-  ctx.bindShelfLibraryContextMenu({
-    stripEl: strip,
-    activeLibraryID: 'LIB000000000L',
-    libraries: [
-      { id: 'LIB000000000U', name: '联合主库', providerType: 'union', enabled: true },
-      { id: 'LIB000000000L', name: '本地书库', providerType: 'local', enabled: true },
-    ],
-    isStillCurrent: () => true,
-    onMutated: (info) => {
-      mutated.push(info);
-      if (info && info.hiddenLibraryId === 'LIB000000000L') navigated.push('/libraries');
+  // Admin bookshelf session.
+  const libs = [
+    { id: 'LIB000000000U', name: '联合主库', providerType: 'union', enabled: true },
+    { id: 'LIB000000000L', name: '本地书库', providerType: 'local', enabled: true },
+  ];
+  const h = await bootWithPrefs(t, {
+    url: '/libraries/LIB000000000L',
+    auth: { userId: 'admin-1', isAdmin: true },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return libs;
+      if (req.pathname === '/admin/api/libraries/LIB000000000U/union-refresh' && req.method === 'POST') return { ok: true };
+      if (req.pathname === '/admin/api/libraries/LIB000000000L' && req.method === 'PUT') return { ok: true };
+      return undefined;
     },
+    clearBootLogs: true,
   });
 
-  // 1. Right-click on "全部书库" pill MUST NOT open menu
-  strip.dispatch('contextmenu', { target: allPill, clientX: 50, clientY: 50, preventDefault() {} });
-  assert.equal(body.children.length, 0, 'All Libraries pill must not open context menu');
+  const strip = h.assertNodePresent('.lib-strip');
+  const allPill = strip.querySelector('a.lib-pill:not([data-shelf-lib-id])');
+  assert.ok(allPill, 'expected All Libraries pill');
+  const unionPill = h.assertNodePresent('a.lib-pill[data-shelf-lib-id="LIB000000000U"]');
+  const localPill = h.assertNodePresent('a.lib-pill[data-shelf-lib-id="LIB000000000L"]');
 
-  // 2. Touch long-press MUST NOT open menu
-  strip.dispatch('pointerdown', { pointerType: 'touch' });
-  strip.dispatch('contextmenu', { target: localPill, pointerType: 'touch', clientX: 50, clientY: 50, preventDefault() {} });
-  assert.equal(body.children.length, 0, 'touch long-press must be ignored');
+  // 1. Right-click on "全部书库" pill MUST NOT open menu.
+  allPill.dispatchEvent(new DomEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 50, clientY: 50 }));
+  await h.settle();
+  h.assertNodeAbsent('#shelf-lib-context-menu');
 
-  // 3. Desktop right-click on union pill opens menu with 6 items, union rebuild label, and ZERO delete item (1A)
-  strip.dispatch('pointerdown', { pointerType: 'mouse' });
-  strip.dispatch('contextmenu', { target: unionPill, pointerType: 'mouse', clientX: 120, clientY: 120, preventDefault() {} });
-  assert.equal(body.children.length, 1);
-  const unionMenu = body.children[0];
-  assert.deepEqual(
-    unionMenu._menuBtns.map((b) => b.getAttribute('data-shelf-ctx-act')),
-    ['sweep', 'scan', 'scrape', 'cover', 'edit', 'hide'],
-  );
-  assert.equal(unionMenu._menuBtns.find((b) => b.getAttribute('data-shelf-ctx-act') === 'scan').textContent, '重建联合书库');
+  // 2. Touch long-press MUST NOT open menu.
+  localPill.dispatchEvent(new DomEvent('pointerdown', { bubbles: true, pointerType: 'touch' }));
+  localPill.dispatchEvent(new DomEvent('contextmenu', { bubbles: true, cancelable: true, pointerType: 'touch', clientX: 50, clientY: 50 }));
+  await h.settle();
+  h.assertNodeAbsent('#shelf-lib-context-menu');
+
+  // 3. Desktop right-click on union pill opens menu with 6 items, union rebuild label, and ZERO delete item (1A).
+  unionPill.dispatchEvent(new DomEvent('pointerdown', { bubbles: true, pointerType: 'mouse' }));
+  unionPill.dispatchEvent(new DomEvent('contextmenu', { bubbles: true, cancelable: true, pointerType: 'mouse', clientX: 120, clientY: 120 }));
+  await h.settle();
+  const unionMenu = h.assertNodePresent('#shelf-lib-context-menu');
+  const unionActs = unionMenu.querySelectorAll('button[data-shelf-ctx-act]').map((b) => b.getAttribute('data-shelf-ctx-act'));
+  assert.deepEqual(unionActs, ['sweep', 'scan', 'scrape', 'cover', 'edit', 'hide']);
+  assert.equal(h.assertNodePresent('#shelf-lib-context-menu button[data-shelf-ctx-act="scan"]').textContent, '重建联合书库');
   assert.equal(/删除/.test(unionMenu.innerHTML), false, '1A forbids destructive Delete option in shelf context menu');
 
-  // Click scan on union pill -> POST union-refresh, stays on shelf (no /admin redirect!)
-  unionMenu._menuBtns.find((b) => b.getAttribute('data-shelf-ctx-act') === 'scan').onclick();
-  await new Promise((r) => setImmediate(r));
-  assert.equal(apiCalls.at(-1).url, '/admin/api/libraries/LIB000000000U/union-refresh');
-  assert.equal(navigated.length, 0, 'must stay on bookshelf without navigating to /admin');
+  // Click scan on union pill -> POST union-refresh, stays on shelf without redirecting to /admin.
+  await h.click('#shelf-lib-context-menu button[data-shelf-ctx-act="scan"]');
+  const refreshReq = h.requests.find((r) => r.pathname === '/admin/api/libraries/LIB000000000U/union-refresh');
+  assert.ok(refreshReq, 'expected POST /admin/api/libraries/LIB000000000U/union-refresh');
+  assert.equal(refreshReq.method, 'POST');
+  assert.equal(h.window.location.pathname, '/libraries/LIB000000000L', 'must stay on bookshelf without navigating to /admin');
 
-  // 4. Shift+F10 on active local pill opens menu, hiding active library redirects to /libraries
-  strip.dispatch('keydown', { key: 'F10', shiftKey: true, target: localPill, preventDefault() {} });
-  assert.equal(body.children.length, 1);
-  const localMenu = body.children[0];
-  assert.equal(localMenu._menuBtns.find((b) => b.getAttribute('data-shelf-ctx-act') === 'scan').textContent, '扫描书库');
-  localMenu._menuBtns.find((b) => b.getAttribute('data-shelf-ctx-act') === 'hide').onclick();
-  await new Promise((r) => setImmediate(r));
-  assert.equal(apiCalls.at(-1).url, '/admin/api/libraries/LIB000000000L');
-  assert.deepEqual(JSON.parse(JSON.stringify(apiCalls.at(-1).body)), { enabled: false });
-  assert.deepEqual(navigated, ['/libraries'], 'hiding active library must navigate back to All Libraries');
+  // 4. Shift+F10 on active local pill opens menu, hiding active library redirects to /libraries.
+  const freshLocalPill = h.assertNodePresent('a.lib-pill[data-shelf-lib-id="LIB000000000L"]');
+  freshLocalPill.dispatchEvent(new DomEvent('keydown', { bubbles: true, cancelable: true, key: 'F10', shiftKey: true }));
+  await h.settle();
+  assert.equal(h.assertNodePresent('#shelf-lib-context-menu button[data-shelf-ctx-act="scan"]').textContent, '扫描书库');
+
+  await h.click('#shelf-lib-context-menu button[data-shelf-ctx-act="hide"]');
+  const hideReq = h.requests.find((r) => r.pathname === '/admin/api/libraries/LIB000000000L' && r.method === 'PUT');
+  assert.ok(hideReq, 'expected PUT /admin/api/libraries/LIB000000000L');
+  assert.deepEqual(hideReq.body, { enabled: false });
+  assert.equal(h.window.location.pathname, '/libraries', 'hiding active library must navigate back to All Libraries');
 });
 
-test('bindBackdropDismiss prevents drag-out accidental close and Escape stack unwinds confirmModal -> popover -> openModal', async () => {
-  const modalSlice = extractSlice('  let modalScroll = null;', '  function confirmModal(');
-  const confirmSlice = extractSlice('  function confirmModal(', '  function xhrUploadFormData(');
-
-  function makeBackdropEl(id) {
-    const listeners = new Map();
-    return {
-      id,
-      innerHTML: '',
-      firstElementChild: null,
-      addEventListener(ev, fn) {
-        if (!listeners.has(ev)) listeners.set(ev, []);
-        listeners.get(ev).push(fn);
-      },
-      dispatch(ev, payload) {
-        for (const fn of (listeners.get(ev) || []).slice()) fn(payload);
-      },
-      contains() { return false; },
-    };
-  }
-
-  const docCapture = [];
-  const docBubble = [];
-  const elements = new Map();
-  const bodyClasses = new Set();
-  const makeRoot = (id) => {
-    const el = makeBackdropEl(id);
-    Object.defineProperty(el, 'innerHTML', {
-      get() { return this._html || ''; },
-      set(val) {
-        this._html = String(val || '');
-        this.firstElementChild = this._html ? { id: id === 'modal-root' ? 'modal-backdrop' : 'confirm-backdrop' } : null;
-        if (this._html) {
-          if (id === 'modal-root') {
-            elements.set('modal-backdrop', makeBackdropEl('modal-backdrop'));
-            elements.set('modal-close-btn', makeBackdropEl('modal-close-btn'));
-            elements.set('modal-body', makeBackdropEl('modal-body'));
-          } else {
-            elements.set('confirm-backdrop', makeBackdropEl('confirm-backdrop'));
-            elements.set('confirm-close-btn', makeBackdropEl('confirm-close-btn'));
-            elements.set('confirm-cancel-btn', makeBackdropEl('confirm-cancel-btn'));
-            elements.set('confirm-ok-btn', makeBackdropEl('confirm-ok-btn'));
-          }
-        } else if (id === 'modal-root') {
-          elements.delete('modal-backdrop');
-        } else {
-          elements.delete('confirm-backdrop');
-        }
-      },
-    });
-    elements.set(id, el);
-    return el;
-  };
-  makeRoot('modal-root');
-  makeRoot('confirm-root');
-
-  const doc = {
-    activeElement: null,
-    body: {
-      classList: { add: (c) => bodyClasses.add(c), remove: (c) => bodyClasses.delete(c) },
-      appendChild() {},
-    },
-    getElementById: (id) => elements.get(id) || null,
-    addEventListener(ev, fn, capture) {
-      if (ev !== 'keydown') return;
-      (capture ? docCapture : docBubble).push(fn);
-    },
-    removeEventListener(ev, fn, capture) {
-      if (ev !== 'keydown') return;
-      const arr = capture ? docCapture : docBubble;
-      const idx = arr.indexOf(fn);
-      if (idx >= 0) arr.splice(idx, 1);
-    },
-    dispatchEscape() {
-      let immediateStopped = false;
-      let stopped = false;
-      const ev = {
-        key: 'Escape',
-        preventDefault() {},
-        stopImmediatePropagation() { immediateStopped = true; stopped = true; },
-        stopPropagation() { stopped = true; },
-      };
-      for (const fn of docCapture.slice()) {
-        if (immediateStopped) break;
-        fn(ev);
+test('backdrop dismiss prevents drag-out accidental close and Escape stack unwinds confirmModal -> popover -> openModal', async (t) => {
+  const h = await bootWithPrefs(t, {
+    url: '/libraries',
+    prefs: { shelfExpandAdvanced: true },
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/bookshelf/tags') {
+        return { items: [{ name: '科幻', count: 10 }], totalUnique: 1, truncated: false };
       }
-      if (!stopped) {
-        for (const fn of docBubble.slice()) {
-          if (immediateStopped) break;
-          fn(ev);
-        }
-      }
+      return undefined;
     },
-  };
-
-  const ctx = vm.createContext({
-    document: doc,
-    window: { scrollX: 0, scrollY: 0, scrollTo() {} },
-    Promise, Boolean, String,
-    routeSeq: 1,
-    activeActionMenu: null,
-    state: { auth: { userId: 'u1' }, routeSeq: 1 },
-    esc: (v) => String(v == null ? '' : v),
-    ...createHtmlHelpers((v) => String(v == null ? '' : v)),
-    focusIfDesktop: () => {},
   });
-  vm.runInContext(modalSlice + '\n' + confirmSlice, ctx);
 
-  // 1. bindBackdropDismiss unit behavior
-  const bd = makeBackdropEl('test-backdrop');
-  const innerInput = { id: 'inner-input' };
-  let dismissCount = 0;
-  ctx.bindBackdropDismiss(bd, () => { dismissCount += 1; });
+  // 1. Open modal and verify backdrop dismiss rejects drag-out, reverse-drag, and right-click.
+  h.MA.core.openModal({ title: '底层弹窗', bodyHTML: '<input id="modal-inner-input">', anchored: true, stable: true });
+  const bd = h.assertNodePresent('#modal-backdrop');
+  const innerInput = h.assertNodePresent('#modal-inner-input');
 
-  // Drag from inside input onto backdrop -> MUST NOT dismiss
-  bd.dispatch('pointerdown', { button: 0, target: innerInput });
-  bd.dispatch('mousedown', { button: 0, target: innerInput });
-  bd.dispatch('pointerup', { target: bd });
-  bd.dispatch('mouseup', { target: bd });
-  bd.dispatch('click', { target: bd });
-  assert.equal(dismissCount, 0, 'drag-select from inside dialog releasing on backdrop must NOT close');
+  // Drag from inside input releasing onto backdrop -> MUST NOT dismiss.
+  innerInput.dispatchEvent(new DomEvent('pointerdown', { bubbles: true, button: 0 }));
+  innerInput.dispatchEvent(new DomEvent('mousedown', { bubbles: true, button: 0 }));
+  bd.dispatchEvent(new DomEvent('pointerup', { bubbles: true, button: 0 }));
+  bd.dispatchEvent(new DomEvent('mouseup', { bubbles: true, button: 0 }));
+  bd.dispatchEvent(new DomEvent('click', { bubbles: true, button: 0 }));
+  await h.settle();
+  h.assertNodePresent('#modal-backdrop');
 
-  // Press on backdrop, release inside dialog -> MUST NOT dismiss
-  bd.dispatch('pointerdown', { button: 0, target: bd });
-  bd.dispatch('pointerup', { target: innerInput });
-  bd.dispatch('click', { target: bd });
-  assert.equal(dismissCount, 0, 'press backdrop + release inside dialog must NOT close');
+  // Press on backdrop, release inside dialog -> MUST NOT dismiss.
+  bd.dispatchEvent(new DomEvent('pointerdown', { bubbles: true, button: 0 }));
+  innerInput.dispatchEvent(new DomEvent('pointerup', { bubbles: true, button: 0 }));
+  bd.dispatchEvent(new DomEvent('click', { bubbles: true, button: 0 }));
+  await h.settle();
+  h.assertNodePresent('#modal-backdrop');
 
-  // Right-click on backdrop -> MUST NOT dismiss
-  bd.dispatch('pointerdown', { button: 2, target: bd });
-  bd.dispatch('pointerup', { target: bd });
-  bd.dispatch('click', { target: bd });
-  assert.equal(dismissCount, 0, 'right-click on backdrop must NOT close');
+  // Right-click on backdrop -> MUST NOT dismiss.
+  bd.dispatchEvent(new DomEvent('pointerdown', { bubbles: true, button: 2 }));
+  bd.dispatchEvent(new DomEvent('pointerup', { bubbles: true, button: 2 }));
+  bd.dispatchEvent(new DomEvent('click', { bubbles: true, button: 2 }));
+  await h.settle();
+  h.assertNodePresent('#modal-backdrop');
 
-  // Clean primary click on backdrop -> DOES dismiss
-  bd.dispatch('pointerdown', { button: 0, target: bd });
-  bd.dispatch('mousedown', { button: 0, target: bd });
-  bd.dispatch('pointerup', { target: bd });
-  bd.dispatch('mouseup', { target: bd });
-  bd.dispatch('click', { target: bd });
-  assert.equal(dismissCount, 1, 'clean primary click on backdrop must dismiss');
+  // 2. Escape stack: openModal + real mid-tier shelf popover + confirmModal unwinds strictly top-down.
+  await h.click('#f-tag');
+  h.assertNodePresent('.tax-picker-popover');
 
-  // 2. Escape stack: openModal + simulated mid-tier popover + confirmModal -> 3 Escapes unwind strictly top-down
-  ctx.openModal({ title: '底层弹窗', bodyHTML: '<input id="x">', anchored: true, stable: true });
-  assert.ok(elements.get('modal-backdrop'));
+  const confirmPromise = h.MA.core.confirmModal('确认操作？');
+  h.assertNodePresent('#confirm-backdrop');
 
-  let popoverOpen = true;
-  const popoverKey = (ev) => {
-    if (ev.key !== 'Escape' || !popoverOpen) return;
-    if (doc.getElementById('confirm-backdrop')) return;
-    ev.preventDefault();
-    ev.stopImmediatePropagation();
-    popoverOpen = false;
-  };
-  doc.addEventListener('keydown', popoverKey, true);
-
-  const confirmPromise = ctx.confirmModal('确认操作？');
-  assert.ok(elements.get('confirm-backdrop'));
-
-  // 1st Escape closes ONLY confirmModal
-  doc.dispatchEscape();
+  // 1st Escape closes ONLY confirmModal (real keydown dispatches on activeElement/body so capture runs before bubble on document).
+  await h.keydown(h.document.activeElement || h.document.body, 'Escape');
   assert.equal(await confirmPromise, false);
-  assert.equal(elements.get('confirm-backdrop'), undefined, '1st Escape closes confirmModal');
-  assert.equal(popoverOpen, true, '1st Escape must NOT close mid-tier popover');
-  assert.ok(elements.get('modal-backdrop'), '1st Escape must NOT close underlying openModal');
+  h.assertNodeAbsent('#confirm-backdrop');
+  h.assertNodePresent('.tax-picker-popover');
+  h.assertNodePresent('#modal-backdrop');
 
-  // 2nd Escape closes ONLY mid-tier popover
-  doc.dispatchEscape();
-  assert.equal(popoverOpen, false, '2nd Escape closes mid-tier popover');
-  assert.ok(elements.get('modal-backdrop'), '2nd Escape must NOT close underlying openModal');
+  // 2nd Escape closes ONLY mid-tier popover.
+  await h.keydown(h.document.activeElement || h.document.body, 'Escape');
+  h.assertNodeAbsent('.tax-picker-popover');
+  h.assertNodePresent('#modal-backdrop');
 
-  // 3rd Escape closes underlying openModal
-  doc.dispatchEscape();
-  assert.equal(elements.get('modal-backdrop'), undefined, '3rd Escape closes underlying openModal');
+  // 3rd Escape closes underlying openModal.
+  await h.keydown(h.document.activeElement || h.document.body, 'Escape');
+  h.assertNodeAbsent('#modal-backdrop');
+
+  // 3. Clean primary click on backdrop DOES dismiss.
+  h.MA.core.openModal({ title: '二次弹窗', bodyHTML: '<p>body</p>' });
+  h.assertNodePresent('#modal-backdrop');
+  await h.backdropClick('#modal-backdrop');
+  h.assertNodeAbsent('#modal-backdrop');
 });
 
-test('partialResizeUpdate keeps #f-tag picker, publishers, and library pill context menu alive with fresh AbortSignal, while non-resize silent refresh closes open popovers', async () => {
-  const cryptSectionSlice = extractSlice('  function renderLibraryCryptSectionHTML(', '  function openWebDAVModal(');
-  const controllerSlice = extractSlice('  function createLibraryActionController(', '  async function browse115Drawer(');
-  const apiLog = [];
-  let closeActionMenuCalls = 0;
-  let editModalOpened = 0;
-  const h = createShelfHarness({
-    search: '?page=3',
-    pageSize: 36,
-    infinite: false,
-    apiHandler: async (url, opts = {}) => {
-      apiLog.push({ url, aborted: Boolean(opts.signal && opts.signal.aborted), signal: opts.signal || null });
-      if (opts.signal && opts.signal.aborted) {
-        const err = new Error('aborted');
-        err.name = 'AbortError';
-        throw err;
+test('partialResizeUpdate keeps #f-tag picker, publishers, and library pill context menu alive with fresh AbortSignal, while non-resize silent refresh closes open popovers', async (t) => {
+  let simCols = 7;
+  const h = createWithPrefs(t, {
+    url: '/libraries/lib1?page=3',
+    innerWidth: 1350,
+    auth: { userId: 'admin-1', isAdmin: true },
+    prefs: { shelfInfiniteScroll: false, shelfPageSize: 36 },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries' || req.pathname === '/admin/api/libraries') {
+        return [{ id: 'lib1', name: '本地书库', providerType: 'local', rootPath: '/books', enabled: true }];
       }
-      if (url === '/api/v1/libraries' || url === '/admin/api/libraries') {
-        return [{ id: 'lib1', name: '本地书库', providerType: 'local', enabled: true }];
-      }
-      if (url === '/admin/api/schedules') return { timezone: 'UTC', schedules: {} };
-      if (url === '/admin/api/metadata/overview') return {};
-      if (url === '/admin/api/sweep-prefs') return { prefs: {} };
-      if (url === '/api/v1/publishers') return ['讲谈社'];
-      if (url.startsWith('/admin/api/bookshelf/tags')) {
+      if (req.pathname === '/admin/api/schedules') return { timezone: 'UTC', schedules: {} };
+      if (req.pathname === '/admin/api/metadata/overview') return {};
+      if (req.pathname === '/admin/api/sweep-prefs') return { prefs: {} };
+      if (req.pathname === '/admin/api/localfs/probe') return { watchSupported: true, fsType: 'ext4' };
+      if (req.pathname === '/api/v1/publishers') return ['讲谈社'];
+      if (req.pathname === '/admin/api/bookshelf/tags') {
         return { items: [{ name: '科幻', count: 12 }], totalUnique: 1, truncated: false };
       }
-      if (url.startsWith('/api/v1/series?')) {
-        const params = new URLSearchParams(url.split('?')[1]);
-        const size = Number(params.get('size')) || 36;
-        const page = Number(params.get('page')) || 0;
+      if (req.pathname === '/api/v1/series') {
+        const size = Number(req.searchParams.get('size')) || 36;
+        const page = Number(req.searchParams.get('page')) || 0;
         const content = Array.from({ length: size }, (_, i) => ({ id: `s${page * size + i}`, name: '作品' }));
         return { content, totalElements: 260, totalPages: Math.ceil(260 / size) };
       }
-      return { ok: true };
+      return undefined;
+    },
+  });
+  attachGridColumnMock(h, () => simCols);
+  await h.settle();
+
+  const firstAbort = h.MA.state.shelfAbort;
+  const firstView = h.MA.state.shelfView;
+  assert.ok(firstAbort && !firstAbort.signal.aborted);
+
+  // Trigger partialResizeUpdate (7 cols -> 6 cols replaces ?page=3 with ?page=2, swaps shelfAbort & shelfView).
+  simCols = 6;
+  await h.MA.shelf.renderLibraries('lib1', { silent: true, resize: true });
+  await h.settle();
+  assert.equal(firstAbort.signal.aborted, true, 'resize refresh must abort previous shelfAbort');
+  assert.notEqual(h.MA.state.shelfView, firstView, 'resize refresh must create new shelfView');
+  assert.equal(h.MA.state.shelfAbort.signal.aborted, false, 'current shelfAbort must stay live');
+
+  // 1. Expanding advanced filters after partialResizeUpdate loads publishers with live signal.
+  await h.click('#f-adv-toggle');
+  const pubFetch = h.requests.filter((r) => r.pathname === '/api/v1/publishers').at(-1);
+  assert.ok(pubFetch && pubFetch.aborted === false, 'loadPublishers must use fresh AbortSignal after partialResizeUpdate');
+  assert.match(h.assertNodePresent('#f-pub').innerHTML, /讲谈社/);
+
+  // 2. #f-tag picker still works after partialResizeUpdate + ?page replaceState using live AbortSignal.
+  await h.click('#f-tag');
+  const tagFetch = h.requests.filter((r) => r.pathname === '/admin/api/bookshelf/tags').at(-1);
+  assert.ok(tagFetch, '#f-tag must fetch taxonomy stats after partialResizeUpdate');
+  assert.equal(tagFetch.aborted, false);
+  assert.equal(tagFetch.signal, h.MA.state.shelfAbort.signal);
+  h.assertNodePresent('.tax-picker-popover [data-tax-name="科幻"]');
+
+  // 3. Admin right-click context menu on library pill still executes async edit flow after partialResizeUpdate.
+  const libPill = h.assertNodePresent('a.lib-pill[data-shelf-lib-id="lib1"]');
+  libPill.dispatchEvent(new DomEvent('contextmenu', { bubbles: true, cancelable: true, pointerType: 'mouse', clientX: 80, clientY: 90 }));
+  await h.settle();
+  h.assertNodePresent('#shelf-lib-context-menu');
+  await h.click('#shelf-lib-context-menu button[data-shelf-ctx-act="edit"]');
+  h.assertNodePresent('#modal-backdrop');
+  h.MA.core.closeModal();
+  h.assertNodeAbsent('#modal-backdrop');
+
+  // 4. Non-resize silent:true full refresh automatically closes any open shelf popover before replacing content.
+  await h.click('#f-tag');
+  const openPopover = h.assertNodePresent('.tax-picker-popover[data-tax-picker="tags"]');
+  assert.equal(openPopover.isConnected, true);
+  await h.MA.shelf.renderLibraries('lib1', { silent: true });
+  await h.settle();
+  assert.equal(openPopover.isConnected, false, 'non-resize silent refresh must close and remove open popover');
+  h.assertNodeAbsent('.tax-picker-popover');
+});
+
+test('taxonomy filter picker increments fetchSeq during 180ms debounce and compositionstart to drop late stale responses', async (t) => {
+  const pendingFetches = [];
+  const h = await bootWithPrefs(t, {
+    url: '/libraries',
+    prefs: { shelfExpandAdvanced: true },
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/bookshelf/tags') {
+        const d = createDeferred();
+        pendingFetches.push({ q: req.searchParams.get('q') || '', deferred: d });
+        return d.promise;
+      }
+      return undefined;
     },
   });
 
-  function makeMiniNode(tagName = 'DIV') {
-    const attrs = new Map();
-    const listeners = new Map();
-    const classSet = new Set();
-    const children = [];
-    const node = {
-      tagName: tagName.toUpperCase(),
-      id: '',
-      value: '',
-      textContent: '',
-      isConnected: true,
-      style: {},
-      offsetWidth: 180,
-      offsetHeight: 220,
-      children,
-      _html: '',
-      classList: {
-        add(c) { classSet.add(c); },
-        remove(c) { classSet.delete(c); },
-        contains(c) { return classSet.has(c); },
-        toggle(c, force) { if (force === undefined) { if (classSet.has(c)) classSet.delete(c); else classSet.add(c); } else if (force) classSet.add(c); else classSet.delete(c); },
-      },
-      get className() { return Array.from(classSet).join(' '); },
-      set className(v) { classSet.clear(); String(v || '').split(/\s+/).filter(Boolean).forEach((c) => classSet.add(c)); },
-      setAttribute(k, v) { attrs.set(k, String(v)); },
-      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
-      addEventListener(ev, fn) {
-        if (!listeners.has(ev)) listeners.set(ev, []);
-        listeners.get(ev).push(fn);
-      },
-      removeEventListener(ev, fn) {
-        if (!listeners.has(ev)) return;
-        listeners.set(ev, listeners.get(ev).filter((f) => f !== fn));
-      },
-      dispatch(ev, payload = {}) {
-        for (const fn of (listeners.get(ev) || []).slice()) fn(payload);
-      },
-      appendChild(child) { children.push(child); return child; },
-      remove() {
-        this.isConnected = false;
-        const idx = body.children.indexOf(this);
-        if (idx >= 0) body.children.splice(idx, 1);
-      },
-      contains(target) { return target === this || children.includes(target); },
-      getBoundingClientRect() { return { left: 20, top: 80, right: 160, bottom: 116 }; },
-      focus() {},
-      closest(sel) {
-        if (sel === 'a.lib-pill[data-shelf-lib-id]' && this.getAttribute('data-shelf-lib-id')) return this;
-        return null;
-      },
-      querySelector(sel) {
-        if (sel === '.tax-picker-search') return this._search || null;
-        if (sel === '.tax-picker-list') return this._list || null;
-        if (sel === '.tax-picker-meta') return this._meta || null;
-        if (sel === '.tax-picker-clear-btn') return this._clear || null;
-        if (sel === '.action-menu-item') return (this._menuBtns || [])[0] || null;
-        return null;
-      },
-      querySelectorAll(sel) {
-        if (sel === 'button[data-tax-act]') return this._actButtons || [];
-        if (sel === '.tax-picker-item') return this._items || [];
-        if (sel === 'button[data-shelf-ctx-act]') return this._menuBtns || [];
-        return [];
-      },
-    };
-    Object.defineProperty(node, 'innerHTML', {
-      get() { return this._html; },
-      set(val) {
-        this._html = String(val || '');
-        if (this._html.includes('tax-picker-search')) {
-          this._search = makeMiniNode('INPUT');
-          this._list = makeMiniNode('DIV');
-          this._meta = makeMiniNode('SPAN');
-          this._clear = this._html.includes('tax-picker-clear-btn') ? makeMiniNode('BUTTON') : null;
-        }
-        this._actButtons = [];
-        for (const m of this._html.matchAll(/<button[^>]*class="([^"]*)"[^>]*data-tax-act="(include|exclude)"[^>]*data-tax-val="([^"]*)"/g)) {
-          const btn = makeMiniNode('BUTTON');
-          btn.className = m[1];
-          btn.setAttribute('data-tax-act', m[2]);
-          btn.setAttribute('data-tax-val', m[3]);
-          this._actButtons.push(btn);
-        }
-        this._menuBtns = [];
-        for (const m of this._html.matchAll(/<button[^>]*data-shelf-ctx-act="([^"]+)"[^>]*>([^<]*)<\/button>/g)) {
-          const btn = makeMiniNode('BUTTON');
-          btn.setAttribute('data-shelf-ctx-act', m[1]);
-          btn.textContent = m[2];
-          this._menuBtns.push(btn);
-        }
-      },
-    });
-    return node;
-  }
-
-  const body = makeMiniNode('BODY');
-  const libStrip = makeMiniNode('DIV');
-  const libPill = makeMiniNode('A');
-  libPill.setAttribute('data-shelf-lib-id', 'lib1');
-  h.doc.body = body;
-  h.doc.createElement = (tag) => makeMiniNode(tag);
-  h.doc.addEventListener = () => {};
-  h.doc.removeEventListener = () => {};
-  h.ctx.closeActionMenu = () => { closeActionMenuCalls += 1; };
-  h.ctx.toast = () => {};
-  h.ctx.openModal = () => { editModalOpened += 1; };
-  h.ctx.closeModal = () => {};
-  h.ctx.confirmModal = async () => true;
-  vm.runInContext(cryptSectionSlice + '\n' + controllerSlice, h.ctx);
-
-  // Patch page-content.querySelector to return our libStrip on full shelf render.
-  const origRenderShell = h.ctx.renderShell;
-  h.ctx.renderShell = (...args) => {
-    origRenderShell(...args);
-    const pc = h.doc.getElementById('page-content');
-    const origQS = pc.querySelector.bind(pc);
-    pc.querySelector = (sel) => (sel === '.lib-strip' ? libStrip : origQS(sel));
-  };
-
-  h.doc.getElementById('page-content').clientWidth = 1286;
-  h.win.innerWidth = 1350;
-  await h.ctx.renderLibraries('lib1');
-  const firstAbort = h.ctx.state.shelfAbort;
-  const firstView = h.ctx.state.shelfView;
-  assert.ok(firstAbort && !firstAbort.signal.aborted);
-
-  // Trigger partialResizeUpdate (changes column count -> page=3 replaced to page=2, replaces shelfAbort & shelfView)
-  h.doc.getElementById('page-content').clientWidth = 1140;
-  await h.ctx.renderLibraries('lib1', { silent: true, resize: true });
-  assert.equal(firstAbort.signal.aborted, true, 'resize refresh must abort previous shelfAbort');
-  assert.notEqual(h.ctx.state.shelfView, firstView, 'resize refresh must create new shelfView');
-  assert.equal(h.ctx.state.shelfAbort.signal.aborted, false, 'current shelfAbort must stay live');
-
-  // 1. #f-tag picker still works after partialResizeUpdate + ?page replaceState, using fresh non-aborted AbortSignal
-  const tagTrigger = h.doc.getElementById('f-tag');
-  tagTrigger.onclick({ preventDefault() {} });
-  await new Promise((r) => setImmediate(r));
-  const tagFetch = apiLog.filter((entry) => entry.url.startsWith('/admin/api/bookshelf/tags')).at(-1);
-  assert.ok(tagFetch, '#f-tag must fetch taxonomy stats after partialResizeUpdate');
-  assert.equal(tagFetch.aborted, false, '#f-tag must use live state.shelfAbort.signal rather than aborted first-render signal');
-  assert.equal(tagFetch.signal, h.ctx.state.shelfAbort.signal);
-  assert.equal(body.children.length, 1, 'tag popover must mount on document.body');
-  assert.match(body.children[0]._list.innerHTML, /data-tax-name="科幻"/, 'tag popover must render items instead of stalling on stale renderedView');
-
-  // 2. Expanding advanced filters after partialResizeUpdate loads publishers with live signal
-  const advPanel = h.doc.getElementById('filter-advanced-panel');
-  advPanel.hidden = true;
-  h.doc.getElementById('f-adv-toggle').onclick();
-  await new Promise((r) => setImmediate(r));
-  const pubFetch = apiLog.filter((entry) => entry.url === '/api/v1/publishers').at(-1);
-  assert.ok(pubFetch && pubFetch.aborted === false, 'loadPublishers must use fresh AbortSignal after partialResizeUpdate');
-  assert.match(h.doc.getElementById('f-pub').innerHTML, /讲谈社/, '#f-pub must populate after partialResizeUpdate');
-
-  // 3. Admin right-click context menu on library pill still executes async edit flow after partialResizeUpdate
-  libStrip.dispatch('contextmenu', { target: libPill, pointerType: 'mouse', clientX: 80, clientY: 90, preventDefault() {} });
-  const ctxMenu = body.children.find((el) => el.id === 'shelf-lib-context-menu');
-  assert.ok(ctxMenu, 'right-click on library pill must open context menu after partialResizeUpdate');
-  ctxMenu._menuBtns.find((b) => b.getAttribute('data-shelf-ctx-act') === 'edit').onclick();
-  await new Promise((r) => setImmediate(r));
-  assert.equal(editModalOpened, 1, 'async edit action must pass isToolbarCurrent and open edit modal after partialResizeUpdate');
-
-  // 4. Non-resize silent:true full refresh automatically closes any open shelf popover & action menu before replacing content.innerHTML
-  tagTrigger.onclick({ preventDefault() {} });
-  await new Promise((r) => setImmediate(r));
-  const openPopover = body.children.find((el) => el.getAttribute('data-tax-picker') === 'tags');
-  assert.ok(openPopover && openPopover.isConnected, 'popover must be open before silent full refresh');
-  const prevCloseActionMenuCalls = closeActionMenuCalls;
-  await h.ctx.renderLibraries('lib1', { silent: true });
-  assert.equal(openPopover.isConnected, false, 'non-resize silent refresh must close and remove open popover');
-  assert.equal(body.children.length, 0, 'no orphan popover may remain on document.body after silent full refresh');
-  assert.ok(closeActionMenuCalls > prevCloseActionMenuCalls, 'non-resize silent refresh must also call closeActionMenu(false)');
-});
-
-test('createTaxonomyFilterPicker increments fetchSeq during 180ms debounce and compositionstart to drop late stale responses', async () => {
-  const modalAndShelfSlice = extractSlice('  let activeShelfPopoverCleanup = null;', '  // --- Series Detail View (/series/:id) ---');
-
-  function makeMiniNode(tagName = 'DIV') {
-    const attrs = new Map();
-    const listeners = new Map();
-    const classSet = new Set();
-    const children = [];
-    const node = {
-      tagName: tagName.toUpperCase(),
-      id: '',
-      value: '',
-      textContent: '',
-      isConnected: true,
-      style: {},
-      children,
-      _html: '',
-      classList: {
-        add(c) { classSet.add(c); },
-        remove(c) { classSet.delete(c); },
-        contains(c) { return classSet.has(c); },
-        toggle(c, force) { if (force === undefined) { if (classSet.has(c)) classSet.delete(c); else classSet.add(c); } else if (force) classSet.add(c); else classSet.delete(c); },
-      },
-      get className() { return Array.from(classSet).join(' '); },
-      set className(v) { classSet.clear(); String(v || '').split(/\s+/).filter(Boolean).forEach((c) => classSet.add(c)); },
-      setAttribute(k, v) { attrs.set(k, String(v)); },
-      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
-      addEventListener(ev, fn) {
-        if (!listeners.has(ev)) listeners.set(ev, []);
-        listeners.get(ev).push(fn);
-      },
-      removeEventListener(ev, fn) {
-        if (!listeners.has(ev)) return;
-        listeners.set(ev, listeners.get(ev).filter((f) => f !== fn));
-      },
-      dispatch(ev, payload = {}) {
-        for (const fn of (listeners.get(ev) || []).slice()) fn(payload);
-      },
-      appendChild(child) { children.push(child); return child; },
-      remove() { this.isConnected = false; },
-      contains(target) { return target === this || children.includes(target); },
-      getBoundingClientRect() { return { left: 20, top: 80, right: 160, bottom: 116 }; },
-      focus() {},
-      querySelector(sel) {
-        if (sel === '.tax-picker-search') return this._search || null;
-        if (sel === '.tax-picker-list') return this._list || null;
-        if (sel === '.tax-picker-meta') return this._meta || null;
-        if (sel === '.tax-picker-clear-btn') return this._clear || null;
-        return null;
-      },
-      querySelectorAll() { return []; },
-    };
-    Object.defineProperty(node, 'innerHTML', {
-      get() { return this._html; },
-      set(val) {
-        this._html = String(val || '');
-        if (this._html.includes('tax-picker-search')) {
-          this._search = makeMiniNode('INPUT');
-          this._list = makeMiniNode('DIV');
-          this._meta = makeMiniNode('SPAN');
-          this._clear = null;
-        }
-      },
-    });
-    return node;
-  }
-
-  const body = makeMiniNode('BODY');
-  const doc = {
-    body,
-    documentElement: { clientWidth: 1280, clientHeight: 800 },
-    createElement: (tag) => makeMiniNode(tag),
-    getElementById: () => null,
-    addEventListener() {},
-    removeEventListener() {},
-  };
-
-  const ctx = vm.createContext({
-    document: doc,
-    window: { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} },
-    Set, Map, Array, Number, String, Boolean, Math, setTimeout, clearTimeout,
-    state: {},
-    esc: (v) => String(v == null ? '' : v),
-  });
-  vm.runInContext(modalAndShelfSlice, ctx);
-
-  const pendingFetches = [];
-  const trigger = makeMiniNode('BUTTON');
-  ctx.createTaxonomyFilterPicker({
-    kind: 'tags',
-    label: '标签',
-    trigger,
-    include: [],
-    exclude: [],
-    isStillCurrent: () => true,
-    fetchStats: (q) => new Promise((resolve) => {
-      pendingFetches.push({ q, resolve });
-    }),
-    onChange: () => {},
-  });
-
-  // 1. Open starts initial Top-20 fetch (seq=1), still in flight
-  trigger.onclick({ preventDefault() {} });
+  // 1. Open starts initial Top-20 fetch (seq=1), still in flight.
+  await h.click('#f-tag');
   assert.equal(pendingFetches.length, 1);
   assert.equal(pendingFetches[0].q, '');
-  const panel = body.children[0];
+  const searchInput = h.assertNodePresent('.tax-picker-search');
+  const listEl = h.assertNodePresent('.tax-picker-list');
 
-  // 2. User starts typing 'abc' -> scheduleSearch increments fetchSeq immediately (seq=2) during 180ms debounce window
-  panel._search.value = 'abc';
-  panel._search.dispatch('input', { isComposing: false });
+  // 2. Typing 'abc' increments fetchSeq immediately during 180ms debounce window; stale Top-20 response is dropped.
+  await h.input(searchInput, 'abc');
+  pendingFetches[0].deferred.resolve({ items: [{ name: '旧热门标签', count: 99 }], totalUnique: 99, truncated: true });
+  await h.flushMicrotasks();
+  assert.doesNotMatch(listEl.innerHTML, /旧热门标签/, 'stale response arriving inside 180ms debounce window must be dropped');
 
-  // Stale initial Top-20 response lands inside the 180ms debounce window -> MUST be dropped
-  pendingFetches[0].resolve({ items: [{ name: '旧热门标签', count: 99 }], totalUnique: 99, truncated: true });
-  await new Promise((r) => setImmediate(r));
-  assert.doesNotMatch(panel._list.innerHTML, /旧热门标签/, 'stale response arriving inside 180ms debounce window must be dropped');
-
-  // 3. Let 180ms debounce fire fetch for 'abc' (seq=3), then start IME composition -> fetchSeq increments (seq=4)
-  await new Promise((r) => setTimeout(r, 220));
+  // 3. Let 180ms debounce fire fetch for 'abc', then start IME composition -> late 'abc' response is dropped.
+  await h.advanceTime(180);
   assert.equal(pendingFetches.length, 2);
   assert.equal(pendingFetches[1].q, 'abc');
-  panel._search.dispatch('compositionstart');
+  searchInput.dispatchEvent(new DomEvent('compositionstart', { bubbles: true }));
+  pendingFetches[1].deferred.resolve({ items: [{ name: '中间态标签', count: 10 }], totalUnique: 99, truncated: false });
+  await h.flushMicrotasks();
+  assert.doesNotMatch(listEl.innerHTML, /中间态标签/, 'in-flight response arriving after compositionstart must be dropped');
 
-  // Stale 'abc' response arrives during IME composition -> MUST be dropped
-  pendingFetches[1].resolve({ items: [{ name: '中间态标签', count: 10 }], totalUnique: 99, truncated: false });
-  await new Promise((r) => setImmediate(r));
-  assert.doesNotMatch(panel._list.innerHTML, /中间态标签/, 'in-flight response arriving after compositionstart must be dropped');
-
-  // 4. IME composition finishes with '最终标签' -> renders cleanly
-  panel._search.value = '最终标签';
-  panel._search.dispatch('compositionend');
-  await new Promise((r) => setTimeout(r, 220));
+  // 4. IME composition finishes with '最终标签' -> renders cleanly.
+  searchInput.value = '最终标签';
+  searchInput.dispatchEvent(new DomEvent('compositionend', { bubbles: true }));
+  await h.advanceTime(180);
   assert.equal(pendingFetches.length, 3);
   assert.equal(pendingFetches[2].q, '最终标签');
-  pendingFetches[2].resolve({ items: [{ name: '最终标签', count: 5 }], totalUnique: 99, truncated: false });
-  await new Promise((r) => setImmediate(r));
-  assert.match(panel._list.innerHTML, /data-tax-name="最终标签"/);
+  pendingFetches[2].deferred.resolve({ items: [{ name: '最终标签', count: 5 }], totalUnique: 99, truncated: false });
+  await h.settle();
+  h.assertNodePresent('.tax-picker-list [data-tax-name="最终标签"]');
+});
+
+// ---------------------------------------------------------------------------
+// 6. X-FK115-Catalog-Revision Sync & Cover Version Bumping
+// ---------------------------------------------------------------------------
+
+test('X-FK115-Catalog-Revision header and auth status catalogRevision bump cover version monotonically', async (t) => {
+  let seriesRev = '10';
+  let authRev = 10;
+  const h = await bootWithPrefs(t, {
+    url: '/libraries',
+    auth: { userId: 'u1', catalogRevision: 10 },
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/auth/status') {
+        return { ...DEFAULT_AUTH, userId: 'u1', catalogRevision: authRev };
+      }
+      if (req.pathname === '/api/v1/series') {
+        return mockResponse(
+          200,
+          { content: [{ id: 's1', name: 'Work 1' }], totalElements: 1, totalPages: 1 },
+          { 'X-FK115-Catalog-Revision': seriesRev },
+        );
+      }
+      return undefined;
+    },
+    clearBootLogs: true,
+  });
+
+  assert.equal(h.MA.state.catalogRev, 10);
+  assert.equal(h.localStorage.getItem('fk115_catalog_rev_u1'), '10');
+  const initialCoverVer = h.MA.state.coverVer;
+
+  // Same or lower catalog revision header must NOT bump coverVer.
+  seriesRev = '10';
+  await h.MA.core.api('/api/v1/series');
+  assert.equal(h.MA.state.coverVer, initialCoverVer);
+  seriesRev = '8';
+  await h.MA.core.api('/api/v1/series');
+  assert.equal(h.MA.state.coverVer, initialCoverVer);
+
+  // Strictly higher X-FK115-Catalog-Revision bumps coverVer and persists to localStorage.
+  seriesRev = '15';
+  await h.MA.core.api('/api/v1/series');
+  assert.equal(h.MA.state.catalogRev, 15);
+  assert.equal(h.localStorage.getItem('fk115_catalog_rev_u1'), '15');
+  assert.ok(h.MA.state.coverVer > initialCoverVer);
+
+  // BFCache pageshow observing an even newer catalogRevision bumps coverVer and reroutes.
+  const beforeBfcacheVer = h.MA.state.coverVer;
+  const beforeBfcacheSeq = h.MA.state.routeSeq;
+  authRev = 21;
+  dispatchPageshow(h, true);
+  await h.settle();
+  assert.equal(h.MA.state.catalogRev, 21);
+  assert.ok(h.MA.state.coverVer > beforeBfcacheVer);
+  assert.ok(h.MA.state.routeSeq > beforeBfcacheSeq);
+});
+
+test('filter form serializes q, sort, read_status, publisher, author into URL query, renders chips, and clears all', async (t) => {
+  const h = await bootWithPrefs(t, {
+    url: '/libraries/lib1?page=2',
+    prefs: { shelfInfiniteScroll: false, shelfExpandAdvanced: true },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: 'local' }];
+      if (req.pathname === '/api/v1/publishers') return ['集英社', '讲谈社'];
+      if (req.pathname === '/api/v1/series') {
+        return { content: [{ id: 's1', libraryId: 'lib1', name: '海贼王' }], totalElements: 1, totalPages: 1 };
+      }
+      return undefined;
+    },
+    clearBootLogs: true,
+  });
+
+  await h.input('#f-q', '海贼');
+  await h.input('#f-author', '尾田');
+  h.assertNodePresent('#f-sort').value = 'bgmScore,desc';
+  h.assertNodePresent('#f-read').value = 'IN_PROGRESS';
+  h.assertNodePresent('#f-pub').value = '集英社';
+  await h.submit('#filter-form');
+
+  const sp = new URLSearchParams(h.window.location.search);
+  assert.equal(sp.get('page'), null, 'submitting filters must strip stale page param');
+  assert.equal(sp.get('q'), '海贼');
+  assert.equal(sp.get('sort'), 'bgmScore,desc');
+  assert.equal(sp.get('read_status'), 'IN_PROGRESS');
+  assert.equal(sp.get('publisher'), '集英社');
+  assert.equal(sp.get('author'), '尾田');
+
+  const seriesReq = h.requests.filter((r) => r.pathname === '/api/v1/series').at(-1);
+  assert.ok(seriesReq);
+  assert.equal(seriesReq.searchParams.get('search'), '海贼');
+  assert.equal(seriesReq.searchParams.get('sort'), 'bgmScore,desc');
+  assert.equal(seriesReq.searchParams.get('read_status'), 'IN_PROGRESS');
+  assert.equal(seriesReq.searchParams.get('publisher'), '集英社');
+  assert.equal(seriesReq.searchParams.get('author'), '尾田');
+
+  const activeHtml = h.assertNodePresent('#f-active').innerHTML;
+  assert.match(activeHtml, /关键词<strong>海贼<\/strong>/);
+  assert.match(activeHtml, /阅读<strong>阅读中<\/strong>/);
+  assert.match(activeHtml, /出版社<strong>集英社<\/strong>/);
+  assert.match(activeHtml, /作者<strong>尾田<\/strong>/);
+  h.assertNodePresent('#f-clear-all');
+
+  await h.click('#f-clear-all');
+  assert.equal(h.window.location.pathname + h.window.location.search, '/libraries/lib1');
+  h.assertNodeAbsent('#f-clear-all');
+});
+
+test('route or filter change aborts in-flight infinite scroll page and blocks stale 401 takeover or DOM pollution', async (t) => {
+  const page1Gate = createDeferred();
+  const h = await bootWithPrefs(t, {
+    url: '/libraries/lib1',
+    prefs: { shelfInfiniteScroll: true, shelfPageSize: 12 },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      if (req.pathname === '/api/v1/series') {
+        const p = Number(req.searchParams.get('page'));
+        if (p === 1 && !req.searchParams.get('search')) return page1Gate.promise;
+        if (req.searchParams.get('search') === 'filtered') {
+          return { content: [{ id: 's_filtered', name: 'Filtered Work' }], totalElements: 1, totalPages: 1 };
+        }
+        return { content: [{ id: 's0', name: 'Initial Work' }], totalElements: 3, totalPages: 3 };
+      }
+      return undefined;
+    },
+    clearBootLogs: true,
+  });
+
+  h.assertNodePresent('#shelf-sentinel').setBoundingRect({ top: 3000, left: 0, width: 320, height: 20 });
+  const oldAbort = h.MA.state.shelfAbort;
+  h.intersectionObservers[0].trigger(true);
+  await h.flushMicrotasks();
+  const inFlightPage1 = h.requests.find((r) => r.pathname === '/api/v1/series' && r.searchParams.get('page') === '1');
+  assert.ok(inFlightPage1, 'expected page 1 load-more request to be in flight');
+
+  // User submits a filter while page 1 is in flight -> old AbortController aborts immediately.
+  await h.input('#f-q', 'filtered');
+  await h.submit('#filter-form');
+  assert.equal(oldAbort.signal.aborted, true);
+  assert.equal(inFlightPage1.aborted, true);
+
+  // Even if the stale page 1 returns a 401 afterwards, it must neither redirect to /login nor pollute the filtered grid.
+  page1Gate.resolve(mockResponse(401, { error: 'UNAUTHORIZED' }));
+  await h.settle();
+  assert.equal(h.window.location.pathname, '/libraries/lib1');
+  assert.equal(h.MA.state.auth.authenticated, true);
+  const cards = h.document.querySelectorAll('#library-cards [data-series-id]').map((c) => c.getAttribute('data-series-id'));
+  assert.deepEqual(cards, ['s_filtered']);
+});
+
+test('live 401 and 409 USER_CONTEXT_MISMATCH trigger session recovery and re-route cleanly', async (t) => {
+  // 1. Live 409 USER_CONTEXT_MISMATCH scrubs DOM and re-fetches /admin/api/auth/status.
+  let switchedTo = null;
+  const h409 = await bootWithPrefs(t, {
+    url: '/libraries/lib1',
+    auth: { userId: 'u1' },
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/auth/status' && switchedTo) return switchedTo;
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      if (req.pathname === '/api/v1/series') {
+        return { content: [{ id: 's1', name: switchedTo ? 'U2 Work' : 'U1 Work' }], totalElements: 1, totalPages: 1 };
+      }
+      if (req.pathname === '/api/v1/stale-write') {
+        return mockResponse(409, { error: 'USER_CONTEXT_MISMATCH' });
+      }
+      return undefined;
+    },
+    clearBootLogs: true,
+  });
+
+  switchedTo = { ...DEFAULT_AUTH, userId: 'u2', username: 'reader2', isAdmin: false, role: 'user' };
+  await assert.rejects(
+    h409.MA.core.api('/api/v1/stale-write'),
+    (err) => err && err.status === 409 && err.code === 'USER_CONTEXT_MISMATCH' && err.recovered === true,
+  );
+  await h409.settle();
+  assert.equal(h409.MA.state.auth.userId, 'u2');
+  assert.match(h409.assertNodePresent('#library-cards').textContent, /U2 Work/);
+  assert.equal(h409.assertNodePresent('#library-cards').getAttribute('data-user-id'), 'u2');
+
+  // 2. Live 401 clears DOM and redirects to /login?redirect=...
+  const h401 = await bootWithPrefs(t, {
+    url: '/libraries/lib1?q=test',
+    auth: { userId: 'u1' },
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/auth/status') return { claimed: true, authenticated: false, userId: '' };
+      if (req.pathname === '/api/v1/expired-call') return mockResponse(401, { error: 'UNAUTHORIZED' });
+      return undefined;
+    },
+    clearBootLogs: true,
+  });
+  h401.MA.state.auth = { ...DEFAULT_AUTH, userId: 'u1' };
+  await assert.rejects(
+    h401.MA.core.api('/api/v1/expired-call'),
+    (err) => err && err.status === 401 && err.recovered === true,
+  );
+  await h401.settle();
+  assert.equal(h401.window.location.pathname, '/login');
+  assert.match(h401.window.location.search, /redirect=%2Flibraries%2Flib1%3Fq%3Dtest/);
+  h401.assertNodePresent('#login-form');
+});
+
+test('clicking a shelf card into series detail and calling history.back() restores shelf anchor pages', async (t) => {
+  const requestedPages = [];
+  const h = await bootWithPrefs(t, {
+    url: '/libraries/lib1',
+    prefs: { shelfInfiniteScroll: true, shelfPageSize: 12 },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib1', name: '主库', providerType: '115' }];
+      if (req.pathname === '/api/v1/series') {
+        const p = Number(req.searchParams.get('page'));
+        requestedPages.push(p);
+        return { content: [{ id: `s${p}`, libraryId: 'lib1', name: `Series ${p}` }], totalElements: 5, totalPages: 5 };
+      }
+      if (req.pathname === '/admin/api/series/s1/detail') return makeSeriesDetail('s1', { name: 'Series 1' });
+      return undefined;
+    },
+  });
+
+  h.assertNodePresent('#shelf-sentinel').setBoundingRect({ top: 3000, left: 0, width: 320, height: 20 });
+  h.intersectionObservers[0].trigger(true);
+  await h.settle();
+  assert.equal(h.document.querySelectorAll('#library-cards [data-series-id]').length, 2);
+
+  // Clicking the 2nd card records shelfAnchor into history.state and navigates to /series/s1.
+  const card1 = h.assertNodePresent('#library-cards a.poster-card[data-series-id="s1"]');
+  await h.click(card1);
+  assert.equal(h.window.location.pathname, '/series/s1');
+  assert.match(h.document.title, /Series 1/);
+
+  // Browser back dispatches popstate with saved shelfAnchor and restores both pages [0, 1].
+  requestedPages.length = 0;
+  h.window.history.back();
+  await h.settle();
+  assert.equal(h.window.location.pathname, '/libraries/lib1');
+  assert.deepEqual(requestedPages, [0, 1]);
+  assert.equal(h.document.querySelectorAll('#library-cards [data-series-id]').length, 2);
 });
