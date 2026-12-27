@@ -1313,3 +1313,127 @@ func TestClassifyWindowsConnRefused(t *testing.T) {
 		})
 	}
 }
+
+func TestSanitizeTextRedactsKoboTokensAnd468CharMAFBGroups(t *testing.T) {
+	t.Parallel()
+
+	// 1. isSafeDiagnosticRoute rejects raw /kobo/<token> paths and keeps only /kobo, /kobo/{token}, /kobo/[redacted].
+	for _, unsafe := range []string{
+		"/kobo/real-secret-token-123/v1/library/sync",
+		"/kobo/real-secret-token-123",
+		"/kobo/[redacted]leak/v1/library/sync",
+		"/kobo/{token}leak/v1/library/sync",
+	} {
+		if isSafeDiagnosticRoute(unsafe) {
+			t.Errorf("isSafeDiagnosticRoute(%q) = true, want false", unsafe)
+		}
+	}
+	for _, safe := range []string{
+		"/kobo",
+		"/kobo/{token}",
+		"/kobo/{token}/v1/library/sync",
+		"/kobo/[redacted]",
+		"/kobo/[redacted]/v1/library/sync",
+	} {
+		if !isSafeDiagnosticRoute(safe) {
+			t.Errorf("isSafeDiagnosticRoute(%q) = false, want true", safe)
+		}
+	}
+
+	// 2. SanitizeText redacts raw Kobo tokens in routes and stack traces into /kobo/{token}.
+	koboCases := []struct {
+		name      string
+		in        string
+		want      string
+		forbidden string
+	}{
+		{
+			name:      "kobo library sync route",
+			in:        "GET /kobo/real-secret-token-99/v1/library/sync 200",
+			want:      "GET /kobo/{token}/v1/library/sync 200",
+			forbidden: "real-secret-token-99",
+		},
+		{
+			name:      "kobo double slash and stack trace",
+			in:        "panic handling //kobo/topSecretKoboTok/v1/books/1/download at /srv/app/kobo.go:42",
+			want:      "panic handling /kobo/{token}/v1/books/1/download at [redacted-path]:42",
+			forbidden: "topSecretKoboTok",
+		},
+		{
+			name:      "kobo bare token route in parens",
+			in:        "route=(/kobo/secretTokXYZ) failed",
+			want:      "route=(/kobo/{token}) failed",
+			forbidden: "secretTokXYZ",
+		},
+		{
+			name:      "kobo token with bracket prefix forgery",
+			in:        "GET /kobo/[redacted]secretTok/v1/library/sync 500",
+			want:      "GET /kobo/{token}/v1/library/sync 500",
+			forbidden: "secretTok",
+		},
+		{
+			name:      "kobo already redacted placeholders preserved",
+			in:        "GET /kobo/{token}/v1/library/sync and /kobo/[redacted]/v1/init 200",
+			want:      "GET /kobo/{token}/v1/library/sync and /kobo/[redacted]/v1/init 200",
+			forbidden: "never-matches",
+		},
+		{
+			name:      "kobo traversal still redacted completely",
+			in:        "GET /kobo/secretTok/../../etc/passwd 404",
+			want:      "GET [redacted-path] 404",
+			forbidden: "secretTok",
+		},
+	}
+	for _, tc := range koboCases {
+		t.Run("kobo/"+tc.name, func(t *testing.T) {
+			got := SanitizeText(tc.in)
+			if tc.forbidden != "never-matches" && strings.Contains(got, tc.forbidden) {
+				t.Fatalf("SanitizeText(%q) leaked %q in %q", tc.in, tc.forbidden, got)
+			}
+			if got != tc.want {
+				t.Fatalf("SanitizeText(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+
+	// 3. 4/6/8-char grouped MAFB feedback codes (hyphen, space, underscore, dot, compact prefix) are redacted.
+	mafbCodes := []string{
+		"MAFB-2345-6789-ABCD-EFGH",
+		"MAFB-2345-6789-ABCD-EFGH-JKMN-PQRS",
+		"MAFB 2345 6789 ABCD EFGH",
+		"MAFB 2345 6789 ABCD EFGH JKMN PQRS",
+		"MAFB_2345_6789_ABCD_EFGH_JKMN_PQRS",
+		"MAFB.2345.6789.ABCD.EFGH.JKMN.PQRS",
+		"MAFB2345-6789-ABCD-EFGH-JKMN-PQRS",
+		"MAFB-234567-89ABCD-EFGHJK-MNPQRS",
+		"MAFB 234567 89ABCD EFGHJK MNPQRS",
+		"MAFB-23456789-ABCDEFGH-JKMNPQRS",
+		"MAFB 23456789 ABCDEFGH JKMNPQRS",
+		"MAFB_23456789_ABCDEFGH_JKMNPQRS",
+		"MAFB.23456789.ABCDEFGH.JKMNPQRS",
+		"MAFB23456789-ABCDEFGH-JKMNPQRS",
+		"mafb 23456789 abcdefgh jkmnpqrs",
+	}
+	for _, code := range mafbCodes {
+		in := "err=" + code + " done"
+		got := SanitizeText(in)
+		if got != "err=[redacted-feedback-code] done" {
+			t.Errorf("SanitizeText(%q) = %q, want %q", in, got, "err=[redacted-feedback-code] done")
+		}
+		if tok := SanitizeToken(code); tok != "[redacted-feedback-code]" {
+			t.Errorf("SanitizeToken(%q) = %q, want [redacted-feedback-code]", code, tok)
+		}
+	}
+
+	// Multiline stack trace preserves line boundaries while scrubbing Kobo token + MAFB code.
+	stack := "goroutine 1:\nGET /kobo/stackSecretToken/v1/library/sync\nheader MAFB 23456789 ABCDEFGH JKMNPQRS"
+	gotStack := SanitizeMultilineText(stack, 4096)
+	for _, leaked := range []string{"stackSecretToken", "23456789", "ABCDEFGH"} {
+		if strings.Contains(gotStack, leaked) {
+			t.Fatalf("SanitizeMultilineText leaked %q in:\n%s", leaked, gotStack)
+		}
+	}
+	if !strings.Contains(gotStack, "/kobo/{token}/v1/library/sync") || !strings.Contains(gotStack, "[redacted-feedback-code]") {
+		t.Fatalf("SanitizeMultilineText missing expected placeholders:\n%s", gotStack)
+	}
+}

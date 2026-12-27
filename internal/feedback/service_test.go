@@ -22,6 +22,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/netguard"
 )
 
 func assertNoCodeInJSON(t *testing.T, v any, canonical, formatted string) {
@@ -1315,5 +1317,81 @@ func TestSubmitBlocksAllMAFBFormats(t *testing.T) {
 	})
 	if err != nil || res.ID != "fb_ok_1" || hits.Load() != 1 {
 		t.Fatalf("normal feedback mentioning MAFB failed: res=%+v err=%v hits=%d", res, err, hits.Load())
+	}
+}
+
+func TestFeedbackCheckRedirectMultiHopNoHeaderReattachment(t *testing.T) {
+	t.Parallel()
+
+	canonical, _ := makeValidCodeFromBody(t, "23456789ABCDEFGHJKMN")
+	sensitiveHeaders := []string{
+		HeaderFeedbackCode,
+		"Authorization",
+		"Cookie",
+		"X-API-Key",
+		"Proxy-Authorization",
+		"X-MA-Mount-Chain",
+	}
+
+	var mu sync.Mutex
+	seen := make(map[string]http.Header)
+
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen["B:"+r.URL.Path] = r.Header.Clone()
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/1":
+			http.Redirect(w, r, "/2", http.StatusFound)
+		case "/2":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"tier":"free","quota":{"dailyLimit":3,"dailyUsed":0,"dailyRemaining":3,"maxImages":2}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srvB.Close()
+
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen["A:"+r.URL.Path] = r.Header.Clone()
+		mu.Unlock()
+		http.Redirect(w, r, srvB.URL+"/1", http.StatusFound)
+	}))
+	defer srvA.Close()
+
+	client := netguard.NewSafeHTTPClientWithOptions("", 5*time.Second, netguard.WithAllowLoopbackForTest(true))
+	defer client.CloseIdleConnections()
+	client.CheckRedirect = feedbackCheckRedirect(client.CheckRedirect)
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srvA.URL+"/api/feedback/v1/verify", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(HeaderFeedbackCode, canonical)
+	req.Header.Set("Authorization", "Bearer fb-secret")
+	req.Header.Set("Cookie", "session=fb-cookie")
+	req.Header.Set("X-API-Key", "fb-api-key")
+	req.Header.Set("Proxy-Authorization", "Basic ZmI6c2VjcmV0")
+	req.Header.Set("X-MA-Mount-Chain", "hop-a")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("multi-hop redirect failed: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	for _, hop := range []string{"B:/1", "B:/2"} {
+		mu.Lock()
+		hdr := seen[hop]
+		mu.Unlock()
+		if hdr == nil {
+			t.Fatalf("missing recorded hop %s", hop)
+		}
+		for _, name := range sensitiveHeaders {
+			if got := hdr.Get(name); got != "" {
+				t.Errorf("hop %s leaked header %s=%q", hop, name, got)
+			}
+		}
 	}
 }

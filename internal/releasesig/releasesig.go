@@ -32,6 +32,9 @@ const (
 	// KopluginRepo is the official KOReader plugin repository bound into release signatures.
 	KopluginRepo = "xJogger/mangaalpha.koplugin"
 
+	// KopluginOrgRepo is the organization-scoped KOReader plugin repository bound into release signatures.
+	KopluginOrgRepo = "mangaalpha/mangaalpha.koplugin"
+
 	// DefaultManifestFilename is the signed manifest filename bound into envelopes.
 	DefaultManifestFilename = "SHA256SUMS"
 
@@ -76,6 +79,7 @@ var (
 	allowedRepos = []string{
 		DefaultRepo,
 		KopluginRepo,
+		KopluginOrgRepo,
 	}
 	forbiddenMirrorExts = []string{
 		".db",
@@ -104,6 +108,11 @@ var (
 
 func getPatterns() compiledPatterns {
 	patternsOnce.Do(func() {
+		kopluginAssetRes := []*regexp.Regexp{
+			regexp.MustCompile(`^mangaalpha\.koplugin(-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))?\.zip$`),
+			regexp.MustCompile(`^SHA256SUMS$`),
+			regexp.MustCompile(`^SHA256SUMS\.sig$`),
+		}
 		patternsVal = compiledPatterns{
 			tagRe:   regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`),
 			keyIDRe: regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$`),
@@ -116,11 +125,8 @@ func getPatterns() compiledPatterns {
 					regexp.MustCompile(`^SHA256SUMS$`),
 					regexp.MustCompile(`^SHA256SUMS\.sig$`),
 				},
-				KopluginRepo: {
-					regexp.MustCompile(`^mangaalpha\.koplugin(-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))?\.zip$`),
-					regexp.MustCompile(`^SHA256SUMS$`),
-					regexp.MustCompile(`^SHA256SUMS\.sig$`),
-				},
+				KopluginRepo:    kopluginAssetRes,
+				KopluginOrgRepo: kopluginAssetRes,
 			},
 		}
 	})

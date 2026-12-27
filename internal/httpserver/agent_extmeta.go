@@ -669,7 +669,7 @@ func (s *Server) agentStartMetadataScrape(w http.ResponseWriter, r *http.Request
 		Mode        string   `json:"mode"`
 		AllowOnline bool     `json:"allowOnline"`
 	}
-	if r.ContentLength != 0 && !decodeJSON(w, r, &req) {
+	if !decodeOptionalJSONOrWriteError(w, r, &req) {
 		return
 	}
 	ctx := r.Context()

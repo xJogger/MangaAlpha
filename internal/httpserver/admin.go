@@ -67,7 +67,7 @@ func (s *Server) adminRoutes(r chi.Router) {
 		cr.Get("/series/{seriesID}/detail", s.seriesRichDetail)
 		cr.Get("/books/{bookID}/detail", s.bookRichDetail)
 	})
-	r.Post("/books/{bookID}/unlock", s.unlockBookArchiveHandler)
+	r.With(s.mountChainMiddleware).Post("/books/{bookID}/unlock", s.unlockBookArchiveHandler)
 
 	// Per-user Bangumi userscript pairing & Bangumi progress tracker
 	r.Get("/bangumi/userscript.user.js", s.downloadBangumiUserscript)

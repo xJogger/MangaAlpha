@@ -5,11 +5,11 @@ package webdav
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"path"
@@ -21,6 +21,7 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
+	"github.com/xJogger/fake-komga-115/internal/netguard"
 	"github.com/xJogger/fake-komga-115/internal/netlimit"
 )
 
@@ -45,8 +46,9 @@ type Entry struct {
 }
 
 type Manager struct {
-	mu      sync.Mutex
-	clients map[string]*accountRuntime
+	mu                   sync.Mutex
+	clients              map[string]*accountRuntime
+	allowLoopbackForTest bool
 }
 
 type accountRuntime struct {
@@ -82,7 +84,15 @@ func ValidateBaseURL(raw string) (string, error) {
 	}
 	parsed.Path = strings.TrimRight(parsed.Path, "/")
 	parsed.User = nil
-	return parsed.String(), nil
+	cleaned := parsed.String()
+	if _, err := netguard.ValidatePinnedOriginURL(
+		cleaned,
+		netguard.WithAllowPrivateLAN(true),
+		netguard.WithAllowLoopback(true),
+	); err != nil {
+		return "", err
+	}
+	return cleaned, nil
 }
 
 func CleanRemotePath(raw string) string {
@@ -228,7 +238,7 @@ func (m *Manager) FetchRange(
 	fileRelPath string,
 	start, end int64,
 ) ([]byte, error) {
-	if end < start || start < 0 {
+	if end < start || start < 0 || end-start >= math.MaxInt64-1 {
 		return nil, errors.New("invalid range bounds")
 	}
 	expected := end - start + 1
@@ -316,54 +326,7 @@ func (m *Manager) FetchRange(
 		})
 		return nil, ErrNotFound
 	case http.StatusPartialContent:
-		data, err := io.ReadAll(io.LimitReader(resp.Body, expected+1))
-		if err != nil {
-			if errors.Is(err, context.Canceled) {
-				return nil, err
-			}
-			code := diagnostics.ClassifyError(err)
-			diagnostics.Default().Record(diagnostics.Event{
-				Level:      diagnostics.LevelError,
-				Component:  "webdav",
-				Stage:      "range",
-				Action:     "read_body",
-				Status:     resp.StatusCode,
-				Code:       code,
-				DurationMs: time.Since(started).Milliseconds(),
-				Detail:     err.Error(),
-				Meta:       map[string]any{"provider": database.ProviderWebDAV},
-			})
-			return nil, fmt.Errorf("WebDAV range body read failed (%s): %w", code, err)
-		}
-		if int64(len(data)) != expected {
-			// Accept a clean tail read if Content-Range reports the file ended earlier than requested.
-			if total, ok := parseContentRangeTotal(resp.Header.Get("Content-Range")); ok &&
-				total > start && start+int64(len(data)) == total && int64(len(data)) < expected {
-				return data, nil
-			}
-			diagnostics.Default().Record(diagnostics.Event{
-				Level:      diagnostics.LevelError,
-				Component:  "webdav",
-				Stage:      "range",
-				Action:     "short_read",
-				Status:     resp.StatusCode,
-				Code:       "RANGE_SHORT_READ",
-				DurationMs: time.Since(started).Milliseconds(),
-				Detail:     fmt.Sprintf("WebDAV range returned %d bytes, expected %d", len(data), expected),
-				Meta:       map[string]any{"provider": database.ProviderWebDAV, "sizeBytes": expected, "actualBytes": len(data)},
-			})
-			return nil, fmt.Errorf("WebDAV range returned %d bytes, expected %d", len(data), expected)
-		}
-		diagnostics.Default().RecordVerbose(diagnostics.Event{
-			Level:      diagnostics.LevelDebug,
-			Component:  "webdav",
-			Stage:      "range",
-			Action:     "fetch",
-			Status:     resp.StatusCode,
-			DurationMs: time.Since(started).Milliseconds(),
-			Meta:       map[string]any{"provider": database.ProviderWebDAV, "sizeBytes": len(data)},
-		})
-		return data, nil
+		return handlePartialRangeResponse(resp, start, end, expected, started)
 	default:
 		diagnostics.Default().Record(diagnostics.Event{
 			Level:      diagnostics.LevelError,
@@ -380,21 +343,122 @@ func (m *Manager) FetchRange(
 	}
 }
 
-func parseContentRangeTotal(header string) (int64, bool) {
+type parsedContentRange struct {
+	start    int64
+	end      int64
+	total    int64
+	hasTotal bool
+}
+
+func parseContentRange(header string) (parsedContentRange, bool) {
 	header = strings.TrimSpace(header)
-	slash := strings.LastIndexByte(header, '/')
-	if slash < 0 || slash+1 >= len(header) {
-		return 0, false
+	if len(header) < 7 || !strings.EqualFold(header[:6], "bytes ") {
+		return parsedContentRange{}, false
 	}
-	totalStr := strings.TrimSpace(header[slash+1:])
-	if totalStr == "*" || totalStr == "" {
-		return 0, false
+	rest := strings.TrimSpace(header[6:])
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 || slash+1 >= len(rest) || strings.IndexByte(rest[slash+1:], '/') >= 0 {
+		return parsedContentRange{}, false
 	}
-	v, err := strconv.ParseInt(totalStr, 10, 64)
-	if err != nil || v <= 0 {
-		return 0, false
+	rangePart := strings.TrimSpace(rest[:slash])
+	totalPart := strings.TrimSpace(rest[slash+1:])
+	dash := strings.IndexByte(rangePart, '-')
+	if dash <= 0 || dash+1 >= len(rangePart) {
+		return parsedContentRange{}, false
 	}
-	return v, true
+	s, err1 := strconv.ParseInt(strings.TrimSpace(rangePart[:dash]), 10, 64)
+	e, err2 := strconv.ParseInt(strings.TrimSpace(rangePart[dash+1:]), 10, 64)
+	if err1 != nil || err2 != nil || s < 0 || e < s || e-s == math.MaxInt64 {
+		return parsedContentRange{}, false
+	}
+	cr := parsedContentRange{start: s, end: e}
+	if totalPart != "*" {
+		total, err := strconv.ParseInt(totalPart, 10, 64)
+		if err != nil || total <= 0 || e >= total {
+			return parsedContentRange{}, false
+		}
+		cr.total = total
+		cr.hasTotal = true
+	}
+	return cr, true
+}
+
+func validatePartialContentRange(header string, reqStart, reqEnd, expected int64) (int64, error) {
+	cr, ok := parseContentRange(header)
+	if !ok {
+		return 0, fmt.Errorf("WebDAV 206 response has invalid Content-Range %q", header)
+	}
+	if cr.start != reqStart || cr.end > reqEnd {
+		return 0, fmt.Errorf("WebDAV 206 Content-Range %d-%d does not match requested %d-%d", cr.start, cr.end, reqStart, reqEnd)
+	}
+	rangeLen := cr.end - cr.start + 1
+	if rangeLen < expected {
+		if !cr.hasTotal || cr.total <= reqStart || cr.end+1 != cr.total {
+			return 0, fmt.Errorf("WebDAV 206 Content-Range %d-%d ended before requested end %d", cr.start, cr.end, reqEnd)
+		}
+	}
+	return rangeLen, nil
+}
+
+func handlePartialRangeResponse(resp *http.Response, start, end, expected int64, started time.Time) ([]byte, error) {
+	wantLen, crErr := validatePartialContentRange(resp.Header.Get("Content-Range"), start, end, expected)
+	if crErr != nil {
+		diagnostics.Default().Record(diagnostics.Event{
+			Level:      diagnostics.LevelError,
+			Component:  "webdav",
+			Stage:      "range",
+			Action:     "short_read",
+			Status:     resp.StatusCode,
+			Code:       "RANGE_SHORT_READ",
+			DurationMs: time.Since(started).Milliseconds(),
+			Detail:     crErr.Error(),
+			Meta:       map[string]any{"provider": database.ProviderWebDAV, "sizeBytes": expected},
+		})
+		return nil, crErr
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, expected+1))
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return nil, err
+		}
+		code := diagnostics.ClassifyError(err)
+		diagnostics.Default().Record(diagnostics.Event{
+			Level:      diagnostics.LevelError,
+			Component:  "webdav",
+			Stage:      "range",
+			Action:     "read_body",
+			Status:     resp.StatusCode,
+			Code:       code,
+			DurationMs: time.Since(started).Milliseconds(),
+			Detail:     err.Error(),
+			Meta:       map[string]any{"provider": database.ProviderWebDAV},
+		})
+		return nil, fmt.Errorf("WebDAV range body read failed (%s): %w", code, err)
+	}
+	if int64(len(data)) != wantLen {
+		diagnostics.Default().Record(diagnostics.Event{
+			Level:      diagnostics.LevelError,
+			Component:  "webdav",
+			Stage:      "range",
+			Action:     "short_read",
+			Status:     resp.StatusCode,
+			Code:       "RANGE_SHORT_READ",
+			DurationMs: time.Since(started).Milliseconds(),
+			Detail:     fmt.Sprintf("WebDAV range returned %d bytes, expected %d", len(data), wantLen),
+			Meta:       map[string]any{"provider": database.ProviderWebDAV, "sizeBytes": wantLen, "actualBytes": len(data)},
+		})
+		return nil, fmt.Errorf("WebDAV range returned %d bytes, expected %d", len(data), wantLen)
+	}
+	diagnostics.Default().RecordVerbose(diagnostics.Event{
+		Level:      diagnostics.LevelDebug,
+		Component:  "webdav",
+		Stage:      "range",
+		Action:     "fetch",
+		Status:     resp.StatusCode,
+		DurationMs: time.Since(started).Milliseconds(),
+		Meta:       map[string]any{"provider": database.ProviderWebDAV, "sizeBytes": len(data)},
+	})
+	return data, nil
 }
 
 var propfindBody = []byte(`<?xml version="1.0" encoding="utf-8"?>
@@ -619,6 +683,12 @@ func isRetryableHTTPStatus(status int) bool {
 
 func isRetryableNetError(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, netguard.ErrSSRFBlocked) ||
+		errors.Is(err, netguard.ErrCrossOriginRedirectBlocked) ||
+		errors.Is(err, netguard.ErrInvalidURL) ||
+		errors.Is(err, netguard.ErrTooManyRedirects) {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
@@ -846,12 +916,16 @@ func buildTargetURL(baseURL, remotePath string, trailingSlash bool) (fullURL str
 func parseWebDAVTime(value string) time.Time {
 	value = strings.TrimSpace(value)
 	if value == "" {
-		return time.Now().UTC()
+		return time.Time{}
 	}
 	layouts := []string{
 		http.TimeFormat,
 		time.RFC1123,
 		time.RFC1123Z,
+		"Mon, 2 Jan 2006 15:04:05 MST",
+		"Mon, 2 Jan 2006 15:04:05 -0700",
+		"Mon, _2 Jan 2006 15:04:05 MST",
+		"Mon, _2 Jan 2006 15:04:05 -0700",
 		time.RFC3339,
 		time.RFC3339Nano,
 		time.RFC850,
@@ -862,7 +936,7 @@ func parseWebDAVTime(value string) time.Time {
 			return parsed.UTC()
 		}
 	}
-	return time.Now().UTC()
+	return time.Time{}
 }
 
 func (m *Manager) RemoveAccount(accountID string) {
@@ -897,54 +971,31 @@ func (m *Manager) Close() {
 	}
 }
 
-func newAccountRuntime(sig string, account database.WebDAVAccountSecret, rps float64) *accountRuntime {
-	var transport *http.Transport
-	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
-		transport = dt.Clone()
-	} else {
-		transport = &http.Transport{}
+func newAccountRuntime(
+	sig string,
+	baseURL string,
+	account database.WebDAVAccountSecret,
+	rps float64,
+	allowLoopbackForTest bool,
+) (*accountRuntime, error) {
+	opts := []netguard.ClientOption{
+		netguard.WithAllowPrivateLAN(true),
+		netguard.WithAllowLoopback(true),
+		netguard.WithInsecureSkipVerify(account.InsecureTLS),
+		netguard.WithAllowCrossOriginMediaRedirect(true),
 	}
-	transport.ResponseHeaderTimeout = 45 * time.Second
-	transport.MaxIdleConns = 64
-	transport.MaxIdleConnsPerHost = 16
-	transport.IdleConnTimeout = 90 * time.Second
-	if account.InsecureTLS {
-		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // explicit opt-in for LAN self-signed NAS WebDAV
+	if allowLoopbackForTest {
+		opts = append(opts, netguard.WithAllowLoopbackForTest(true))
+	}
+	httpClient, err := netguard.NewPinnedOriginClient(baseURL, 90*time.Second, opts...)
+	if err != nil {
+		return nil, err
 	}
 	return &accountRuntime{
 		signature: sig,
-		http: &http.Client{
-			Timeout:   90 * time.Second,
-			Transport: transport,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) >= 10 {
-					return errors.New("stopped after 10 redirects")
-				}
-				if len(via) > 0 {
-					orig := via[0]
-					if rng := orig.Header.Get("Range"); rng != "" && req.Header.Get("Range") == "" {
-						req.Header.Set("Range", rng)
-					}
-					if ae := orig.Header.Get("Accept-Encoding"); ae != "" && req.Header.Get("Accept-Encoding") == "" {
-						req.Header.Set("Accept-Encoding", ae)
-					}
-					if ua := orig.Header.Get("User-Agent"); ua != "" && req.Header.Get("User-Agent") == "" {
-						req.Header.Set("User-Agent", ua)
-					}
-					// Keep Basic Auth only when staying on the same scheme+host; drop on cross-host cloud redirects.
-					if strings.EqualFold(orig.URL.Scheme, req.URL.Scheme) && strings.EqualFold(orig.URL.Host, req.URL.Host) {
-						if auth := orig.Header.Get("Authorization"); auth != "" && req.Header.Get("Authorization") == "" {
-							req.Header.Set("Authorization", auth)
-						}
-					} else {
-						req.Header.Del("Authorization")
-					}
-				}
-				return nil
-			},
-		},
-		limiter: netlimit.NewDualChannelLimiter(rps, max(1, int(rps))),
-	}
+		http:      httpClient,
+		limiter:   netlimit.NewDualChannelLimiter(rps, max(1, int(rps))),
+	}, nil
 }
 
 func (m *Manager) runtimeFor(account database.WebDAVAccountSecret) (*accountRuntime, func(), error) {
@@ -961,7 +1012,10 @@ func (m *Manager) runtimeFor(account database.WebDAVAccountSecret) (*accountRunt
 	if key == "" {
 		// Ephemeral account (e.g. TestConnection before saving): never store in m.clients
 		// and close idle connections immediately after the request completes.
-		rt := newAccountRuntime(sig, account, rps)
+		rt, err := newAccountRuntime(sig, baseURL, account, rps, m.allowLoopbackForTest)
+		if err != nil {
+			return nil, func() {}, err
+		}
 		return rt, func() { rt.http.CloseIdleConnections() }, nil
 	}
 
@@ -970,8 +1024,21 @@ func (m *Manager) runtimeFor(account database.WebDAVAccountSecret) (*accountRunt
 		m.mu.Unlock()
 		return existing, func() {}, nil
 	}
+	allowLoopbackForTest := m.allowLoopbackForTest
+	m.mu.Unlock()
+
+	rt, err := newAccountRuntime(sig, baseURL, account, rps, allowLoopbackForTest)
+	if err != nil {
+		return nil, func() {}, err
+	}
+
+	m.mu.Lock()
+	if existing, ok := m.clients[key]; ok && existing.signature == sig {
+		m.mu.Unlock()
+		rt.http.CloseIdleConnections()
+		return existing, func() {}, nil
+	}
 	prev := m.clients[key]
-	rt := newAccountRuntime(sig, account, rps)
 	m.clients[key] = rt
 	m.mu.Unlock()
 	if prev != nil && prev.http != nil {

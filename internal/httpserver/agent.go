@@ -3,9 +3,7 @@ package httpserver
 import (
 	"database/sql"
 	"errors"
-	"math"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -16,7 +14,6 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/extmeta"
 	"github.com/xJogger/fake-komga-115/internal/maintenance"
-	"github.com/xJogger/fake-komga-115/internal/oneonefive"
 )
 
 func (s *Server) agentRoutes(r chi.Router) {
@@ -783,109 +780,5 @@ func (s *Server) agentCancelJob(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) agentPatchSettings(w http.ResponseWriter, r *http.Request) {
-	var raw map[string]any
-	if !decodeJSON(w, r, &raw) {
-		return
-	}
-	normalizeShowNSFWSettingAlias(raw)
-	converted := make(map[string]string, len(raw))
-	for k, v := range raw {
-		switch typed := v.(type) {
-		case string:
-			converted[k] = typed
-		case bool:
-			if k == database.DefaultCoverPolicyKey {
-				writeError(w, http.StatusBadRequest, "INVALID_SETTING", "default_cover_policy must be metadata_first or local_first")
-				return
-			}
-			converted[k] = strconv.FormatBool(typed)
-		case float64:
-			if k == database.DefaultCoverPolicyKey {
-				writeError(w, http.StatusBadRequest, "INVALID_SETTING", "default_cover_policy must be metadata_first or local_first")
-				return
-			}
-			if k == database.EinkServerOffloadEnabledKey || k == database.AllowDownstreamMountKey {
-				writeError(w, http.StatusBadRequest, "INVALID_SETTING", k+" must be true or false")
-				return
-			}
-			if k == "api_rate_burst" && (math.IsNaN(typed) || math.IsInf(typed, 0) || math.Trunc(typed) != typed) {
-				writeError(w, http.StatusBadRequest, "INVALID_SETTING", "api_rate_burst must be an integer between 1 and 20")
-				return
-			}
-			converted[k] = strconv.FormatInt(int64(typed), 10)
-		default:
-			writeError(w, http.StatusBadRequest, "INVALID_SETTING", "Unsupported value type for "+k)
-			return
-		}
-	}
-	allowedBool := map[string]bool{
-		"show_nsfw": true, "volume_index_prefetch_enabled": true,
-	}
-	allowedInt := map[string]bool{
-		"range_block_size":      true,
-		"range_cache_max_bytes": true, "page_cache_max_bytes": true,
-		"page_prefetch_count": true, "max_page_size": true,
-		"volume_index_prefetch_remaining_pages": true, "downurl_ttl_seconds": true,
-		"rar_index_block_size": true, "rar_max_dictionary_size": true,
-	}
-	for k, v := range converted {
-		switch {
-		case k == database.DefaultCoverPolicyKey:
-			if !database.IsValidDefaultCoverPolicy(v) {
-				writeError(w, http.StatusBadRequest, "INVALID_SETTING", "default_cover_policy must be metadata_first or local_first")
-				return
-			}
-			converted[k] = database.NormalizeDefaultCoverPolicy(v)
-		case k == database.EinkServerOffloadEnabledKey || k == database.AllowDownstreamMountKey:
-			parsed, ok := database.ParseStrictBoolSetting(v)
-			if !ok {
-				writeError(w, http.StatusBadRequest, "INVALID_SETTING", k+" must be true or false")
-				return
-			}
-			converted[k] = strconv.FormatBool(parsed)
-		case allowedBool[k]:
-			parsed, err := strconv.ParseBool(v)
-			if err != nil {
-				writeError(w, http.StatusBadRequest, "INVALID_SETTING", k+" must be boolean")
-				return
-			}
-			converted[k] = strconv.FormatBool(parsed)
-		case allowedInt[k]:
-			num, err := strconv.ParseInt(v, 10, 64)
-			if err != nil || num < 0 {
-				writeError(w, http.StatusBadRequest, "INVALID_SETTING", k+" must be a non-negative integer")
-				return
-			}
-			converted[k] = strconv.FormatInt(num, 10)
-		case k == "api_rate_per_second":
-			num, err := strconv.ParseFloat(v, 64)
-			if err != nil || num <= 0 {
-				writeError(w, http.StatusBadRequest, "INVALID_SETTING", "api_rate_per_second must be positive")
-				return
-			}
-		case k == "api_rate_burst":
-			num, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-			if err != nil || num < oneonefive.MinRateBurst || num > oneonefive.MaxRateBurst {
-				writeError(w, http.StatusBadRequest, "INVALID_SETTING", "api_rate_burst must be an integer between 1 and 20")
-				return
-			}
-			converted[k] = strconv.FormatInt(num, 10)
-		default:
-			writeError(w, http.StatusBadRequest, "INVALID_SETTING", "Unknown setting: "+k)
-			return
-		}
-	}
-	for k, v := range converted {
-		if err := s.store.SetSetting(r.Context(), k, v); err != nil {
-			s.writeDBError(w, r, err)
-			return
-		}
-	}
-	if val, ok := converted[database.AllowDownstreamMountKey]; ok && !database.NormalizeAllowDownstreamMount(val) {
-		s.sse.DisconnectMountSubscribers()
-	}
-	if s.client != nil {
-		s.client.Reload(r.Context())
-	}
-	s.getSettings(w, r)
+	s.applySettingsUpdate(w, r)
 }

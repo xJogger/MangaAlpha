@@ -134,31 +134,48 @@ const (
 	mountDataPlaneBook
 )
 
+func parseMountBookDataPlaneParts(parts []string) (mountDataPlaneKind, string) {
+	if len(parts) < 3 || parts[1] == "" {
+		return mountDataPlaneNone, ""
+	}
+	switch parts[2] {
+	case "thumbnail", "manifest", "file", "unlock":
+		if len(parts) == 3 {
+			return mountDataPlaneBook, parts[1]
+		}
+	case "read-progress":
+		if len(parts) == 3 || (len(parts) == 4 && parts[3] == "beacon") {
+			return mountDataPlaneBook, parts[1]
+		}
+	case "pages":
+		if len(parts) == 3 || len(parts) == 4 {
+			return mountDataPlaneBook, parts[1]
+		}
+		if len(parts) == 5 && (parts[4] == "raw" || parts[4] == "thumbnail") {
+			return mountDataPlaneBook, parts[1]
+		}
+	}
+	return mountDataPlaneNone, ""
+}
+
 func parseMountDataPlaneTarget(urlPath string) (mountDataPlaneKind, string) {
+	if adminRel, ok := strings.CutPrefix(urlPath, "/admin/api/"); ok {
+		parts := strings.Split(strings.Trim(adminRel, "/"), "/")
+		if len(parts) == 3 && parts[0] == "books" && parts[1] != "" && parts[2] == "unlock" {
+			return mountDataPlaneBook, parts[1]
+		}
+		return mountDataPlaneNone, ""
+	}
 	rel, ok := strings.CutPrefix(urlPath, "/api/v1/")
 	if !ok {
 		return mountDataPlaneNone, ""
 	}
 	parts := strings.Split(strings.Trim(rel, "/"), "/")
-	switch {
-	case len(parts) == 3 && parts[0] == "series" && parts[1] != "" && parts[2] == "thumbnail":
+	if len(parts) == 3 && parts[0] == "series" && parts[1] != "" && parts[2] == "thumbnail" {
 		return mountDataPlaneSeries, parts[1]
-	case len(parts) >= 3 && parts[0] == "books" && parts[1] != "":
-		switch parts[2] {
-		case "thumbnail", "manifest", "file", "unlock":
-			if len(parts) == 3 {
-				return mountDataPlaneBook, parts[1]
-			}
-		case "read-progress":
-			if len(parts) == 3 || (len(parts) == 4 && parts[3] == "beacon") {
-				return mountDataPlaneBook, parts[1]
-			}
-		case "pages":
-			if len(parts) == 3 || len(parts) == 4 ||
-				(len(parts) == 5 && (parts[4] == "raw" || parts[4] == "thumbnail")) {
-				return mountDataPlaneBook, parts[1]
-			}
-		}
+	}
+	if len(parts) >= 3 && parts[0] == "books" {
+		return parseMountBookDataPlaneParts(parts)
 	}
 	return mountDataPlaneNone, ""
 }

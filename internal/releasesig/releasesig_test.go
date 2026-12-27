@@ -475,3 +475,133 @@ func TestParsePrivateSeedZeroEchoOnError(t *testing.T) {
 		}
 	}
 }
+
+func TestKopluginDualOrgAllowlistAndCrossRepoIsolation(t *testing.T) {
+	t.Parallel()
+
+	_, golden := loadGoldenVectors(t)
+	seed, err := hex.DecodeString(golden.SyntheticTestKey.SeedHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := map[string]string{
+		golden.SyntheticTestKey.KeyID: golden.SyntheticTestKey.PublicKeyHex,
+	}
+	sums := []byte("7777777777777777777777777777777777777777777777777777777777777777  mangaalpha.koplugin-v1.0.0.zip\n")
+
+	// Both xJogger/mangaalpha.koplugin and mangaalpha/mangaalpha.koplugin are allowlisted.
+	for _, repo := range []string{KopluginRepo, KopluginOrgRepo} {
+		if err := ValidateRepo(repo); err != nil {
+			t.Fatalf("ValidateRepo(%q) failed: %v", repo, err)
+		}
+		for _, asset := range []string{"mangaalpha.koplugin.zip", "mangaalpha.koplugin-v1.0.0.zip", "SHA256SUMS", "SHA256SUMS.sig"} {
+			if err := ValidateMirrorAsset(repo, asset, 250000); err != nil {
+				t.Fatalf("ValidateMirrorAsset(%q, %q) failed: %v", repo, asset, err)
+			}
+		}
+		if err := ValidateMirrorAsset(repo, "mangaalpha-arm64.apk", 250000); err == nil {
+			t.Fatalf("ValidateMirrorAsset(%q, apk) should fail", repo)
+		}
+		envBytes, _, err := Sign(repo, "v1.0.0", golden.SyntheticTestKey.KeyID, seed, sums)
+		if err != nil {
+			t.Fatalf("Sign(%q) failed: %v", repo, err)
+		}
+		verified, err := VerifyWithKeys(sums, envBytes, repo, "v1.0.0", keys)
+		if err != nil {
+			t.Fatalf("VerifyWithKeys(%q) failed: %v", repo, err)
+		}
+		if got, err := verified.AssetSHA256("mangaalpha.koplugin-v1.0.0.zip"); err != nil || got != strings.Repeat("7", 64) {
+			t.Fatalf("AssetSHA256(%q) = (%q, %v)", repo, got, err)
+		}
+	}
+
+	// Cross-repo replay between xJogger/mangaalpha.koplugin and mangaalpha/mangaalpha.koplugin MUST fail.
+	orgEnv, _, err := Sign(KopluginOrgRepo, "v1.0.0", golden.SyntheticTestKey.KeyID, seed, sums)
+	if err != nil {
+		t.Fatalf("Sign(KopluginOrgRepo): %v", err)
+	}
+	if _, err := VerifyWithKeys(sums, orgEnv, KopluginRepo, "v1.0.0", keys); !errors.Is(err, ErrRepoMismatch) {
+		t.Fatalf("replay KopluginOrgRepo -> KopluginRepo err = %v, want ErrRepoMismatch", err)
+	}
+	if _, err := VerifyWithKeys(sums, orgEnv, DefaultRepo, "v1.0.0", keys); !errors.Is(err, ErrRepoMismatch) {
+		t.Fatalf("replay KopluginOrgRepo -> DefaultRepo err = %v, want ErrRepoMismatch", err)
+	}
+
+	// Arbitrary repositories remain strictly rejected.
+	for _, badRepo := range []string{
+		"evil/mangaalpha.koplugin",
+		"mangaalpha/MangaAlpha",
+		"other/repo",
+		"MangaAlpha/mangaalpha.koplugin",
+	} {
+		if err := ValidateRepo(badRepo); !errors.Is(err, ErrDisallowedRepo) {
+			t.Errorf("ValidateRepo(%q) = %v, want ErrDisallowedRepo", badRepo, err)
+		}
+		if err := ValidateMirrorAsset(badRepo, "mangaalpha.koplugin.zip", 1024); !errors.Is(err, ErrMirrorAssetDisallowed) {
+			t.Errorf("ValidateMirrorAsset(%q) = %v, want ErrMirrorAssetDisallowed", badRepo, err)
+		}
+	}
+}
+
+func TestEd25519ExactGroupOrderBoundarySEqualsL(t *testing.T) {
+	t.Parallel()
+
+	_, golden := loadGoldenVectors(t)
+	seed, err := hex.DecodeString(golden.SyntheticTestKey.SeedHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := DecodePublicKeyHex(golden.SyntheticTestKey.PublicKeyHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sums := []byte("1111111111111111111111111111111111111111111111111111111111111111  mangaalpha_v4.10.0_linux_amd64.tar.gz\n")
+	preimage, sumHex, err := BuildCanonicalPreimage(DefaultRepo, "v4.10.0", sums)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Derive a valid canonical non-low-order R (lower 32 bytes) from a genuine signature.
+	validSig := ed25519.Sign(ed25519.NewKeyFromSeed(seed), preimage)
+
+	// Construct exact boundary 64B signature where upper 32 bytes S == L (little-endian group order).
+	sigExactL := make([]byte, ed25519.SignatureSize)
+	copy(sigExactL[:32], validSig[:32])
+	copy(sigExactL[32:], ed25519OrderLLE[:])
+
+	if isCanonicalScalarS(sigExactL[32:]) {
+		t.Fatal("isCanonicalScalarS(S == L) = true, want false")
+	}
+	// S == L - 1 must be canonical; S == L + 1 must be non-canonical.
+	sMinus1 := ed25519OrderLLE
+	sMinus1[0]--
+	if !isCanonicalScalarS(sMinus1[:]) {
+		t.Fatal("isCanonicalScalarS(S == L - 1) = false, want true")
+	}
+	sPlus1 := ed25519OrderLLE
+	sPlus1[0]++
+	if isCanonicalScalarS(sPlus1[:]) {
+		t.Fatal("isCanonicalScalarS(S == L + 1) = true, want false")
+	}
+
+	if err := validateStrictSignature(sigExactL); !errors.Is(err, ErrMalleableSignature) {
+		t.Fatalf("validateStrictSignature(S == L) = %v, want ErrMalleableSignature", err)
+	}
+	if _, err := VerifyRawSignature(pub, DefaultRepo, "v4.10.0", sums, sigExactL); !errors.Is(err, ErrMalleableSignature) {
+		t.Fatalf("VerifyRawSignature(S == L) = %v, want ErrMalleableSignature", err)
+	}
+
+	envExactL := []byte(fmt.Sprintf("%s\nKeyID: %s\nRepo: %s\nTag: %s\nFile: %s\nSHA256: %s\nSig: %s\n",
+		EnvelopeHeader,
+		golden.SyntheticTestKey.KeyID,
+		DefaultRepo,
+		"v4.10.0",
+		DefaultManifestFilename,
+		sumHex,
+		hex.EncodeToString(sigExactL),
+	))
+	keys := map[string]string{golden.SyntheticTestKey.KeyID: golden.SyntheticTestKey.PublicKeyHex}
+	if _, err := VerifyWithKeys(sums, envExactL, DefaultRepo, "v4.10.0", keys); !errors.Is(err, ErrMalleableSignature) {
+		t.Fatalf("VerifyWithKeys(S == L) = %v, want ErrMalleableSignature", err)
+	}
+}

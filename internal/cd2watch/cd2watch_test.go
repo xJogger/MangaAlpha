@@ -3,8 +3,10 @@ package cd2watch
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +16,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/fswatch"
 	"github.com/xJogger/fake-komga-115/internal/ingest"
+	"github.com/xJogger/fake-komga-115/internal/netguard"
 )
 
 func TestProtoDecodeSkipUnknownAndErrors(t *testing.T) {
@@ -637,5 +640,122 @@ func TestSubscriberBackoffEscalatesOnEmptyDropAndResetsAfterValidFrame(t *testin
 	}
 	if gap45 > 120*time.Millisecond {
 		t.Fatalf("backoff failed to reset after receiving valid PushMessage frame: gap45=%v (want ~25ms)", gap45)
+	}
+}
+
+type stubCD2Resolver struct {
+	ips []string
+}
+
+func (r *stubCD2Resolver) LookupIPAddr(_ context.Context, _ string) ([]net.IPAddr, error) {
+	out := make([]net.IPAddr, 0, len(r.ips))
+	for _, raw := range r.ips {
+		addr := netip.MustParseAddr(raw)
+		out = append(out, net.IPAddr{IP: addr.AsSlice(), Zone: addr.Zone()})
+	}
+	return out, nil
+}
+
+func TestClientStreamResponseHeaderTimeoutPreventsHangingConnecting(t *testing.T) {
+	t.Parallel()
+
+	// 1. Default NewClient configures a bounded ResponseHeaderTimeout on the shared transport.
+	defaultCli, err := NewClient("http://127.0.0.1:19798", "tok", false)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer defaultCli.CloseIdleConnections()
+	if defaultCli.transport.ResponseHeaderTimeout != defaultStreamResponseHeaderTimeout {
+		t.Fatalf("ResponseHeaderTimeout = %v, want %v", defaultCli.transport.ResponseHeaderTimeout, defaultStreamResponseHeaderTimeout)
+	}
+
+	// 2. Black-box: server stalls before writing HTTP response headers -> streamClient fails fast instead of hanging.
+	releaseSrv := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-releaseSrv:
+		}
+	}))
+	defer func() {
+		close(releaseSrv)
+		srv.Close()
+	}()
+
+	cli, err := newClientWithOptions(srv.URL, "tok", false, 120*time.Millisecond, nil)
+	if err != nil {
+		t.Fatalf("newClientWithOptions: %v", err)
+	}
+	defer cli.CloseIdleConnections()
+
+	started := time.Now()
+	err = cli.SubscribePushMessages(t.Context(), func() {
+		t.Error("onConnected must not fire when response headers never arrive")
+	}, nil)
+	elapsed := time.Since(started)
+	if err == nil {
+		t.Fatal("expected ResponseHeaderTimeout error, got nil")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "timeout") {
+		t.Fatalf("expected timeout error awaiting response headers, got %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("SubscribePushMessages hung for %v, expected bounded ResponseHeaderTimeout", elapsed)
+	}
+}
+
+func TestClientNetguardBlocksMetadataNonCanonicalAndDNSRebinding(t *testing.T) {
+	t.Parallel()
+
+	// 1. Metadata, link-local, non-canonical IPv4, and IPv4-mapped IPv6 are unconditionally blocked.
+	blockedURLs := []string{
+		"http://169.254.169.254",
+		"http://169.254.169.254:80",
+		"http://[fe80::1]:19798",
+		"http://100.100.100.200:80",
+		"http://[fd00:ec2::254]:80",
+		"http://metadata.google.internal",
+		"http://127.1:19798",
+		"http://0177.0.0.1:19798",
+		"http://2130706433:19798",
+		"http://[::ffff:127.0.0.1]:19798",
+		"http://[::ffff:169.254.169.254]:80",
+	}
+	for _, raw := range blockedURLs {
+		if _, err := ValidateBaseURL(raw); !errors.Is(err, netguard.ErrSSRFBlocked) {
+			t.Errorf("ValidateBaseURL(%q) = %v, want netguard.ErrSSRFBlocked", raw, err)
+		}
+		if _, err := NewClient(raw, "tok", false); !errors.Is(err, netguard.ErrSSRFBlocked) {
+			t.Errorf("NewClient(%q) = %v, want netguard.ErrSSRFBlocked", raw, err)
+		}
+	}
+
+	// 2. Legitimate LAN and canonical loopback CD2 endpoints remain allowed.
+	allowedURLs := []string{
+		"http://127.0.0.1:19798",
+		"http://localhost:19798",
+		"http://[::1]:19798",
+		"http://192.168.1.50:19798",
+		"http://10.0.0.5:19798",
+		"http://172.16.0.5:19798",
+		"http://100.64.0.5:19798",
+		"http://cd2.local:19798",
+	}
+	for _, raw := range allowedURLs {
+		if _, err := ValidateBaseURL(raw); err != nil {
+			t.Errorf("ValidateBaseURL(%q) unexpectedly failed: %v", raw, err)
+		}
+	}
+
+	// 3. DNS rebinding to cloud metadata / link-local is blocked at dial time.
+	for _, badIP := range []string{"169.254.169.254", "fe80::1", "100.100.100.200", "fd00:ec2::254"} {
+		cli, err := newClientWithOptions("http://cd2.local:19798", "tok", false, 2*time.Second, &stubCD2Resolver{ips: []string{badIP}})
+		if err != nil {
+			t.Fatalf("newClientWithOptions(%s): %v", badIP, err)
+		}
+		if _, err := cli.GetSystemInfo(t.Context()); !errors.Is(err, netguard.ErrSSRFBlocked) {
+			t.Errorf("DNS rebinding to %s: GetSystemInfo err = %v, want netguard.ErrSSRFBlocked", badIP, err)
+		}
+		cli.CloseIdleConnections()
 	}
 }

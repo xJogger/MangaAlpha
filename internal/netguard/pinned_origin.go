@@ -131,6 +131,9 @@ func normalizeOriginFromURL(u *url.URL) (normalizedOrigin, error) {
 	if u.User != nil {
 		return normalizedOrigin{}, fmt.Errorf("%w: embedded credentials are not allowed", ErrInvalidURL)
 	}
+	if err := validateURLPort(u); err != nil {
+		return normalizedOrigin{}, err
+	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
 		return normalizedOrigin{}, fmt.Errorf("%w: unsupported scheme %q", ErrInvalidURL, u.Scheme)
@@ -175,6 +178,56 @@ func formatURLOrigin(u *url.URL) string {
 		return o.String()
 	}
 	return strings.ToLower(u.Scheme) + "://" + u.Host
+}
+
+// ValidatePinnedOriginURL parses rawURL and validates it against the pinned-origin
+// SSRF rules configured by opts (blocking link-local/cloud metadata, non-canonical
+// IPv4 literals, embedded credentials, and out-of-range ports).
+func ValidatePinnedOriginURL(rawURL string, opts ...ClientOption) (*url.URL, error) {
+	u, err := ValidateHTTPURL(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	cfg := applyClientOptions(opts)
+	if err := validatePinnedTargetURL(u, cfg.allowPrivateLAN, cfg.allowLoopback || cfg.allowLoopbackForTest); err != nil {
+		return nil, err
+	}
+	return u, nil
+}
+
+// MakePinnedDialContext constructs an SSRF-checked DialContext pinned to the
+// normalized origin of baseURL. It re-validates literal and DNS-resolved IPs at
+// dial time (preventing DNS rebinding and blocking link-local/cloud metadata).
+func MakePinnedDialContext(
+	baseURL string,
+	dialer ContextDialer,
+	resolver IPResolver,
+	opts ...ClientOption,
+) (func(ctx context.Context, network, addr string) (net.Conn, error), error) {
+	cfg := applyClientOptions(opts)
+	u, err := ValidateHTTPURL(baseURL)
+	if err != nil {
+		return nil, err
+	}
+	baseOrigin, err := normalizeOriginFromURL(u)
+	if err != nil {
+		return nil, err
+	}
+	effectiveLoopback := cfg.allowLoopback || cfg.allowLoopbackForTest
+	if err := validatePinnedTargetURL(u, cfg.allowPrivateLAN, effectiveLoopback); err != nil {
+		return nil, err
+	}
+	if dialer == nil {
+		dialer = &net.Dialer{
+			Timeout:   downloadDialTimeout,
+			KeepAlive: 30 * time.Second,
+		}
+	}
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	originCopy := baseOrigin
+	return makePinnedDialContext(dialer, resolver, &originCopy, cfg.allowPrivateLAN, effectiveLoopback, cfg.strictFakeIP), nil
 }
 
 // NewPinnedOriginClient builds an SSRF-hardened *http.Client pinned to the origin
@@ -363,6 +416,14 @@ func (p *pinnedOriginRoundTripper) CloseIdleConnections() {
 	}
 }
 
+// BaseTransport returns the origin-pinned *http.Transport for pool diagnostics/testing.
+func (p *pinnedOriginRoundTripper) BaseTransport() *http.Transport {
+	if p == nil {
+		return nil
+	}
+	return p.originTransport
+}
+
 func (p *pinnedOriginRoundTripper) checkRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) > maxPinnedOriginRedirects {
 		return fmt.Errorf("%w (max %d)", ErrTooManyRedirects, maxPinnedOriginRedirects)
@@ -413,7 +474,8 @@ func isSensitiveRedirectHeaderName(k string) bool {
 		strings.EqualFold(k, "X-API-Key") ||
 		strings.EqualFold(k, "Cookie") ||
 		strings.EqualFold(k, "Proxy-Authorization") ||
-		strings.EqualFold(k, "X-MA-Mount-Chain")
+		strings.EqualFold(k, "X-MA-Mount-Chain") ||
+		strings.EqualFold(k, "X-MangaAlpha-Feedback-Code")
 }
 
 func hasSensitiveRedirectHeader(h http.Header) bool {
@@ -425,6 +487,12 @@ func hasSensitiveRedirectHeader(h http.Header) bool {
 	return false
 }
 
+// StripSensitiveRedirectHeaders removes authentication, cookie, proxy-auth,
+// feedback-code, and mount-chain headers from h.
+func StripSensitiveRedirectHeaders(h http.Header) {
+	stripSensitiveRedirectHeaders(h)
+}
+
 func stripSensitiveRedirectHeaders(h http.Header) {
 	if h == nil {
 		return
@@ -434,11 +502,37 @@ func stripSensitiveRedirectHeaders(h http.Header) {
 	h.Del("Cookie")
 	h.Del("Proxy-Authorization")
 	h.Del("X-MA-Mount-Chain")
+	h.Del("X-MangaAlpha-Feedback-Code")
 	for k := range h {
 		if isSensitiveRedirectHeaderName(k) {
 			delete(h, k)
 		}
 	}
+}
+
+func isHTTPSDowngrade(from, to *url.URL) bool {
+	return strings.EqualFold(from.Scheme, "https") && strings.EqualFold(to.Scheme, "http")
+}
+
+// ShouldStripRedirectHeaders reports whether sensitive headers must be stripped on
+// req given redirect history via. It compares req and every intermediate hop in via
+// against via[0] (scheme, host, effective port) and detects any HTTPS->HTTP downgrade,
+// preventing Go's net/http from re-attaching headers from via[0] across multi-hop
+// redirects such as A -> B/1 -> B/2.
+func ShouldStripRedirectHeaders(req *http.Request, via []*http.Request) bool {
+	if req == nil || req.URL == nil || len(via) == 0 || via[0] == nil || via[0].URL == nil {
+		return true
+	}
+	origin := via[0].URL
+	if !SameOrigin(origin, req.URL) || isHTTPSDowngrade(origin, req.URL) {
+		return true
+	}
+	for _, prev := range via[1:] {
+		if prev == nil || prev.URL == nil || !SameOrigin(origin, prev.URL) || isHTTPSDowngrade(origin, prev.URL) {
+			return true
+		}
+	}
+	return false
 }
 
 func isCloudMetadataOrAlwaysBlockedAddr(addr netip.Addr) bool {

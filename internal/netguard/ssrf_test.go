@@ -884,3 +884,177 @@ func TestSSRFIPv6Zone6to4NAT64CGNATTeredoAndReservedBoundaries(t *testing.T) {
 		}
 	})
 }
+
+func TestSafeCheckRedirectMultiHopZeroHeaderReattachment(t *testing.T) {
+	t.Parallel()
+
+	sensitiveHeaders := []string{
+		"Authorization",
+		"Cookie",
+		"X-API-Key",
+		"Proxy-Authorization",
+		"X-MA-Mount-Chain",
+		"X-MangaAlpha-Feedback-Code",
+	}
+
+	var mu sync.Mutex
+	seenByPath := make(map[string]http.Header)
+	record := func(tag string, h http.Header) {
+		mu.Lock()
+		seenByPath[tag] = h.Clone()
+		mu.Unlock()
+	}
+
+	var originURL string
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		record("B:"+r.URL.Path, r.Header)
+		switch r.URL.Path {
+		case "/1":
+			http.Redirect(w, r, "/2", http.StatusFound)
+		case "/2":
+			w.WriteHeader(http.StatusOK)
+		case "/bounce":
+			http.Redirect(w, r, originURL+"/landed", http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srvB.Close()
+
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		record("A:"+r.URL.Path, r.Header)
+		switch r.URL.Path {
+		case "/multi":
+			http.Redirect(w, r, srvB.URL+"/1", http.StatusFound)
+		case "/bounce-start":
+			http.Redirect(w, r, srvB.URL+"/bounce", http.StatusFound)
+		case "/same1":
+			http.Redirect(w, r, "/same2", http.StatusFound)
+		case "/same2", "/landed":
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srvA.Close()
+	originURL = srvA.URL
+
+	client := NewSafeHTTPClientWithOptions("", 5*time.Second, WithAllowLoopbackForTest(true))
+	defer client.CloseIdleConnections()
+
+	sendWithAllHeaders := func(rawURL string) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, rawURL, nil)
+		if err != nil {
+			t.Fatalf("NewRequest(%q): %v", rawURL, err)
+		}
+		req.Header.Set("Authorization", "Bearer top-secret")
+		req.Header.Set("Cookie", "sid=secret-cookie")
+		req.Header.Set("X-API-Key", "api-secret-key")
+		req.Header.Set("Proxy-Authorization", "Basic cHJveHk6c2VjcmV0")
+		req.Header.Set("X-MA-Mount-Chain", "node-1,node-2")
+		req.Header.Set("X-MangaAlpha-Feedback-Code", "MAFB23456789ABCDEFGHJKMNPQRS")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("Do(%q): %v", rawURL, err)
+		}
+		_ = resp.Body.Close()
+	}
+
+	// 1. Multi-hop cross-origin A -> B/1 -> B/2 must NOT re-attach any sensitive header on hop 2.
+	sendWithAllHeaders(srvA.URL + "/multi")
+	for _, tag := range []string{"B:/1", "B:/2"} {
+		mu.Lock()
+		hdrs := seenByPath[tag]
+		mu.Unlock()
+		if hdrs == nil {
+			t.Fatalf("missing recorded hop %s", tag)
+		}
+		for _, name := range sensitiveHeaders {
+			if got := hdrs.Get(name); got != "" {
+				t.Errorf("hop %s leaked sensitive header %s=%q", tag, name, got)
+			}
+		}
+	}
+
+	// 2. Bounce-back A -> B/bounce -> A/landed must keep sensitive headers stripped after leaving A.
+	sendWithAllHeaders(srvA.URL + "/bounce-start")
+	mu.Lock()
+	landedHdrs := seenByPath["A:/landed"]
+	mu.Unlock()
+	if landedHdrs == nil {
+		t.Fatal("missing recorded hop A:/landed")
+	}
+	for _, name := range sensitiveHeaders {
+		if got := landedHdrs.Get(name); got != "" {
+			t.Errorf("bounce-back hop A:/landed leaked sensitive header %s=%q", name, got)
+		}
+	}
+
+	// 3. Same-origin A/same1 -> A/same2 preserves headers cleanly.
+	sendWithAllHeaders(srvA.URL + "/same1")
+	mu.Lock()
+	sameHdrs := seenByPath["A:/same2"]
+	mu.Unlock()
+	if sameHdrs == nil || sameHdrs.Get("X-API-Key") != "api-secret-key" || sameHdrs.Get("Authorization") != "Bearer top-secret" {
+		t.Fatalf("same-origin redirect unexpectedly stripped headers: %+v", sameHdrs)
+	}
+}
+
+func TestValidateTargetURLRejectsEmbeddedUserAndInvalidPortOnRedirect(t *testing.T) {
+	t.Parallel()
+
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+	targetParsed, err := url.Parse(targetSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", r.URL.Query().Get("to"))
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	client := NewSafeHTTPClientWithOptions("", 5*time.Second, WithAllowLoopbackForTest(true))
+	defer client.CloseIdleConnections()
+
+	cases := []struct {
+		name    string
+		target  string
+		wantErr error
+	}{
+		{"embedded_user_pass", "http://user:pass@" + targetParsed.Host + "/secret", ErrSSRFBlocked},
+		{"embedded_user_only", "http://admin@" + targetParsed.Host + "/secret", ErrSSRFBlocked},
+		{"port_zero", "http://127.0.0.1:0/secret", ErrInvalidURL},
+		{"port_above_65535", "http://127.0.0.1:65536/secret", ErrInvalidURL},
+		{"port_large_overflow", "http://127.0.0.1:999999/secret", ErrInvalidURL},
+	}
+
+	for _, tc := range cases {
+		t.Run("redirect/"+tc.name, func(t *testing.T) {
+			resp, doErr := client.Get(redirSrv.URL + "?to=" + url.QueryEscape(tc.target))
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			if !errors.Is(doErr, tc.wantErr) {
+				t.Fatalf("redirect to %q: got %v, want %v", tc.target, doErr, tc.wantErr)
+			}
+		})
+	}
+
+	// Constructed *url.URL with non-numeric port must also fail in validateTargetURL / SafeRoundTripper.
+	if err := validateTargetURL(&url.URL{Scheme: "http", Host: "127.0.0.1:abc", Path: "/secret"}, true); !errors.Is(err, ErrInvalidURL) {
+		t.Errorf("validateTargetURL(non-numeric port) = %v, want ErrInvalidURL", err)
+	}
+
+	// Direct ValidateExternalURL must also reject invalid ports.
+	for _, raw := range []string{"https://example.com:0/x", "https://example.com:65536/x", "https://example.com:99999/x"} {
+		if err := ValidateExternalURL(raw); !errors.Is(err, ErrInvalidURL) {
+			t.Errorf("ValidateExternalURL(%q) = %v, want ErrInvalidURL", raw, err)
+		}
+	}
+}

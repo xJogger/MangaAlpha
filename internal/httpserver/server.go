@@ -1596,6 +1596,33 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, target any) bool {
 	return true
 }
 
+func decodeOptionalJSONOrWriteError(w http.ResponseWriter, r *http.Request, target any) bool {
+	if r.Body == nil || r.Body == http.NoBody {
+		return true
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, defaultMaxRequestBodyBytes))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
+		if errors.Is(err, io.EOF) {
+			return true
+		}
+		if writeMaxBytesError(w, err) {
+			return false
+		}
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
+		return false
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if writeMaxBytesError(w, err) {
+			return false
+		}
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "unexpected trailing JSON content")
+		return false
+	}
+	return true
+}
+
 func writeError(w http.ResponseWriter, status int, code, message string) {
 	writeJSON(w, status, map[string]string{"error": code, "message": message})
 }

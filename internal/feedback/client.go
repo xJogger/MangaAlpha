@@ -18,6 +18,7 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"github.com/xJogger/fake-komga-115/internal/extmeta"
+	"github.com/xJogger/fake-komga-115/internal/netguard"
 )
 
 const (
@@ -126,6 +127,21 @@ type workerEnvelope struct {
 	Data          json.RawMessage `json:"data,omitempty"`
 }
 
+func feedbackCheckRedirect(base func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if base != nil {
+			if err := base(req, via); err != nil {
+				return err
+			}
+		}
+		if netguard.ShouldStripRedirectHeaders(req, via) {
+			netguard.StripSensitiveRedirectHeaders(req.Header)
+			req.Header.Del(HeaderFeedbackCode)
+		}
+		return nil
+	}
+}
+
 func (s *Service) httpClient(ctx context.Context) *http.Client {
 	if s.customHTTPClient != nil {
 		return s.customHTTPClient
@@ -142,21 +158,7 @@ func (s *Service) httpClient(ctx context.Context) *http.Client {
 		return client
 	}
 	next := extmeta.NewSafeHTTPClient(proxyURL, s.timeout)
-	baseCheckRedirect := next.CheckRedirect
-	next.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if baseCheckRedirect != nil {
-			if err := baseCheckRedirect(req, via); err != nil {
-				return err
-			}
-		}
-		if len(via) > 0 {
-			prev := via[len(via)-1]
-			if !strings.EqualFold(prev.URL.Host, req.URL.Host) || !strings.EqualFold(prev.URL.Scheme, req.URL.Scheme) {
-				req.Header.Del(HeaderFeedbackCode)
-			}
-		}
-		return nil
-	}
+	next.CheckRedirect = feedbackCheckRedirect(next.CheckRedirect)
 	prev := s.cachedClient
 	s.cachedClient = next
 	s.cachedProxy = proxyURL

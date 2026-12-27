@@ -855,8 +855,9 @@ var (
 	reURL                 = regexp.MustCompile(`(?i)\b(?:https?|socks5h?|content|file|smb|ftps?|sftp|webdavs?|davs?)://[^\s"'<>]+`)
 	reBearer              = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9+/=._~-]{6,}`)
 	reSecretParam         = regexp.MustCompile(`(?i)\b(token|password|passwd|secret|apikey|api_key|cookie|authorization|session|uid|cid|seid|kid|feedback_code|feedbackcode)\s*[:=]\s*[^\s,;'"&]+`)
-	reFeedbackCode        = regexp.MustCompile(`(?i)MAFB(?:-[A-Z0-9-]{12,48}|[ \t._-]*[0-9A-HJKMNP-TV-Z]{24}|(?:[ \t._-]+[0-9A-HJKMNP-TV-Z]{6}){4})`)
-	reFeedbackCodeCompact = regexp.MustCompile(`(?i)MAFB(?:[ \t._-]*[0-9A-HJKMNP-TV-Z]{6}){4}`)
+	reFeedbackCode        = regexp.MustCompile(`(?i)MAFB(?:-[A-Z0-9-]{12,48}|[ \t._-]*[0-9A-HJKMNP-TV-Z]{24}|(?:[ \t._-]+[0-9A-HJKMNP-TV-Z]{8}){2,3}|(?:[ \t._-]+[0-9A-HJKMNP-TV-Z]{6}){4}|(?:[ \t._-]+[0-9A-HJKMNP-TV-Z]{4}){4,6})`)
+	reFeedbackCodeCompact = regexp.MustCompile(`(?i)MAFB(?:(?:[ \t._-]*[0-9A-HJKMNP-TV-Z]{8}){2,3}|(?:[ \t._-]*[0-9A-HJKMNP-TV-Z]{6}){4}|(?:[ \t._-]*[0-9A-HJKMNP-TV-Z]{4}){6}|(?:[ \t._-]*[0-9A-HJKMNP-TV-Z]{4}){4})`)
+	reKoboTokenPath       = regexp.MustCompile(`(?i)(^|[ \t=:"'(\[{,;<>])/+kobo/+([^/\s"'<>?,;=)]+)`)
 	reIPv6                = regexp.MustCompile(`\[[0-9a-fA-F:.]+(?:%[A-Za-z0-9_.-]+)?\](?::\d{1,5})?|(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F:.]*(?:%[A-Za-z0-9_.-]+)?`)
 	reIPv4                = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b`)
 )
@@ -982,7 +983,8 @@ func isSafeDiagnosticRoute(candidate string) bool {
 		"/api/feedback/",
 		"/admin/api/",
 		"/opds/",
-		"/kobo/",
+		"/kobo/{token}/",
+		"/kobo/[redacted]/",
 		"/reader/",
 		"/ui/",
 		"/eink/",
@@ -995,7 +997,7 @@ func isSafeDiagnosticRoute(candidate string) bool {
 		}
 	}
 	switch candidate {
-	case "/api/v1", "/api/v2", "/admin", "/admin/", "/opds", "/kobo", "/reader", "/ui", "/eink":
+	case "/api/v1", "/api/v2", "/admin", "/admin/", "/opds", "/kobo", "/kobo/{token}", "/kobo/[redacted]", "/reader", "/ui", "/eink":
 		return true
 	}
 	return false
@@ -1261,6 +1263,46 @@ func redactIPv6(s string) string {
 	return out.String()
 }
 
+func redactKoboPaths(s string) string {
+	if !strings.Contains(strings.ToLower(s), "/kobo/") {
+		return s
+	}
+	locs := reKoboTokenPath.FindAllStringSubmatchIndex(s, -1)
+	if len(locs) == 0 {
+		return s
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	last := 0
+	for _, loc := range locs {
+		prefixEnd := loc[3]
+		segStart, segEnd := loc[4], loc[5]
+		seg := s[segStart:segEnd]
+		trailing := ""
+		for len(seg) > 0 && seg != "{token}" && seg != "[redacted]" {
+			c := seg[len(seg)-1]
+			if c == ']' || c == '}' {
+				trailing = string(c) + trailing
+				seg = seg[:len(seg)-1]
+				continue
+			}
+			break
+		}
+		if seg == "" || seg == "{token}" || seg == "[redacted]" {
+			continue
+		}
+		out.WriteString(s[last:prefixEnd])
+		out.WriteString("/kobo/{token}")
+		out.WriteString(trailing)
+		last = segEnd
+	}
+	if last == 0 {
+		return s
+	}
+	out.WriteString(s[last:])
+	return out.String()
+}
+
 // SanitizeText scrubs URLs, credentials, tokens, feedback codes, private paths, and raw IPs from free-form error text.
 func SanitizeText(raw string) string {
 	s := strings.TrimSpace(raw)
@@ -1274,6 +1316,7 @@ func SanitizeText(raw string) string {
 	s = reSecretParam.ReplaceAllString(s, "$1=[redacted]")
 	s = reFeedbackCode.ReplaceAllString(s, "[redacted-feedback-code]")
 	s = reFeedbackCodeCompact.ReplaceAllString(s, "[redacted-feedback-code]")
+	s = redactKoboPaths(s)
 	s = redactPaths(s)
 	s = redactIPv6(s)
 	s = reIPv4.ReplaceAllStringFunc(s, func(m string) string {

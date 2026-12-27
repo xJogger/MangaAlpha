@@ -265,11 +265,8 @@ func safeCheckRedirect(allowLoopback bool) func(req *http.Request, via []*http.R
 		if err := validateTargetURL(req.URL, allowLoopback); err != nil {
 			return err
 		}
-		if len(via) > 0 {
-			prev := via[len(via)-1]
-			if !sameHostOrigin(prev.URL, req.URL) || (strings.EqualFold(prev.URL.Scheme, "https") && strings.EqualFold(req.URL.Scheme, "http")) {
-				stripSensitiveRedirectHeaders(req.Header)
-			}
+		if ShouldStripRedirectHeaders(req, via) {
+			stripSensitiveRedirectHeaders(req.Header)
 		}
 		return nil
 	}
@@ -379,6 +376,37 @@ func ValidateHTTPURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
+func validateURLPort(u *url.URL) error {
+	host := u.Host
+	var rawPort string
+	if strings.HasPrefix(host, "[") {
+		end := strings.IndexByte(host, ']')
+		if end < 0 {
+			return fmt.Errorf("%w: malformed IPv6 host %q", ErrInvalidURL, host)
+		}
+		rest := host[end+1:]
+		if rest == "" {
+			return nil
+		}
+		if rest[0] != ':' {
+			return fmt.Errorf("%w: malformed host %q", ErrInvalidURL, host)
+		}
+		rawPort = rest[1:]
+	} else if colon := strings.IndexByte(host, ':'); colon >= 0 {
+		rawPort = host[colon+1:]
+	} else {
+		return nil
+	}
+	if !isAllASCIIDigits(rawPort) {
+		return fmt.Errorf("%w: invalid port %q", ErrInvalidURL, rawPort)
+	}
+	portNum, err := strconv.Atoi(rawPort)
+	if err != nil || portNum < 1 || portNum > 65535 {
+		return fmt.Errorf("%w: port out of range %q", ErrInvalidURL, rawPort)
+	}
+	return nil
+}
+
 func validateTargetURL(u *url.URL, allowLoopback bool) error {
 	if u == nil {
 		return ErrInvalidURL
@@ -386,6 +414,12 @@ func validateTargetURL(u *url.URL, allowLoopback bool) error {
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
 		return fmt.Errorf("%w: unsupported scheme %q", ErrSSRFBlocked, u.Scheme)
+	}
+	if u.User != nil {
+		return fmt.Errorf("%w: embedded credentials are not allowed", ErrSSRFBlocked)
+	}
+	if err := validateURLPort(u); err != nil {
+		return err
 	}
 	if u.Hostname() == "" {
 		return ErrInvalidURL
@@ -826,26 +860,6 @@ func IsPublicAddr(addr netip.Addr, allowLoopback bool) bool {
 		}
 	}
 	return addr.IsGlobalUnicast()
-}
-
-func sameHostOrigin(a, b *url.URL) bool {
-	if a == nil || b == nil {
-		return false
-	}
-	return strings.EqualFold(a.Hostname(), b.Hostname()) && effectivePort(a) == effectivePort(b)
-}
-
-func effectivePort(u *url.URL) string {
-	if p := u.Port(); p != "" {
-		if n, err := strconv.Atoi(p); err == nil && n > 0 {
-			return strconv.Itoa(n)
-		}
-		return p
-	}
-	if strings.EqualFold(u.Scheme, "https") {
-		return "443"
-	}
-	return "80"
 }
 
 type idleTimeoutReader struct {

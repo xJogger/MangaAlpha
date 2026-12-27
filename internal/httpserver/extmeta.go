@@ -314,7 +314,7 @@ func (s *Server) startMetadataTagDictionarySync(w http.ResponseWriter, r *http.R
 		Force         bool `json:"force"`
 		AllowCellular bool `json:"allowCellular"`
 	}
-	if r.ContentLength != 0 && !decodeJSON(w, r, &req) {
+	if !decodeOptionalJSONOrWriteError(w, r, &req) {
 		return
 	}
 	run, err := s.metadata.StartGalleryDictionarySync(offlineDownloadContext(r, req.AllowCellular), chi.URLParam(r, "sourceID"), req.Force)
@@ -770,7 +770,7 @@ func (s *Server) startMetadataSync(w http.ResponseWriter, r *http.Request) {
 		Force         bool `json:"force"`
 		AllowCellular bool `json:"allowCellular"`
 	}
-	if r.ContentLength != 0 && !decodeJSON(w, r, &req) {
+	if !decodeOptionalJSONOrWriteError(w, r, &req) {
 		return
 	}
 	run, err := s.metadata.StartSourceSync(offlineDownloadContext(r, req.AllowCellular), chi.URLParam(r, "sourceID"), req.Force)

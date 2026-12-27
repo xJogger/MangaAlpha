@@ -420,10 +420,8 @@ func (s *Server) createAgentAuthRequest(w http.ResponseWriter, r *http.Request) 
 		ClientName string `json:"clientName"`
 		Purpose    string `json:"purpose"`
 	}
-	if r.ContentLength != 0 {
-		if !decodeJSON(w, r, &req) {
-			return
-		}
+	if !decodeOptionalJSONOrWriteError(w, r, &req) {
+		return
 	}
 	clientName := sanitizeShortLabel(req.ClientName, 60, "AI Agent")
 	purpose := sanitizeShortLabel(req.Purpose, 180, "访问 MangaAlpha Agent API 并协助整理书库")
@@ -540,10 +538,8 @@ func (s *Server) approveAdminAgentAuthRequest(w http.ResponseWriter, r *http.Req
 	var body struct {
 		KeyName string `json:"keyName"`
 	}
-	if r.ContentLength != 0 {
-		if !decodeJSON(w, r, &body) {
-			return
-		}
+	if !decodeOptionalJSONOrWriteError(w, r, &body) {
+		return
 	}
 	principal, _ := s.currentPrincipal(r)
 	keyName := sanitizeShortLabel(body.KeyName, 80, "AI Agent · "+existing.ClientName)

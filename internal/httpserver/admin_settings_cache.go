@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -23,6 +25,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/cache"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
+	"github.com/xJogger/fake-komga-115/internal/kobo"
 	"github.com/xJogger/fake-komga-115/internal/localfs"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
 	"github.com/xJogger/fake-komga-115/internal/thumbnail"
@@ -429,137 +432,310 @@ func (s *Server) postSystemPort(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
-	var raw map[string]json.RawMessage
-	if !decodeJSON(w, r, &raw) {
-		return
+const (
+	minAPIRatePerSecond = 0.05
+	maxAPIRatePerSecond = 1000.0
+)
+
+var nonNegativeIntSettings = map[string]bool{
+	"range_block_size":        true,
+	"range_cache_max_bytes":   true,
+	"page_cache_max_bytes":    true,
+	"page_prefetch_count":     true,
+	"max_page_size":           true,
+	"downurl_ttl_seconds":     true,
+	"rar_index_block_size":    true,
+	"rar_max_dictionary_size": true,
+}
+
+func decodeSettingsPatchMap(w http.ResponseWriter, r *http.Request) (map[string]any, bool) {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, defaultMaxRequestBodyBytes))
+	dec.UseNumber()
+	var raw map[string]any
+	if err := dec.Decode(&raw); err != nil {
+		if writeMaxBytesError(w, err) {
+			return nil, false
+		}
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
+		return nil, false
+	}
+	if raw == nil {
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "Settings payload must be a JSON object.")
+		return nil, false
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if writeMaxBytesError(w, err) {
+			return nil, false
+		}
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "unexpected trailing JSON content")
+		return nil, false
 	}
 	normalizeShowNSFWSettingAlias(raw)
+	return raw, true
+}
+
+func parseStrictInt64Setting(v any) (int64, bool) {
+	var raw string
+	switch typed := v.(type) {
+	case string:
+		raw = strings.TrimSpace(typed)
+	case json.Number:
+		raw = strings.TrimSpace(string(typed))
+	default:
+		return 0, false
+	}
+	if raw == "" {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	return n, err == nil
+}
+
+func parseStrictFloat64Setting(v any) (float64, bool) {
+	var raw string
+	switch typed := v.(type) {
+	case string:
+		raw = strings.TrimSpace(typed)
+	case json.Number:
+		raw = strings.TrimSpace(string(typed))
+	default:
+		return 0, false
+	}
+	if raw == "" {
+		return 0, false
+	}
+	f, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	return f, true
+}
+
+func parseStrictBoolSettingValue(v any) (bool, bool) {
+	switch typed := v.(type) {
+	case bool:
+		return typed, true
+	case string:
+		return database.ParseStrictBoolSetting(typed)
+	default:
+		return false, false
+	}
+}
+
+func parseBoolSettingValue(v any) (bool, bool) {
+	switch typed := v.(type) {
+	case bool:
+		return typed, true
+	case string:
+		b, err := strconv.ParseBool(strings.TrimSpace(typed))
+		return b, err == nil
+	default:
+		return false, false
+	}
+}
+
+func normalizeKoboSettingValue(key string, v any) (string, bool) {
+	switch key {
+	case "kobo_base_url", "kobo_compat_host":
+		s, ok := v.(string)
+		if !ok {
+			return "", false
+		}
+		return normalizeKoboSetting(key, s)
+	case "kobo_offline_compat_enabled", kobo.SettingAutoPreconvertEnabled:
+		b, ok := parseBoolSettingValue(v)
+		if !ok {
+			return "", false
+		}
+		return strconv.FormatBool(b), true
+	case "kobo_convert_qps":
+		qps, ok := parseStrictFloat64Setting(v)
+		if !ok || qps <= 0 {
+			return "", false
+		}
+		return strconv.FormatFloat(qps, 'f', -1, 64), true
+	default:
+		n, ok := parseStrictInt64Setting(v)
+		if !ok {
+			return "", false
+		}
+		return normalizeKoboSetting(key, strconv.FormatInt(n, 10))
+	}
+}
+
+type settingValidator func(v any) (string, string)
+
+func validateAPIRatePerSecond(v any) (string, string) {
+	num, ok := parseStrictFloat64Setting(v)
+	if !ok || num < minAPIRatePerSecond || num > maxAPIRatePerSecond {
+		return "", "api_rate_per_second must be a finite number between 0.05 and 1000"
+	}
+	return strconv.FormatFloat(num, 'f', -1, 64), ""
+}
+
+func validateAPIRateBurst(v any) (string, string) {
+	num, ok := parseStrictInt64Setting(v)
+	if !ok || num < oneonefive.MinRateBurst || num > oneonefive.MaxRateBurst {
+		return "", "api_rate_burst must be an integer between 1 and 20"
+	}
+	return strconv.FormatInt(num, 10), ""
+}
+
+func validatePrefetchRemainingPages(v any) (string, string) {
+	num, ok := parseStrictInt64Setting(v)
+	if !ok || num < 1 || num > 100 {
+		return "", "Volume index prefetch remaining pages must be between 1 and 100."
+	}
+	return strconv.FormatInt(num, 10), ""
+}
+
+func validateLowBandwidthPolicy(v any) (string, string) {
+	s, ok := v.(string)
+	if !ok || strings.TrimSpace(s) == "" || s != database.NormalizeLowBandwidthPolicy(s) {
+		return "", "low_bandwidth_policy must be off, default_on or force_on"
+	}
+	return s, ""
+}
+
+func validateDefaultCoverPolicy(v any) (string, string) {
+	s, ok := v.(string)
+	if !ok || !database.IsValidDefaultCoverPolicy(s) {
+		return "", "default_cover_policy must be metadata_first or local_first"
+	}
+	return database.NormalizeDefaultCoverPolicy(s), ""
+}
+
+func makeStrictBoolValidator(key string) settingValidator {
+	return func(v any) (string, string) {
+		b, ok := parseStrictBoolSettingValue(v)
+		if !ok {
+			return "", key + " must be true or false"
+		}
+		return strconv.FormatBool(b), ""
+	}
+}
+
+func makeBoolValidator(key string) settingValidator {
+	return func(v any) (string, string) {
+		b, ok := parseBoolSettingValue(v)
+		if !ok {
+			return "", key + " must be true or false"
+		}
+		return strconv.FormatBool(b), ""
+	}
+}
+
+var explicitSettingValidators = map[string]settingValidator{
+	"api_rate_per_second":                   validateAPIRatePerSecond,
+	"api_rate_burst":                        validateAPIRateBurst,
+	"volume_index_prefetch_remaining_pages": validatePrefetchRemainingPages,
+	database.LowBandwidthPolicyKey:          validateLowBandwidthPolicy,
+	database.DefaultCoverPolicyKey:          validateDefaultCoverPolicy,
+	database.EinkServerOffloadEnabledKey:    makeStrictBoolValidator(database.EinkServerOffloadEnabledKey),
+	database.AllowDownstreamMountKey:        makeStrictBoolValidator(database.AllowDownstreamMountKey),
+	"show_nsfw":                             makeBoolValidator("show_nsfw"),
+	"volume_index_prefetch_enabled":         makeBoolValidator("volume_index_prefetch_enabled"),
+}
+
+func validateSettingValue(key string, v any) (string, string) {
+	if _, isKobo := koboSettingDefaults[key]; isKobo {
+		normalized, ok := normalizeKoboSettingValue(key, v)
+		if !ok {
+			return "", "Invalid value for " + key
+		}
+		return normalized, ""
+	}
+	if fn, ok := explicitSettingValidators[key]; ok {
+		return fn(v)
+	}
+	if nonNegativeIntSettings[key] {
+		num, ok := parseStrictInt64Setting(v)
+		if !ok || num < 0 {
+			return "", "Setting must be a non-negative integer: " + key
+		}
+		return strconv.FormatInt(num, 10), ""
+	}
+	return "", "Unknown setting: " + key
+}
+
+func (s *Server) enforceCacheLimitsFromSettings(w http.ResponseWriter, r *http.Request, request map[string]string) bool {
+	if s.cache == nil {
+		return true
+	}
+	for _, target := range []struct {
+		key       string
+		cacheType string
+	}{
+		{"range_cache_max_bytes", cache.TypeRange},
+		{"page_cache_max_bytes", cache.TypePage},
+	} {
+		value, ok := request[target.key]
+		if !ok {
+			continue
+		}
+		limit, _ := strconv.ParseInt(value, 10, 64)
+		if err := s.cache.EnforceLimit(r.Context(), target.cacheType, limit); err != nil {
+			writeError(w, 500, "CACHE_LIMIT_FAILED", err.Error())
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) applyKoboHotReloadSettings(w http.ResponseWriter, request map[string]string) bool {
+	if s.kobo == nil {
+		return true
+	}
+	if value, ok := request["kobo_convert_qps"]; ok && s.kobo.Queue != nil {
+		qps, _ := strconv.ParseFloat(value, 64)
+		if err := s.kobo.Queue.SetQPS(qps); err != nil {
+			writeError(w, 500, "KOBO_QUEUE_FAILED", "Unable to update Kobo conversion QPS.")
+			return false
+		}
+	}
+	if value, ok := request["kobo_cache_max_gib"]; ok && s.kobo.Cache != nil {
+		gib, _ := strconv.ParseInt(value, 10, 64)
+		err := s.kobo.Cache.SetMaxBytes(gib * koboGiB)
+		// A failed eviction can still change the reported usage.
+		s.InvalidateAdminCacheUsage()
+		if err != nil {
+			writeError(w, 500, "CACHE_LIMIT_FAILED", "Unable to update the Kobo cache limit.")
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) applyHotReloadSettings(w http.ResponseWriter, r *http.Request, request map[string]string) bool {
+	if !s.enforceCacheLimitsFromSettings(w, r, request) {
+		return false
+	}
+	if !s.applyKoboHotReloadSettings(w, request) {
+		return false
+	}
+	if val, ok := request[database.AllowDownstreamMountKey]; ok && !database.NormalizeAllowDownstreamMount(val) && s.sse != nil {
+		s.sse.DisconnectMountSubscribers()
+	}
+	if s.client != nil {
+		s.client.Reload(r.Context())
+	}
+	return true
+}
+
+func (s *Server) applySettingsUpdate(w http.ResponseWriter, r *http.Request) {
+	raw, ok := decodeSettingsPatchMap(w, r)
+	if !ok {
+		return
+	}
 	request := make(map[string]string, len(raw))
-	for key, value := range raw {
-		var text string
-		if err := json.Unmarshal(value, &text); err != nil {
-			var flag bool
-			if _, isKobo := koboSettingDefaults[key]; isKobo && string(value) != "null" {
-				text = string(value)
-				request[key] = text
-				continue
-			}
-			if key == "api_rate_burst" {
-				var burstNum int64
-				if json.Unmarshal(value, &burstNum) == nil {
-					request[key] = strconv.FormatInt(burstNum, 10)
-					continue
-				}
-				writeError(w, http.StatusBadRequest, "INVALID_SETTING", "api_rate_burst must be an integer between 1 and 20")
-				return
-			}
-			if (key != "show_nsfw" && key != database.EinkServerOffloadEnabledKey && key != database.AllowDownstreamMountKey) || json.Unmarshal(value, &flag) != nil {
-				writeError(w, http.StatusBadRequest, "INVALID_SETTING", "Invalid value for "+key)
-				return
-			}
-			text = strconv.FormatBool(flag)
-		}
-		request[key] = text
-	}
-	allowed := map[string]bool{
-		"api_rate_per_second":                   true,
-		"api_rate_burst":                        true,
-		"range_block_size":                      true,
-		"range_cache_max_bytes":                 true,
-		"page_cache_max_bytes":                  true,
-		"page_prefetch_count":                   true,
-		"max_page_size":                         true,
-		"volume_index_prefetch_enabled":         true,
-		"volume_index_prefetch_remaining_pages": true,
-		"downurl_ttl_seconds":                   true,
-		"rar_index_block_size":                  true,
-		"rar_max_dictionary_size":               true,
-		"show_nsfw":                             true,
-		database.LowBandwidthPolicyKey:          true,
-		database.DefaultCoverPolicyKey:          true,
-		database.EinkServerOffloadEnabledKey:    true,
-		database.AllowDownstreamMountKey:        true,
-	}
-	nonNegativeIntegers := map[string]bool{
-		"range_block_size": true, "range_cache_max_bytes": true,
-		"page_cache_max_bytes": true, "page_prefetch_count": true,
-		"max_page_size": true, "downurl_ttl_seconds": true,
-		"rar_index_block_size": true, "rar_max_dictionary_size": true,
-	}
-	for key, value := range request {
-		if _, isKobo := koboSettingDefaults[key]; isKobo {
-			normalized, ok := normalizeKoboSetting(key, value)
-			if !ok {
-				writeError(w, 400, "INVALID_SETTING", "Invalid value for "+key)
-				return
-			}
-			request[key] = normalized
-			continue
-		}
-		if !allowed[key] {
-			writeError(w, 400, "INVALID_SETTING", "Unknown setting: "+key)
+	for key, val := range raw {
+		normalized, errMsg := validateSettingValue(key, val)
+		if errMsg != "" {
+			writeError(w, http.StatusBadRequest, "INVALID_SETTING", errMsg)
 			return
 		}
-		if strings.TrimSpace(value) == "" {
-			writeError(w, 400, "INVALID_SETTING", "Setting value cannot be empty: "+key)
-			return
-		}
-		if key == database.LowBandwidthPolicyKey && value != database.NormalizeLowBandwidthPolicy(value) {
-			writeError(w, http.StatusBadRequest, "INVALID_SETTING", "low_bandwidth_policy must be off, default_on or force_on")
-			return
-		}
-		if key == database.DefaultCoverPolicyKey {
-			if !database.IsValidDefaultCoverPolicy(value) {
-				writeError(w, http.StatusBadRequest, "INVALID_SETTING", "default_cover_policy must be metadata_first or local_first")
-				return
-			}
-			request[key] = database.NormalizeDefaultCoverPolicy(value)
-			continue
-		}
-		if key == database.EinkServerOffloadEnabledKey || key == database.AllowDownstreamMountKey {
-			parsed, ok := database.ParseStrictBoolSetting(value)
-			if !ok {
-				writeError(w, http.StatusBadRequest, "INVALID_SETTING", key+" must be true or false")
-				return
-			}
-			request[key] = strconv.FormatBool(parsed)
-			continue
-		}
-		if key == "volume_index_prefetch_enabled" || key == "show_nsfw" {
-			parsed, err := strconv.ParseBool(value)
-			if err != nil {
-				writeError(w, 400, "INVALID_SETTING", key+" must be true or false")
-				return
-			}
-			request[key] = strconv.FormatBool(parsed)
-			continue
-		}
-		if key == "api_rate_burst" {
-			number, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
-			if err != nil || number < oneonefive.MinRateBurst || number > oneonefive.MaxRateBurst {
-				writeError(w, http.StatusBadRequest, "INVALID_SETTING", "api_rate_burst must be an integer between 1 and 20")
-				return
-			}
-			request[key] = strconv.FormatInt(number, 10)
-			continue
-		}
-		if key == "volume_index_prefetch_remaining_pages" {
-			number, err := strconv.ParseInt(value, 10, 64)
-			if err != nil || number < 1 || number > 100 {
-				writeError(w, 400, "INVALID_SETTING",
-					"Volume index prefetch remaining pages must be between 1 and 100.")
-				return
-			}
-			continue
-		}
-		if nonNegativeIntegers[key] {
-			number, err := strconv.ParseInt(value, 10, 64)
-			if err != nil || number < 0 {
-				writeError(w, 400, "INVALID_SETTING", "Setting must be a non-negative integer: "+key)
-				return
-			}
-		}
+		request[key] = normalized
 	}
 	s.koboSettingsMu.Lock()
 	defer s.koboSettingsMu.Unlock()
@@ -569,46 +745,14 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if value, ok := request["range_cache_max_bytes"]; ok {
-		limit, _ := strconv.ParseInt(value, 10, 64)
-		if err := s.cache.EnforceLimit(r.Context(), cache.TypeRange, limit); err != nil {
-			writeError(w, 500, "CACHE_LIMIT_FAILED", err.Error())
-			return
-		}
-	}
-	if value, ok := request["page_cache_max_bytes"]; ok {
-		limit, _ := strconv.ParseInt(value, 10, 64)
-		if err := s.cache.EnforceLimit(r.Context(), cache.TypePage, limit); err != nil {
-			writeError(w, 500, "CACHE_LIMIT_FAILED", err.Error())
-			return
-		}
-	}
-	if s.kobo != nil {
-		if value, ok := request["kobo_convert_qps"]; ok {
-			qps, _ := strconv.ParseFloat(value, 64)
-			if err := s.kobo.Queue.SetQPS(qps); err != nil {
-				writeError(w, 500, "KOBO_QUEUE_FAILED", "Unable to update Kobo conversion QPS.")
-				return
-			}
-		}
-		if value, ok := request["kobo_cache_max_gib"]; ok {
-			gib, _ := strconv.ParseInt(value, 10, 64)
-			err := s.kobo.Cache.SetMaxBytes(gib * koboGiB)
-			// A failed eviction can still change the reported usage.
-			s.InvalidateAdminCacheUsage()
-			if err != nil {
-				writeError(w, 500, "CACHE_LIMIT_FAILED", "Unable to update the Kobo cache limit.")
-				return
-			}
-		}
-	}
-	if val, ok := request[database.AllowDownstreamMountKey]; ok && !database.NormalizeAllowDownstreamMount(val) {
-		s.sse.DisconnectMountSubscribers()
-	}
-	if s.client != nil {
-		s.client.Reload(r.Context())
+	if !s.applyHotReloadSettings(w, r, request) {
+		return
 	}
 	s.getSettings(w, r)
+}
+
+func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
+	s.applySettingsUpdate(w, r)
 }
 
 func normalizeShowNSFWSettingAlias[T any](settings map[string]T) {

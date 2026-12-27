@@ -15,6 +15,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/xJogger/fake-komga-115/internal/netguard"
 )
 
 const (
@@ -23,6 +25,8 @@ const (
 	endpointPushMessage    = "/clouddrive.CloudDriveFileSrv/PushMessage"
 
 	grpcWebContentType = "application/grpc-web+proto"
+
+	defaultStreamResponseHeaderTimeout = 30 * time.Second
 )
 
 var ErrInvalidBaseURL = errors.New("invalid CloudDrive2 base URL")
@@ -58,7 +62,15 @@ func ValidateBaseURL(raw string) (string, error) {
 	}
 	u.Scheme = scheme
 	u.Path = strings.TrimRight(u.Path, "/")
-	return u.String(), nil
+	cleaned := u.String()
+	if _, err := netguard.ValidatePinnedOriginURL(
+		cleaned,
+		netguard.WithAllowPrivateLAN(true),
+		netguard.WithAllowLoopback(true),
+	); err != nil {
+		return "", fmt.Errorf("%w: %w", ErrInvalidBaseURL, err)
+	}
+	return cleaned, nil
 }
 
 // Client speaks pure standard-library HTTP/1.1 gRPC-Web to a CloudDrive2 instance.
@@ -99,16 +111,38 @@ func hasExplicitGRPCStatusOK(trailers map[string]string) bool {
 
 // NewClient constructs a pooled HTTP/1.1 gRPC-Web client for CloudDrive2.
 func NewClient(baseURL, token string, insecureTLS bool) (*Client, error) {
+	return newClientWithOptions(baseURL, token, insecureTLS, defaultStreamResponseHeaderTimeout, nil)
+}
+
+func newClientWithOptions(
+	baseURL, token string,
+	insecureTLS bool,
+	responseHeaderTimeout time.Duration,
+	resolver netguard.IPResolver,
+) (*Client, error) {
 	cleanURL, err := ValidateBaseURL(baseURL)
 	if err != nil {
 		return nil, err
 	}
-	tr := &http.Transport{
-		Proxy: nil,
-		DialContext: (&net.Dialer{
+	if responseHeaderTimeout <= 0 {
+		responseHeaderTimeout = defaultStreamResponseHeaderTimeout
+	}
+	dialCtx, err := netguard.MakePinnedDialContext(
+		cleanURL,
+		&net.Dialer{
 			Timeout:   10 * time.Second,
 			KeepAlive: 30 * time.Second,
-		}).DialContext,
+		},
+		resolver,
+		netguard.WithAllowPrivateLAN(true),
+		netguard.WithAllowLoopback(true),
+	)
+	if err != nil {
+		return nil, err
+	}
+	tr := &http.Transport{
+		Proxy:       nil,
+		DialContext: dialCtx,
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: insecureTLS, //nolint:gosec // user-controlled LAN self-signed TLS toggle
 		},
@@ -117,6 +151,7 @@ func NewClient(baseURL, token string, insecureTLS bool) (*Client, error) {
 		MaxIdleConnsPerHost:   8,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: responseHeaderTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 	return &Client{
