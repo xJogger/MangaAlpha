@@ -1140,9 +1140,9 @@ func TestProgressThrottle_HTTPServer_KM8_7(t *testing.T) {
 	}
 	defer subResp.Body.Close()
 	subDone := make(chan []parsedSSEFrame, 1)
-	go func() {
-		subDone <- readSSEFrames(subResp.Body)
-	}()
+	go func(r io.Reader) {
+		subDone <- readSSEFrames(r)
+	}(subResp.Body)
 
 	ctx := context.Background()
 	emittedCount := 0
