@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -37,15 +38,19 @@ const (
 )
 
 var (
-	archiveSQLiteDriverMu   sync.RWMutex
-	archiveSQLiteDriverName = "sqlite"
+	archiveSQLiteDriverMu     sync.RWMutex
+	archiveSQLiteDriverName   = "sqlite"
+	archiveSlowQueryThreshold time.Duration
+	archiveSlowQueryLogger    *slog.Logger
 )
 
 func openArchiveSQLite(dsn string) (*sql.DB, error) {
 	archiveSQLiteDriverMu.RLock()
 	driverName := archiveSQLiteDriverName
+	threshold := archiveSlowQueryThreshold
+	logger := archiveSlowQueryLogger
 	archiveSQLiteDriverMu.RUnlock()
-	return sql.Open(driverName, dsn)
+	return database.OpenSQLiteWithSlowQuery(driverName, dsn, threshold, logger)
 }
 
 // SetTestSQLiteDriver overrides the SQLite driver name used by bangumi archive

@@ -693,7 +693,7 @@ func applyRetainedSeriesMeta(dst *SeriesMetadata, src *RetainedSeriesMetaSnapsho
 	if src.CoverSource != "" && src.CoverSource != CoverSourceAuto {
 		dst.CoverSource = src.CoverSource
 	}
-	if src.StatusLock || (isManual && src.Status != "") {
+	if !dst.StatusLock && (src.StatusLock || (isManual && src.Status != "")) {
 		if src.Status != "" {
 			dst.Status = normalizeSeriesStatus(src.Status)
 		}
@@ -701,66 +701,71 @@ func applyRetainedSeriesMeta(dst *SeriesMetadata, src *RetainedSeriesMetaSnapsho
 			dst.StatusLock = true
 		}
 	}
-	customTitle := isCustomRetainedTitle(src.Title, oldSeriesName)
-	legacyManualTitle := strings.TrimSpace(oldSeriesName) == "" && isManual && strings.TrimSpace(src.Title) != ""
-	if src.TitleLock {
-		if strings.TrimSpace(src.Title) != "" {
-			dst.Title = strings.TrimSpace(src.Title)
-			dst.titleSourceProjection = ""
-		} else if dst.Title == "" {
-			dst.Title = seriesName
-		}
-		dst.TitleLock = true
-	} else if !dst.TitleLock && (customTitle || legacyManualTitle) {
-		if strings.TrimSpace(src.Title) != "" {
-			dst.Title = strings.TrimSpace(src.Title)
-			dst.titleSourceProjection = ""
-		}
-	}
-	customTitleSort := isCustomRetainedTitle(src.TitleSort, oldSeriesName)
-	legacyManualTitleSort := strings.TrimSpace(oldSeriesName) == "" && isManual && strings.TrimSpace(src.TitleSort) != ""
-	if src.TitleSortLock {
-		if strings.TrimSpace(src.TitleSort) != "" {
-			dst.TitleSort = strings.TrimSpace(src.TitleSort)
-		}
-		dst.TitleSortLock = true
-	} else if !dst.TitleSortLock && (customTitleSort || legacyManualTitleSort) {
-		if strings.TrimSpace(src.TitleSort) != "" {
-			dst.TitleSort = strings.TrimSpace(src.TitleSort)
+	effectiveOldSeriesName := firstNonEmpty(strings.TrimSpace(src.OrigSeriesName), strings.TrimSpace(oldSeriesName))
+	customTitle := isCustomRetainedTitle(src.Title, effectiveOldSeriesName)
+	legacyManualTitle := effectiveOldSeriesName == "" && isManual && strings.TrimSpace(src.Title) != ""
+	if !dst.TitleLock {
+		if src.TitleLock {
+			if strings.TrimSpace(src.Title) != "" {
+				dst.Title = strings.TrimSpace(src.Title)
+				dst.titleSourceProjection = ""
+			} else if dst.Title == "" {
+				dst.Title = seriesName
+			}
+			dst.TitleLock = true
+		} else if customTitle || legacyManualTitle {
+			if strings.TrimSpace(src.Title) != "" {
+				dst.Title = strings.TrimSpace(src.Title)
+				dst.titleSourceProjection = ""
+			}
 		}
 	}
-	if src.SummaryLock || (isManual && src.Summary != "") {
+	customTitleSort := isCustomRetainedTitle(src.TitleSort, effectiveOldSeriesName)
+	legacyManualTitleSort := effectiveOldSeriesName == "" && isManual && strings.TrimSpace(src.TitleSort) != ""
+	if !dst.TitleSortLock {
+		if src.TitleSortLock {
+			if strings.TrimSpace(src.TitleSort) != "" {
+				dst.TitleSort = strings.TrimSpace(src.TitleSort)
+			}
+			dst.TitleSortLock = true
+		} else if customTitleSort || legacyManualTitleSort {
+			if strings.TrimSpace(src.TitleSort) != "" {
+				dst.TitleSort = strings.TrimSpace(src.TitleSort)
+			}
+		}
+	}
+	if !dst.SummaryLock && (src.SummaryLock || (isManual && src.Summary != "")) {
 		dst.Summary = src.Summary
 		if src.SummaryLock {
 			dst.SummaryLock = true
 		}
 	}
-	if src.ReadingDirLock || (isManual && src.ReadingDirection != "") {
+	if !dst.ReadingDirLock && (src.ReadingDirLock || (isManual && src.ReadingDirection != "")) {
 		dst.ReadingDirection = normalizeReadingDirection(src.ReadingDirection)
 		dst.readingDirectionInferred = false
 		if src.ReadingDirLock {
 			dst.ReadingDirLock = true
 		}
 	}
-	if src.PublisherLock || (isManual && src.Publisher != "") {
+	if !dst.PublisherLock && (src.PublisherLock || (isManual && src.Publisher != "")) {
 		dst.Publisher = src.Publisher
 		if src.PublisherLock {
 			dst.PublisherLock = true
 		}
 	}
-	if src.AgeRatingLock || (isManual && src.AgeRating != nil) {
+	if !dst.AgeRatingLock && (src.AgeRatingLock || (isManual && src.AgeRating != nil)) {
 		dst.AgeRating = src.AgeRating
 		if src.AgeRatingLock {
 			dst.AgeRatingLock = true
 		}
 	}
-	if src.LanguageLock || (isManual && src.Language != "") {
+	if !dst.LanguageLock && (src.LanguageLock || (isManual && src.Language != "")) {
 		dst.Language = src.Language
 		if src.LanguageLock {
 			dst.LanguageLock = true
 		}
 	}
-	if src.TotalBookCountLock || (isManual && src.TotalBookCount != nil) {
+	if !dst.TotalBookCountLock && (src.TotalBookCountLock || (isManual && src.TotalBookCount != nil)) {
 		dst.TotalBookCount = src.TotalBookCount
 		if src.TotalEpisodeCount != nil {
 			dst.TotalEpisodeCount = src.TotalEpisodeCount
@@ -769,49 +774,49 @@ func applyRetainedSeriesMeta(dst *SeriesMetadata, src *RetainedSeriesMetaSnapsho
 			dst.TotalBookCountLock = true
 		}
 	}
-	if src.ReleaseDateLock || (isManual && src.ReleaseDate != "") {
+	if !dst.ReleaseDateLock && (src.ReleaseDateLock || (isManual && src.ReleaseDate != "")) {
 		dst.ReleaseDate = src.ReleaseDate
 		if src.ReleaseDateLock {
 			dst.ReleaseDateLock = true
 		}
 	}
-	if src.GenresLock || (isManual && len(src.Genres) > 0) {
+	if !dst.GenresLock && (src.GenresLock || (isManual && len(src.Genres) > 0)) {
 		dst.Genres = cleanStringSlice(src.Genres)
 		if src.GenresLock {
 			dst.GenresLock = true
 		}
 	}
-	if src.TagsLock || (isManual && len(src.Tags) > 0) {
+	if !dst.TagsLock && (src.TagsLock || (isManual && len(src.Tags) > 0)) {
 		dst.Tags = cleanStringSlice(src.Tags)
 		if src.TagsLock {
 			dst.TagsLock = true
 		}
 	}
-	if src.AuthorsLock || (isManual && len(src.Authors) > 0) {
+	if !dst.AuthorsLock && (src.AuthorsLock || (isManual && len(src.Authors) > 0)) {
 		dst.Authors = cleanAuthors(src.Authors)
 		if src.AuthorsLock {
 			dst.AuthorsLock = true
 		}
 	}
-	if src.AlternateTitlesLock || (isManual && len(src.AlternateTitles) > 0) {
+	if !dst.AlternateTitlesLock && (src.AlternateTitlesLock || (isManual && len(src.AlternateTitles) > 0)) {
 		dst.AlternateTitles = cleanAlternateTitles(src.AlternateTitles)
 		if src.AlternateTitlesLock {
 			dst.AlternateTitlesLock = true
 		}
 	}
-	if src.LinksLock || (isManual && len(src.Links) > 0) {
+	if !dst.LinksLock && (src.LinksLock || (isManual && len(src.Links) > 0)) {
 		dst.Links = cleanWebLinks(src.Links)
 		if src.LinksLock {
 			dst.LinksLock = true
 		}
 	}
-	if src.SharingLabelsLock || (isManual && len(src.SharingLabels) > 0) {
+	if !dst.SharingLabelsLock && (src.SharingLabelsLock || (isManual && len(src.SharingLabels) > 0)) {
 		dst.SharingLabels = cleanStringSlice(src.SharingLabels)
 		if src.SharingLabelsLock {
 			dst.SharingLabelsLock = true
 		}
 	}
-	if src.NSFWLock || (isManual && src.IsNSFW) {
+	if !dst.NSFWLock && (src.NSFWLock || (isManual && src.IsNSFW)) {
 		dst.IsNSFW = src.IsNSFW
 		if src.NSFWLock {
 			dst.NSFWLock = true
@@ -824,71 +829,74 @@ func applyRetainedBookMeta(dst *BookMetadata, src *RetainedBookMetaSnapshot, old
 		return
 	}
 	isManual := isManualOrigin(src.MatchOrigin)
-	customTitle := isCustomRetainedTitle(src.Title, oldFileName)
-	legacyManualTitle := strings.TrimSpace(oldFileName) == "" && isManual && strings.TrimSpace(src.Title) != ""
-	if src.TitleLock {
-		dst.Title = src.Title
-		dst.explicitEmpty |= src.ExplicitEmpty & bookTitleOverride
-		dst.TitleLock = true
-	} else if !dst.TitleLock {
-		switch {
-		case customTitle || legacyManualTitle:
-			dst.Title = strings.TrimSpace(src.Title)
+	effectiveOldFileName := firstNonEmpty(strings.TrimSpace(src.OrigFileName), strings.TrimSpace(oldFileName))
+	customTitle := isCustomRetainedTitle(src.Title, effectiveOldFileName)
+	legacyManualTitle := effectiveOldFileName == "" && isManual && strings.TrimSpace(src.Title) != ""
+	if !dst.TitleLock {
+		if src.TitleLock {
+			dst.Title = src.Title
 			dst.explicitEmpty |= src.ExplicitEmpty & bookTitleOverride
-		case src.ExplicitEmpty&bookTitleOverride != 0 && strings.TrimSpace(src.Title) == "":
-			dst.Title = ""
-			dst.explicitEmpty |= bookTitleOverride
+			dst.TitleLock = true
+		} else {
+			switch {
+			case customTitle || legacyManualTitle:
+				dst.Title = strings.TrimSpace(src.Title)
+				dst.explicitEmpty |= src.ExplicitEmpty & bookTitleOverride
+			case src.ExplicitEmpty&bookTitleOverride != 0 && strings.TrimSpace(src.Title) == "":
+				dst.Title = ""
+				dst.explicitEmpty |= bookTitleOverride
+			}
 		}
 	}
-	if src.SummaryLock || (isManual && src.Summary != "") || src.ExplicitEmpty&bookSummaryOverride != 0 {
+	if !dst.SummaryLock && (src.SummaryLock || (isManual && src.Summary != "") || src.ExplicitEmpty&bookSummaryOverride != 0) {
 		dst.Summary = src.Summary
 		dst.explicitEmpty |= src.ExplicitEmpty & bookSummaryOverride
 		if src.SummaryLock {
 			dst.SummaryLock = true
 		}
 	}
-	if src.NumberLock || (isManual && src.Number != "") || src.ExplicitEmpty&bookNumberOverride != 0 {
+	if !dst.NumberLock && (src.NumberLock || (isManual && src.Number != "") || src.ExplicitEmpty&bookNumberOverride != 0) {
 		dst.Number = src.Number
 		dst.explicitEmpty |= src.ExplicitEmpty & bookNumberOverride
 		if src.NumberLock {
 			dst.NumberLock = true
 		}
 	}
-	if src.NumberSortLock || (isManual && src.NumberSort != nil) {
+	if !dst.NumberSortLock && (src.NumberSortLock || (isManual && src.NumberSort != nil)) {
 		dst.NumberSort = src.NumberSort
 		if src.NumberSortLock {
 			dst.NumberSortLock = true
 		}
 	}
-	if src.ReleaseDateLock || (isManual && src.ReleaseDate != "") || src.ExplicitEmpty&bookReleaseDateOverride != 0 {
+	if !dst.ReleaseDateLock && (src.ReleaseDateLock || (isManual && src.ReleaseDate != "") || src.ExplicitEmpty&bookReleaseDateOverride != 0) {
 		dst.ReleaseDate = src.ReleaseDate
 		dst.explicitEmpty |= src.ExplicitEmpty & bookReleaseDateOverride
 		if src.ReleaseDateLock {
 			dst.ReleaseDateLock = true
 		}
 	}
-	if src.ISBNLock || (isManual && src.ISBN != "") || src.ExplicitEmpty&bookISBNOverride != 0 {
+	if !dst.ISBNLock && (src.ISBNLock || (isManual && src.ISBN != "") || src.ExplicitEmpty&bookISBNOverride != 0) {
 		dst.ISBN = src.ISBN
 		dst.explicitEmpty |= src.ExplicitEmpty & bookISBNOverride
 		if src.ISBNLock {
 			dst.ISBNLock = true
 		}
 	}
-	if src.AuthorsLock || (isManual && len(src.Authors) > 0) || src.ExplicitEmpty&bookAuthorsOverride != 0 {
+	if !dst.AuthorsLock && (src.AuthorsLock || (isManual && len(src.Authors) > 0) || src.ExplicitEmpty&bookAuthorsOverride != 0) {
 		dst.Authors = cleanAuthors(src.Authors)
 		dst.explicitEmpty |= src.ExplicitEmpty & bookAuthorsOverride
 		if src.AuthorsLock {
 			dst.AuthorsLock = true
 		}
 	}
-	if src.TagsLock || (isManual && len(src.Tags) > 0) || src.ExplicitEmpty&bookTagsOverride != 0 {
+	if !dst.TagsLock && (src.TagsLock || (isManual && len(src.Tags) > 0) || src.ExplicitEmpty&bookTagsOverride != 0) {
 		dst.Tags = cleanStringSlice(src.Tags)
 		dst.explicitEmpty |= src.ExplicitEmpty & bookTagsOverride
 		if src.TagsLock {
 			dst.TagsLock = true
 		}
 	}
-	if src.LinksLock || (isManual && len(src.Links) > 0) || src.ExplicitEmpty&bookLinksOverride != 0 {
+	if !dst.LinksLock && (src.LinksLock || (isManual && len(src.Links) > 0) || src.ExplicitEmpty&bookLinksOverride != 0) {
 		dst.Links = cleanWebLinks(src.Links)
 		dst.explicitEmpty |= src.ExplicitEmpty & bookLinksOverride
 		if src.LinksLock {

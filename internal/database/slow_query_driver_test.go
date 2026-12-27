@@ -447,3 +447,132 @@ WHERE token = 'Bearer eyJhbGciOiJIUzI1NiJ9.secret'
 		t.Fatalf("expected truncation <= %d+3 with '...', got len=%d: %q", slowQueryMaxSQLLen, len(trunc), trunc)
 	}
 }
+
+func TestSlowQuerySanitizeQuoteLexing_R1P1_3(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		sql       string
+		forbidden []string
+		wantSub   []string
+	}{
+		{
+			name:      "double_quoted_ident_with_apostrophe_before_single_quoted_password",
+			sql:       `SELECT "user's_col" FROM t WHERE password = 'MyPlaintextPassword123!'`,
+			forbidden: []string{"MyPlaintextPassword123!", "user's_col"},
+			wantSub:   []string{`SELECT "?" FROM t WHERE password = '?'`},
+		},
+		{
+			name:      "bracket_ident_with_apostrophe_before_double_quoted_token",
+			sql:       `SELECT [a'b] FROM t WHERE token = "SecretDoubleQuoteToken"`,
+			forbidden: []string{"SecretDoubleQuoteToken"},
+			wantSub:   []string{`SELECT [a'b] FROM t WHERE token = "?"`},
+		},
+		{
+			name:      "backtick_ident_with_apostrophe_before_single_quoted_key",
+			sql:       "SELECT `col'name` FROM t WHERE key = 'MySecretKey'",
+			forbidden: []string{"MySecretKey"},
+			wantSub:   []string{"SELECT `col'name` FROM t WHERE key = '?'"},
+		},
+		{
+			name:      "escaped_double_quotes_and_comment_markers_inside_double_quotes",
+			sql:       `SELECT "esc""quote'/*--still_secret" FROM t WHERE p = 'SecretAfterDouble'`,
+			forbidden: []string{"still_secret", "SecretAfterDouble"},
+			wantSub:   []string{`SELECT "?" FROM t WHERE p = '?'`},
+		},
+		{
+			name:      "escaped_backticks_and_comment_markers_inside_backticks",
+			sql:       "SELECT `esc``tick'/*--` FROM t WHERE p = 'SecretAfterBacktick'",
+			forbidden: []string{"SecretAfterBacktick"},
+			wantSub:   []string{"FROM t WHERE p = '?'"},
+		},
+		{
+			name:      "escaped_backticks_and_line_comment_inside_backticks",
+			sql:       "SELECT `esc``tick'--col` FROM t WHERE p = 'SecretAfterBacktick2'",
+			forbidden: []string{"SecretAfterBacktick2"},
+			wantSub:   []string{"SELECT `esc``tick'--col` FROM t WHERE p = '?'"},
+		},
+		{
+			name:      "comment_markers_inside_brackets",
+			sql:       `SELECT [brack'/*--] FROM t WHERE p = 'SecretAfterBracket'`,
+			forbidden: []string{"SecretAfterBracket"},
+			wantSub:   []string{`FROM t WHERE p = '?'`},
+		},
+		{
+			name:      "line_comment_inside_brackets",
+			sql:       `SELECT [brack'--col] FROM t WHERE p = 'SecretAfterBracket2'`,
+			forbidden: []string{"SecretAfterBracket2"},
+			wantSub:   []string{`SELECT [brack'--col] FROM t WHERE p = '?'`},
+		},
+		{
+			name:      "unclosed_backtick_does_not_leak_tail_secret",
+			sql:       "SELECT `unclosed 'SecretUnclosedBacktick'",
+			forbidden: []string{"SecretUnclosedBacktick"},
+			wantSub:   []string{"SELECT `?`"},
+		},
+		{
+			name:      "unclosed_bracket_does_not_leak_tail_secret",
+			sql:       `SELECT [unclosed 'SecretUnclosedBracket'`,
+			forbidden: []string{"SecretUnclosedBracket"},
+			wantSub:   []string{`SELECT [?]`},
+		},
+		{
+			name:      "unclosed_double_quote_does_not_leak_tail_secret",
+			sql:       `SELECT "unclosed 'SecretUnclosedDouble'`,
+			forbidden: []string{"SecretUnclosedDouble"},
+			wantSub:   []string{`SELECT "?"`},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sanitizeSlowQuerySQL(tc.sql)
+			for _, f := range tc.forbidden {
+				if strings.Contains(got, f) {
+					t.Fatalf("sanitizeSlowQuerySQL(%q) leaked %q in %q", tc.sql, f, got)
+				}
+			}
+			for _, w := range tc.wantSub {
+				if !strings.Contains(got, w) {
+					t.Fatalf("sanitizeSlowQuerySQL(%q) = %q, want substring %q", tc.sql, got, w)
+				}
+			}
+		})
+	}
+
+	// End-to-end check through slowQueryDriver WARN log emission.
+	baseDrv, err := resolveSQLiteBaseDriver("sqlite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := &captureSlogHandler{}
+	db := sql.OpenDB(&slowQueryConnector{
+		base: &delayTestDriver{base: baseDrv, delay: 30 * time.Millisecond},
+		dsn:  SQLiteFileURI(filepath.Join(t.TempDir(), "quotes.db"), "_pragma=journal_mode(WAL)"),
+		cfg:  newSlowQueryConfig(15*time.Millisecond, slog.New(handler)),
+	})
+	defer db.Close()
+	ctx := t.Context()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE qtest ("user's_col" TEXT, password TEXT, token TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	handler.reset()
+	rows, err := db.QueryContext(ctx, `SELECT "user's_col" FROM qtest WHERE password = 'MyPlaintextPassword123!' OR token = "SecretDoubleQuoteToken"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rows.Close()
+	entries := handler.slowEntries()
+	if len(entries) == 0 {
+		t.Fatal("expected slow query WARN entry for quoted query")
+	}
+	for _, e := range entries {
+		s := fmt.Sprint(e.Attrs)
+		for _, forbidden := range []string{"MyPlaintextPassword123!", "SecretDoubleQuoteToken"} {
+			if strings.Contains(s, forbidden) {
+				t.Fatalf("slow query log leaked %q in %s", forbidden, s)
+			}
+		}
+	}
+}

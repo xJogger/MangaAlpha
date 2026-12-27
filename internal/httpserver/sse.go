@@ -531,14 +531,16 @@ func writeSSEResync(w io.Writer, decision sseReplayDecision, currentSeq uint64) 
 	})
 }
 
+type sseReplayLibAccess struct {
+	allowed      bool
+	providerType string
+}
+
 type sseReplayAuthCache struct {
 	userLoaded bool
 	userOK     bool
 	user       database.User
-	libs       map[string]struct {
-		found bool
-		lib   database.Library
-	}
+	libs       map[string]sseReplayLibAccess
 }
 
 func (s *Server) allowSSECatalogEventForUser(
@@ -552,42 +554,39 @@ func (s *Server) allowSSECatalogEventForUser(
 	if !u.Enabled {
 		return false
 	}
+	libraryID = strings.TrimSpace(libraryID)
 	effectiveProvider := strings.TrimSpace(providerType)
-	if libraryID != "" && s != nil && s.store != nil {
-		var (
-			lib   database.Library
-			found bool
-		)
+	if libraryID != "" {
+		if s == nil || s.store == nil {
+			return false
+		}
+		var access sseReplayLibAccess
 		if cache != nil {
 			if cache.libs == nil {
-				cache.libs = make(map[string]struct {
-					found bool
-					lib   database.Library
-				})
+				cache.libs = make(map[string]sseReplayLibAccess)
 			}
 			if cached, ok := cache.libs[libraryID]; ok {
-				lib, found = cached.lib, cached.found
+				access = cached
 			} else {
-				loaded, err := s.store.LibraryBasic(ctx, libraryID)
-				found = err == nil
-				lib = loaded
-				cache.libs[libraryID] = struct {
-					found bool
-					lib   database.Library
-				}{found: found, lib: lib}
+				enabled, dbProvider, isUnionMember, found, err := s.store.LibrarySSEAccessInfo(ctx, libraryID)
+				if err == nil && found && enabled && !isUnionMember {
+					access = sseReplayLibAccess{allowed: true, providerType: dbProvider}
+				}
+				cache.libs[libraryID] = access
 			}
 		} else {
-			loaded, err := s.store.LibraryBasic(ctx, libraryID)
-			found = err == nil
-			lib = loaded
+			enabled, dbProvider, isUnionMember, found, err := s.store.LibrarySSEAccessInfo(ctx, libraryID)
+			if err == nil && found && enabled && !isUnionMember {
+				access = sseReplayLibAccess{allowed: true, providerType: dbProvider}
+			}
 		}
-		if found {
-			if !lib.Enabled {
-				return false
-			}
-			if effectiveProvider == "" {
-				effectiveProvider = lib.ProviderType
-			}
+		// Fail closed on lookup errors, deleted libraries (!found), disabled
+		// libraries (!enabled), or hidden union physical members (isUnionMember).
+		if !access.allowed {
+			return false
+		}
+		if access.providerType != "" {
+			effectiveProvider = access.providerType
 		}
 	}
 	scope := u.Scope()
@@ -654,6 +653,9 @@ func (s *Server) allowReplayedSSEEvent(
 		u, ok := loadUser()
 		return ok && u.IsAdmin()
 	case sseVisibilityCatalog:
+		if strings.TrimSpace(meta.libraryID) == "" {
+			return false
+		}
 		u, ok := loadUser()
 		if !ok {
 			return false
@@ -667,12 +669,13 @@ func (s *Server) allowReplayedSSEEvent(
 }
 
 func (s *Server) publishCatalogSSEEvent(ctx context.Context, eventType string, payload any, libraryID, providerType string, isNSFW bool) {
-	if s == nil || s.sse == nil || eventType == "" {
+	libraryID = strings.TrimSpace(libraryID)
+	if s == nil || s.sse == nil || eventType == "" || libraryID == "" {
 		return
 	}
 	meta := sseEventMeta{
 		visibility:   sseVisibilityCatalog,
-		libraryID:    strings.TrimSpace(libraryID),
+		libraryID:    libraryID,
 		providerType: strings.TrimSpace(providerType),
 		isNSFW:       isNSFW,
 	}

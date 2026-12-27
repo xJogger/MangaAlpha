@@ -6,9 +6,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -1432,5 +1434,117 @@ func TestServiceDeferredBackgroundLoopsGateAndClose(t *testing.T) {
 	}
 	if err := svc2.Close(); err != nil {
 		t.Fatalf("Close after StartBackgroundLoops: %v", err)
+	}
+}
+
+type bangumiCaptureLogHandler struct {
+	mu      sync.Mutex
+	entries []map[string]any
+}
+
+func (h *bangumiCaptureLogHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *bangumiCaptureLogHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Message != "sqlite slow query" || r.Level != slog.LevelWarn {
+		return nil
+	}
+	attrs := make(map[string]any)
+	r.Attrs(func(a slog.Attr) bool {
+		attrs[a.Key] = a.Value.Any()
+		return true
+	})
+	h.mu.Lock()
+	h.entries = append(h.entries, attrs)
+	h.mu.Unlock()
+	return nil
+}
+func (h *bangumiCaptureLogHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *bangumiCaptureLogHandler) WithGroup(string) slog.Handler      { return h }
+
+var bangumiSlowDriverOnce sync.Once
+
+type bangumiDelayDriver struct {
+	base  driver.Driver
+	delay time.Duration
+}
+
+func (d *bangumiDelayDriver) Open(name string) (driver.Conn, error) {
+	c, err := d.base.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &bangumiDelayConn{inner: c, delay: d.delay}, nil
+}
+
+type bangumiDelayConn struct {
+	inner driver.Conn
+	delay time.Duration
+}
+
+func (c *bangumiDelayConn) Prepare(q string) (driver.Stmt, error) { return c.inner.Prepare(q) }
+func (c *bangumiDelayConn) Close() error                          { return c.inner.Close() }
+func (c *bangumiDelayConn) Begin() (driver.Tx, error)             { return c.inner.Begin() }
+func (c *bangumiDelayConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	time.Sleep(c.delay)
+	return c.inner.(driver.QueryerContext).QueryContext(ctx, query, args)
+}
+func (c *bangumiDelayConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	return c.inner.(driver.ExecerContext).ExecContext(ctx, query, args)
+}
+
+func TestArchiveSQLiteSlowQueryLogging(t *testing.T) {
+	const driverName = "sqlite-bangumi-slow-test"
+	bangumiSlowDriverOnce.Do(func() {
+		tmp, err := sql.Open("sqlite", ":memory:")
+		if err != nil {
+			t.Fatalf("resolve base sqlite driver: %v", err)
+		}
+		base := tmp.Driver()
+		_ = tmp.Close()
+		sql.Register(driverName, &bangumiDelayDriver{base: base, delay: 35 * time.Millisecond})
+	})
+
+	handler := &bangumiCaptureLogHandler{}
+	restoreDriver := SetTestSQLiteDriver(driverName)
+	archiveSQLiteDriverMu.Lock()
+	prevThreshold := archiveSlowQueryThreshold
+	prevLogger := archiveSlowQueryLogger
+	archiveSlowQueryThreshold = 15 * time.Millisecond
+	archiveSlowQueryLogger = slog.New(handler)
+	archiveSQLiteDriverMu.Unlock()
+	t.Cleanup(func() {
+		archiveSQLiteDriverMu.Lock()
+		archiveSlowQueryThreshold = prevThreshold
+		archiveSlowQueryLogger = prevLogger
+		archiveSQLiteDriverMu.Unlock()
+		restoreDriver()
+	})
+
+	db, err := openArchiveSQLite(database.SQLiteFileURI(filepath.Join(t.TempDir(), "bgm-slow.db"), ""))
+	if err != nil {
+		t.Fatalf("openArchiveSQLite: %v", err)
+	}
+	defer db.Close()
+
+	ctx := t.Context()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE t ("col'x" TEXT, secret TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.QueryContext(ctx, `SELECT "col'x" FROM t WHERE secret = 'BgmInlineSecret123!'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rows.Close()
+
+	handler.mu.Lock()
+	entries := append([]map[string]any(nil), handler.entries...)
+	handler.mu.Unlock()
+	if len(entries) == 0 {
+		t.Fatal("expected bangumi archive SQLite slow query WARN log, got 0")
+	}
+	for _, attrs := range entries {
+		serialized := fmt.Sprint(attrs)
+		if strings.Contains(serialized, "BgmInlineSecret123!") {
+			t.Fatalf("bangumi slow query log leaked inline secret: %s", serialized)
+		}
 	}
 }

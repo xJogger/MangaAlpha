@@ -2,15 +2,20 @@ package httpserver
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"path"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"runtime/pprof"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
@@ -213,6 +218,18 @@ func (s *Server) exportDiagnosticsPprof(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
+	var payload []byte
+	if debugText {
+		payload = sanitizePprofDebugText(buf.Bytes())
+	} else {
+		var sErr error
+		payload, sErr = sanitizePprofGzippedProtobuf(buf.Bytes())
+		if sErr != nil {
+			writeError(w, http.StatusInternalServerError, "PPROF_CAPTURE_FAILED", "Failed to sanitize pprof snapshot.")
+			return
+		}
+	}
+
 	stamp := time.Now().UTC().Format("20060102-150405")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -226,7 +243,269 @@ func (s *Server) exportDiagnosticsPprof(w http.ResponseWriter, r *http.Request) 
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
 	}
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(buf.Bytes())
+	_, _ = w.Write(payload)
+}
+
+const (
+	pprofTagStringTable = 6
+	pprofWireVarint     = 0
+	pprofWireFixed64    = 1
+	pprofWireBytes      = 2
+	pprofWireFixed32    = 5
+)
+
+var (
+	pprofPathHintsOnce sync.Once
+	pprofGorootSrc     string
+	pprofMainModPath   string
+)
+
+func pprofPathHints() (gorootSrc, mainMod string) {
+	pprofPathHintsOnce.Do(func() {
+		if gr := strings.TrimSpace(runtime.GOROOT()); gr != "" {
+			pprofGorootSrc = strings.TrimRight(filepath.ToSlash(filepath.Clean(gr)), "/") + "/src/"
+		}
+		if bi, ok := debug.ReadBuildInfo(); ok && bi != nil {
+			pprofMainModPath = strings.Trim(strings.TrimSpace(bi.Main.Path), "/")
+		}
+	})
+	return pprofGorootSrc, pprofMainModPath
+}
+
+func isAbsHostPath(s string) bool {
+	if s == "" {
+		return false
+	}
+	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, `\\`) {
+		return true
+	}
+	if len(s) >= 3 &&
+		((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) &&
+		s[1] == ':' && (s[2] == '\\' || s[2] == '/') {
+		return true
+	}
+	return false
+}
+
+func hasGoSourceExt(norm string) bool {
+	lower := strings.ToLower(norm)
+	for _, ext := range []string{".go", ".s", ".c", ".h", ".cc", ".cpp"} {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+// sanitizePprofPath strips host filesystem prefixes from absolute paths in pprof
+// frames and mappings while retaining safe Go module/stdlib relative paths or
+// file basenames, enforcing UD-08 zero host-path leakage.
+func sanitizePprofPath(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if !isAbsHostPath(raw) {
+		return diagnostics.SanitizeText(raw)
+	}
+	norm := strings.ReplaceAll(raw, "\\", "/")
+	gorootSrc, mainMod := pprofPathHints()
+
+	if mainMod != "" {
+		needle := "/" + mainMod + "/"
+		if idx := strings.LastIndex(norm, needle); idx >= 0 {
+			return diagnostics.SanitizeText(norm[idx+1:])
+		}
+	}
+	if idx := strings.LastIndex(norm, "/pkg/mod/"); idx >= 0 {
+		return diagnostics.SanitizeText(norm[idx+len("/pkg/mod/"):])
+	}
+	if hasGoSourceExt(norm) {
+		if gorootSrc != "" {
+			if strings.HasPrefix(norm, gorootSrc) {
+				return diagnostics.SanitizeText(norm[len(gorootSrc):])
+			}
+			if len(norm) >= len(gorootSrc) && strings.EqualFold(norm[:len(gorootSrc)], gorootSrc) {
+				return diagnostics.SanitizeText(norm[len(gorootSrc):])
+			}
+		}
+		if idx := strings.LastIndex(norm, "/go/src/"); idx >= 0 {
+			return diagnostics.SanitizeText(norm[idx+len("/go/src/"):])
+		}
+		for _, marker := range []string{"/internal/", "/cmd/", "/mobile/"} {
+			if idx := strings.LastIndex(norm, marker); idx >= 0 {
+				return diagnostics.SanitizeText(norm[idx+1:])
+			}
+		}
+	}
+	trimmed := strings.TrimRight(norm, "/")
+	base := path.Base(trimmed)
+	if base == "" || base == "." || base == "/" {
+		return "[redacted-path]"
+	}
+	return diagnostics.SanitizeText(base)
+}
+
+func splitPprofFileLine(field string) (string, string) {
+	colon := strings.LastIndexByte(field, ':')
+	if colon <= 0 || colon == len(field)-1 {
+		return field, ""
+	}
+	suffix := field[colon+1:]
+	for i := 0; i < len(suffix); i++ {
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return field, ""
+		}
+	}
+	return field[:colon], field[colon:]
+}
+
+func sanitizePprofDebugText(raw []byte) []byte {
+	lines := strings.Split(string(raw), "\n")
+	for i, line := range lines {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			lines[i] = ""
+			continue
+		}
+		if strings.HasPrefix(line, "#\t") {
+			parts := strings.Split(line, "\t")
+			lastIdx := len(parts) - 1
+			if lastIdx >= 1 {
+				filePart, lineSuffix := splitPprofFileLine(parts[lastIdx])
+				if isAbsHostPath(filePart) {
+					parts[lastIdx] = sanitizePprofPath(filePart) + lineSuffix
+				}
+			}
+			line = strings.Join(parts, "\t")
+		}
+		lines[i] = diagnostics.SanitizeText(line)
+	}
+	return []byte(strings.Join(lines, "\n"))
+}
+
+func readProtoVarint(data []byte, pos int) (uint64, int, error) {
+	var val uint64
+	for shift := uint(0); shift < 64; shift += 7 {
+		if pos >= len(data) {
+			return 0, pos, io.ErrUnexpectedEOF
+		}
+		b := data[pos]
+		pos++
+		if shift == 63 && b > 1 {
+			return 0, pos, errors.New("pprof protobuf varint overflow")
+		}
+		val |= uint64(b&0x7f) << shift
+		if b < 0x80 {
+			return val, pos, nil
+		}
+	}
+	return 0, pos, errors.New("pprof protobuf varint overflow")
+}
+
+func appendProtoVarint(dst []byte, v uint64) []byte {
+	for v >= 0x80 {
+		dst = append(dst, byte(v)|0x80)
+		v >>= 7
+	}
+	return append(dst, byte(v))
+}
+
+// sanitizePprofProtobuf rewrites only top-level field 6 (Profile.string_table,
+// wire type 2) while copying every other field verbatim so all string-table
+// indices and profile structure remain intact for go tool pprof.
+func sanitizePprofProtobuf(data []byte) ([]byte, error) {
+	out := make([]byte, 0, len(data))
+	pos := 0
+	stringIdx := 0
+	for pos < len(data) {
+		fieldStart := pos
+		tag, nextPos, err := readProtoVarint(data, pos)
+		if err != nil {
+			return nil, err
+		}
+		pos = nextPos
+		fieldNum := tag >> 3
+		wireType := tag & 0x7
+		if fieldNum == 0 {
+			return nil, errors.New("pprof protobuf invalid field number 0")
+		}
+		switch wireType {
+		case pprofWireVarint:
+			_, nextPos, err = readProtoVarint(data, pos)
+			if err != nil {
+				return nil, err
+			}
+			pos = nextPos
+			out = append(out, data[fieldStart:pos]...)
+		case pprofWireFixed64:
+			if len(data)-pos < 8 {
+				return nil, io.ErrUnexpectedEOF
+			}
+			pos += 8
+			out = append(out, data[fieldStart:pos]...)
+		case pprofWireBytes:
+			length, nextPos, err := readProtoVarint(data, pos)
+			if err != nil {
+				return nil, err
+			}
+			pos = nextPos
+			if length > uint64(len(data)-pos) {
+				return nil, io.ErrUnexpectedEOF
+			}
+			valStart := pos
+			pos += int(length)
+			if fieldNum == pprofTagStringTable {
+				entry := string(data[valStart:pos])
+				if !(stringIdx == 0 && entry == "") {
+					entry = sanitizePprofPath(entry)
+				}
+				stringIdx++
+				out = appendProtoVarint(out, tag)
+				out = appendProtoVarint(out, uint64(len(entry)))
+				out = append(out, entry...)
+			} else {
+				out = append(out, data[fieldStart:pos]...)
+			}
+		case pprofWireFixed32:
+			if len(data)-pos < 4 {
+				return nil, io.ErrUnexpectedEOF
+			}
+			pos += 4
+			out = append(out, data[fieldStart:pos]...)
+		default:
+			return nil, fmt.Errorf("pprof protobuf unsupported wire type %d", wireType)
+		}
+	}
+	return out, nil
+}
+
+func sanitizePprofGzippedProtobuf(raw []byte) ([]byte, error) {
+	gz, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	unpacked, err := io.ReadAll(gz)
+	closeErr := gz.Close()
+	if err != nil {
+		return nil, err
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	sanitized, err := sanitizePprofProtobuf(unpacked)
+	if err != nil {
+		return nil, err
+	}
+	var out bytes.Buffer
+	gw := gzip.NewWriter(&out)
+	if _, err := gw.Write(sanitized); err != nil {
+		_ = gw.Close()
+		return nil, err
+	}
+	if err := gw.Close(); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
 }
 
 func (s *Server) clearDiagnostics(w http.ResponseWriter, r *http.Request) {

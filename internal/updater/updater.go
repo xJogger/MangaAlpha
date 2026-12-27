@@ -1871,6 +1871,12 @@ func (s *Service) failSelfUpdate(err error) {
 	})
 }
 
+// FormatApplyFailure formats an apply/restart/rollback error into a concise,
+// path-sanitized user-facing summary string.
+func FormatApplyFailure(err error) string {
+	return sanitizeApplyFailureError(err)
+}
+
 func sanitizeApplyFailureError(err error) string {
 	if err == nil {
 		return "应用更新失败"

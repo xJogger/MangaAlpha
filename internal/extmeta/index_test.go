@@ -1,11 +1,18 @@
 package extmeta
 
 import (
+	"context"
 	"database/sql"
+	"database/sql/driver"
+	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/bangumi"
 	"github.com/xJogger/fake-komga-115/internal/database"
@@ -133,5 +140,117 @@ INSERT INTO gallery(gid,title,title_jpn,category,expunged,removed,replaced,ratin
 				t.Fatalf("match = %q, want %q, err = %v", id, tc.want, err)
 			}
 		})
+	}
+}
+
+type extmetaCaptureLogHandler struct {
+	mu      sync.Mutex
+	entries []map[string]any
+}
+
+func (h *extmetaCaptureLogHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *extmetaCaptureLogHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Message != "sqlite slow query" || r.Level != slog.LevelWarn {
+		return nil
+	}
+	attrs := make(map[string]any)
+	r.Attrs(func(a slog.Attr) bool {
+		attrs[a.Key] = a.Value.Any()
+		return true
+	})
+	h.mu.Lock()
+	h.entries = append(h.entries, attrs)
+	h.mu.Unlock()
+	return nil
+}
+func (h *extmetaCaptureLogHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *extmetaCaptureLogHandler) WithGroup(string) slog.Handler      { return h }
+
+var extmetaSlowDriverOnce sync.Once
+
+type extmetaDelayDriver struct {
+	base  driver.Driver
+	delay time.Duration
+}
+
+func (d *extmetaDelayDriver) Open(name string) (driver.Conn, error) {
+	c, err := d.base.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &extmetaDelayConn{inner: c, delay: d.delay}, nil
+}
+
+type extmetaDelayConn struct {
+	inner driver.Conn
+	delay time.Duration
+}
+
+func (c *extmetaDelayConn) Prepare(q string) (driver.Stmt, error) { return c.inner.Prepare(q) }
+func (c *extmetaDelayConn) Close() error                          { return c.inner.Close() }
+func (c *extmetaDelayConn) Begin() (driver.Tx, error)             { return c.inner.Begin() }
+func (c *extmetaDelayConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	time.Sleep(c.delay)
+	return c.inner.(driver.QueryerContext).QueryContext(ctx, query, args)
+}
+func (c *extmetaDelayConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	return c.inner.(driver.ExecerContext).ExecContext(ctx, query, args)
+}
+
+func TestExtmetaSQLiteSlowQueryLogging(t *testing.T) {
+	const driverName = "sqlite-extmeta-slow-test"
+	extmetaSlowDriverOnce.Do(func() {
+		tmp, err := sql.Open("sqlite", ":memory:")
+		if err != nil {
+			t.Fatalf("resolve base sqlite driver: %v", err)
+		}
+		base := tmp.Driver()
+		_ = tmp.Close()
+		sql.Register(driverName, &extmetaDelayDriver{base: base, delay: 35 * time.Millisecond})
+	})
+
+	handler := &extmetaCaptureLogHandler{}
+	restoreDriver := SetTestSQLiteDriver(driverName)
+	extmetaSQLiteDriverMu.Lock()
+	prevThreshold := extmetaSlowQueryThreshold
+	prevLogger := extmetaSlowQueryLogger
+	extmetaSlowQueryThreshold = 15 * time.Millisecond
+	extmetaSlowQueryLogger = slog.New(handler)
+	extmetaSQLiteDriverMu.Unlock()
+	t.Cleanup(func() {
+		extmetaSQLiteDriverMu.Lock()
+		extmetaSlowQueryThreshold = prevThreshold
+		extmetaSlowQueryLogger = prevLogger
+		extmetaSQLiteDriverMu.Unlock()
+		restoreDriver()
+	})
+
+	db, err := openExtmetaSQLite(database.SQLiteFileURI(filepath.Join(t.TempDir(), "extmeta-slow.db"), ""))
+	if err != nil {
+		t.Fatalf("openExtmetaSQLite: %v", err)
+	}
+	defer db.Close()
+
+	ctx := t.Context()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE t ([a'b] TEXT, token TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.QueryContext(ctx, `SELECT [a'b] FROM t WHERE token = "ExtmetaSecretToken999!"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rows.Close()
+
+	handler.mu.Lock()
+	entries := append([]map[string]any(nil), handler.entries...)
+	handler.mu.Unlock()
+	if len(entries) == 0 {
+		t.Fatal("expected extmeta SQLite slow query WARN log, got 0")
+	}
+	for _, attrs := range entries {
+		serialized := fmt.Sprint(attrs)
+		if strings.Contains(serialized, "ExtmetaSecretToken999!") {
+			t.Fatalf("extmeta slow query log leaked inline secret: %s", serialized)
+		}
 	}
 }

@@ -205,14 +205,17 @@ func (s *Server) NotifyRemoteLibrarySynced(libraryID string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
+	enabled, providerType, isUnionMember, found, err := s.store.LibrarySSEAccessInfo(ctx, libraryID)
+	if err != nil || !found || !enabled || isUnionMember {
+		return
+	}
 	payload := map[string]any{
 		"libraryId": s.publicLibraryID(ctx, libraryID),
 	}
 	if rev, err := s.store.CatalogRevision(ctx); err == nil && rev > 0 {
 		payload["catalogRevision"] = rev
 	}
-	lib, _ := s.store.LibraryBasic(ctx, libraryID)
-	s.publishCatalogSSEEvent(ctx, "LibraryChanged", payload, libraryID, lib.ProviderType, false)
+	s.publishCatalogSSEEvent(ctx, "LibraryChanged", payload, libraryID, providerType, false)
 }
 
 func (s *Server) WithServices(webdavManager *webdav.Manager, bangumiService *bangumi.Service) *Server {

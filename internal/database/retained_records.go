@@ -141,10 +141,12 @@ type RetainedSeriesMetaSnapshot struct {
 	IsNSFW              bool             `json:"isNsfw,omitempty"`
 	NSFWLock            bool             `json:"nsfwLock,omitempty"`
 	OneShotOverride     bool             `json:"oneShotOverride,omitempty"`
+	OrigSeriesName      string           `json:"origSeriesName,omitempty"`
 }
 
 type RetainedBookMetaSnapshot struct {
 	Title           string   `json:"title,omitempty"`
+	OrigFileName    string   `json:"origFileName,omitempty"`
 	Summary         string   `json:"summary,omitempty"`
 	Number          string   `json:"number,omitempty"`
 	NumberSort      *float64 `json:"numberSort,omitempty"`

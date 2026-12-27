@@ -429,6 +429,7 @@ WHERE series_id IN (?...)`, len(sChunk)), sArgs...)
 				if hasBM {
 					payload.BookMeta = &RetainedBookMetaSnapshot{
 						Title:           bm.Title,
+						OrigFileName:    bc.name,
 						Summary:         bm.Summary,
 						Number:          bm.Number,
 						NumberSort:      bm.NumberSort,
@@ -695,7 +696,10 @@ func retainDeletedSeriesTx(ctx context.Context, tx *sql.Tx, libraryID, libraryNa
 				extEntry = sm.ExtEntryID
 			}
 			if hasMeta {
-				snap := &RetainedSeriesMetaSnapshot{OneShotOverride: sc.oneShotOverride}
+				snap := &RetainedSeriesMetaSnapshot{
+					OneShotOverride: sc.oneShotOverride,
+					OrigSeriesName:  strings.TrimSpace(sc.name),
+				}
 				if hasSM {
 					snap.BgmSubjectID = sm.BgmSubjectID
 					snap.ExtSourceID = sm.ExtSourceID
@@ -1136,7 +1140,20 @@ func upsertRetainedRecordTx(ctx context.Context, tx *sql.Tx, rec RetainedUserRec
 	}
 	if found {
 		rec.ID = existing.ID
-		payload = mergeRetainedPayloads(parseRetainedPayload(existing.PayloadJSON), payload)
+		existingPayload := parseRetainedPayload(existing.PayloadJSON)
+		if existingPayload.BookMeta != nil && strings.TrimSpace(existingPayload.BookMeta.OrigFileName) == "" && strings.TrimSpace(existing.OrigFileName) != "" {
+			cp := *existingPayload.BookMeta
+			cp.OrigFileName = strings.TrimSpace(existing.OrigFileName)
+			existingPayload.BookMeta = &cp
+		}
+		if existingPayload.SeriesMeta != nil && strings.TrimSpace(existingPayload.SeriesMeta.OrigSeriesName) == "" {
+			if origName := firstNonEmpty(strings.TrimSpace(existingPayload.OrigSeriesName), strings.TrimSpace(existing.OrigName)); origName != "" {
+				cp := *existingPayload.SeriesMeta
+				cp.OrigSeriesName = origName
+				existingPayload.SeriesMeta = &cp
+			}
+		}
+		payload = mergeRetainedPayloads(existingPayload, payload)
 		if rec.OrigName == "" {
 			rec.OrigName = existing.OrigName
 		}

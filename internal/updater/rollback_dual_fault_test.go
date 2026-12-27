@@ -665,3 +665,23 @@ func TestOldBackupRollbackSecondaryFaultSafeDegradation(t *testing.T) {
 		}
 	})
 }
+
+func TestFormatApplyFailure_SanitizesAndDeduplicates(t *testing.T) {
+	t.Parallel()
+	if got := FormatApplyFailure(nil); got != "应用更新失败" {
+		t.Fatalf("FormatApplyFailure(nil) = %q, want default message", got)
+	}
+	rawPath := "/home/alice/private/bin/mangaalpha"
+	joined := errors.Join(
+		UpdateError("启动新版本失败", &os.PathError{Op: "fork/exec", Path: rawPath, Err: os.ErrPermission}),
+		ErrRollbackFailed,
+		UpdateError(errMsgRollbackManualRecovery, &os.PathError{Op: "rename", Path: rawPath + ".old", Err: syscall.EIO}),
+	)
+	got := FormatApplyFailure(joined)
+	if !strings.Contains(got, "启动新版本失败") || !strings.Contains(got, "手动") {
+		t.Fatalf("FormatApplyFailure(joined) = %q, missing expected summary", got)
+	}
+	if strings.Contains(got, rawPath) || strings.Contains(got, "/home/alice") {
+		t.Fatalf("FormatApplyFailure(joined) leaked host path in %q", got)
+	}
+}

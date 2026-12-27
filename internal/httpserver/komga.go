@@ -1484,26 +1484,22 @@ func (s *Server) putSeriesProgress(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) publishBookChangedForBook(ctx context.Context, book database.Book) {
-	if s == nil || s.sse == nil || book.ID == "" {
+	if s == nil || s.sse == nil || s.store == nil || book.ID == "" || strings.TrimSpace(book.LibraryID) == "" {
+		return
+	}
+	enabled, libProvider, isUnionMember, found, err := s.store.LibrarySSEAccessInfo(ctx, book.LibraryID)
+	if err != nil || !found || !enabled || isUnionMember {
 		return
 	}
 	var isNSFW bool
-	var libProvider string
-	if s.store != nil {
-		var seriesNSFW, bookNSFW int
-		if err := s.store.DB().QueryRowContext(ctx, `
+	var seriesNSFW, bookNSFW int
+	if err := s.store.DB().QueryRowContext(ctx, `
 SELECT coalesce(sm.is_nsfw, 0), coalesce(bm.bgm_is_nsfw, 0)
 FROM books b
 LEFT JOIN series_metadata sm ON sm.series_id = b.series_id
 LEFT JOIN book_metadata bm ON bm.book_id = b.id
 WHERE b.id = ?`, book.ID).Scan(&seriesNSFW, &bookNSFW); err == nil {
-			isNSFW = seriesNSFW != 0 || bookNSFW != 0
-		}
-		if book.LibraryID != "" {
-			if lib, err := s.store.LibraryBasic(ctx, book.LibraryID); err == nil {
-				libProvider = lib.ProviderType
-			}
-		}
+		isNSFW = seriesNSFW != 0 || bookNSFW != 0
 	}
 	payload := map[string]any{
 		"bookId":    book.PublicID(),

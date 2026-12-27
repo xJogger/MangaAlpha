@@ -1370,3 +1370,249 @@ VALUES('b-del-custom', '被删旧自定义单册名', 0, 'auto', '2026-04-01T10:
 		t.Fatalf("Case 4 live locked book overwritten: (%q, lock=%v)", bmLive.Title, bmLive.TitleLock)
 	}
 }
+
+func TestRetainedRestoreR1P2_1_AllDstLocksAndMergedOrigFileName(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := openR1AStore(t)
+
+	// Part 1: Every locked field on live SeriesMetadata & BookMetadata MUST be
+	// strictly protected even when the retained snapshot ALSO has src.*Lock=true
+	// and match_origin='manual'.
+	t.Run("LiveDstLocksNeverOverwrittenEvenByLockedRetainedSnapshot", func(t *testing.T) {
+		ageLive := 15
+		ageRet := 18
+		totalLive := 12
+		totalRet := 99
+		epRet := 120
+		dstSeries := SeriesMetadata{
+			SeriesID:            "s-live",
+			Status:              "ONGOING",
+			StatusLock:          true,
+			Title:               "LiveLockedTitle",
+			TitleLock:           true,
+			TitleSort:           "LiveLockedSort",
+			TitleSortLock:       true,
+			Summary:             "LiveLockedSummary",
+			SummaryLock:         true,
+			ReadingDirection:    "RIGHT_TO_LEFT",
+			ReadingDirLock:      true,
+			Publisher:           "LiveLockedPub",
+			PublisherLock:       true,
+			AgeRating:           &ageLive,
+			AgeRatingLock:       true,
+			Language:            "zh-CN",
+			LanguageLock:        true,
+			TotalBookCount:      &totalLive,
+			TotalBookCountLock:  true,
+			ReleaseDate:         "2020-01-01",
+			ReleaseDateLock:     true,
+			Genres:              []string{"LiveGenre"},
+			GenresLock:          true,
+			Tags:                []string{"LiveTag"},
+			TagsLock:            true,
+			Authors:             []Author{{Name: "LiveAuthor", Role: "writer"}},
+			AuthorsLock:         true,
+			AlternateTitles:     []AlternateTitle{{Label: "live", Title: "LiveAlt"}},
+			AlternateTitlesLock: true,
+			Links:               []WebLink{{Label: "live", URL: "https://example.test/live"}},
+			LinksLock:           true,
+			SharingLabels:       []string{"LiveShare"},
+			SharingLabelsLock:   true,
+			IsNSFW:              false,
+			NSFWLock:            true,
+		}
+		srcSeries := &RetainedSeriesMetaSnapshot{
+			MatchOrigin:         "manual",
+			Status:              "ENDED",
+			StatusLock:          true,
+			Title:               "RetainedTitle",
+			TitleLock:           true,
+			TitleSort:           "RetainedSort",
+			TitleSortLock:       true,
+			Summary:             "RetainedSummary",
+			SummaryLock:         true,
+			ReadingDirection:    "LEFT_TO_RIGHT",
+			ReadingDirLock:      true,
+			Publisher:           "RetainedPub",
+			PublisherLock:       true,
+			AgeRating:           &ageRet,
+			AgeRatingLock:       true,
+			Language:            "ja",
+			LanguageLock:        true,
+			TotalBookCount:      &totalRet,
+			TotalEpisodeCount:   &epRet,
+			TotalBookCountLock:  true,
+			ReleaseDate:         "1999-12-31",
+			ReleaseDateLock:     true,
+			Genres:              []string{"RetGenre"},
+			GenresLock:          true,
+			Tags:                []string{"RetTag"},
+			TagsLock:            true,
+			Authors:             []Author{{Name: "RetAuthor", Role: "writer"}},
+			AuthorsLock:         true,
+			AlternateTitles:     []AlternateTitle{{Label: "ret", Title: "RetAlt"}},
+			AlternateTitlesLock: true,
+			Links:               []WebLink{{Label: "ret", URL: "https://example.test/ret"}},
+			LinksLock:           true,
+			SharingLabels:       []string{"RetShare"},
+			SharingLabelsLock:   true,
+			IsNSFW:              true,
+			NSFWLock:            true,
+		}
+		applyRetainedSeriesMeta(&dstSeries, srcSeries, "LiveSeries", "OldSeries")
+
+		if dstSeries.Status != "ONGOING" || dstSeries.Title != "LiveLockedTitle" || dstSeries.TitleSort != "LiveLockedSort" ||
+			dstSeries.Summary != "LiveLockedSummary" || dstSeries.ReadingDirection != "RIGHT_TO_LEFT" ||
+			dstSeries.Publisher != "LiveLockedPub" || dstSeries.AgeRating == nil || *dstSeries.AgeRating != 15 ||
+			dstSeries.Language != "zh-CN" || dstSeries.TotalBookCount == nil || *dstSeries.TotalBookCount != 12 ||
+			dstSeries.TotalEpisodeCount != nil || dstSeries.ReleaseDate != "2020-01-01" ||
+			len(dstSeries.Genres) != 1 || dstSeries.Genres[0] != "LiveGenre" ||
+			len(dstSeries.Tags) != 1 || dstSeries.Tags[0] != "LiveTag" ||
+			len(dstSeries.Authors) != 1 || dstSeries.Authors[0].Name != "LiveAuthor" ||
+			len(dstSeries.AlternateTitles) != 1 || dstSeries.AlternateTitles[0].Title != "LiveAlt" ||
+			len(dstSeries.Links) != 1 || dstSeries.Links[0].Label != "live" ||
+			len(dstSeries.SharingLabels) != 1 || dstSeries.SharingLabels[0] != "LiveShare" ||
+			dstSeries.IsNSFW {
+			t.Fatalf("live locked series fields were overwritten: %+v", dstSeries)
+		}
+
+		numLive := 2.0
+		numRet := 9.0
+		dstBook := BookMetadata{
+			BookID:          "b-live",
+			Title:           "LiveLockedBook",
+			TitleLock:       true,
+			Summary:         "LiveBookSummary",
+			SummaryLock:     true,
+			Number:          "2",
+			NumberLock:      true,
+			NumberSort:      &numLive,
+			NumberSortLock:  true,
+			ReleaseDate:     "2021-05-01",
+			ReleaseDateLock: true,
+			ISBN:            "9780000000001",
+			ISBNLock:        true,
+			Authors:         []Author{{Name: "LiveBookAuthor", Role: "writer"}},
+			AuthorsLock:     true,
+			Tags:            []string{"LiveBookTag"},
+			TagsLock:        true,
+			Links:           []Link{{Label: "live", URL: "https://example.test/book-live"}},
+			LinksLock:       true,
+		}
+		srcBook := &RetainedBookMetaSnapshot{
+			MatchOrigin:     "manual",
+			Title:           "RetBookTitle",
+			TitleLock:       true,
+			Summary:         "RetBookSummary",
+			SummaryLock:     true,
+			Number:          "9",
+			NumberLock:      true,
+			NumberSort:      &numRet,
+			NumberSortLock:  true,
+			ReleaseDate:     "1998-01-01",
+			ReleaseDateLock: true,
+			ISBN:            "9789999999999",
+			ISBNLock:        true,
+			Authors:         []Author{{Name: "RetBookAuthor", Role: "writer"}},
+			AuthorsLock:     true,
+			Tags:            []string{"RetBookTag"},
+			TagsLock:        true,
+			Links:           []Link{{Label: "ret", URL: "https://example.test/book-ret"}},
+			LinksLock:       true,
+			ExplicitEmpty:   bookTitleOverride | bookSummaryOverride | bookNumberOverride | bookReleaseDateOverride | bookISBNOverride | bookAuthorsOverride | bookTagsOverride | bookLinksOverride,
+		}
+		applyRetainedBookMeta(&dstBook, srcBook, "OldVol.cbz")
+
+		if dstBook.Title != "LiveLockedBook" || dstBook.Summary != "LiveBookSummary" ||
+			dstBook.Number != "2" || dstBook.NumberSort == nil || *dstBook.NumberSort != 2.0 ||
+			dstBook.ReleaseDate != "2021-05-01" || dstBook.ISBN != "9780000000001" ||
+			len(dstBook.Authors) != 1 || dstBook.Authors[0].Name != "LiveBookAuthor" ||
+			len(dstBook.Tags) != 1 || dstBook.Tags[0] != "LiveBookTag" ||
+			len(dstBook.Links) != 1 || dstBook.Links[0].Label != "live" ||
+			dstBook.explicitEmpty != 0 {
+			t.Fatalf("live locked book fields were overwritten: %+v", dstBook)
+		}
+	})
+
+	// Part 2: Merging a second progress-only deletion with a renamed OrigFileName
+	// must NOT cause the first deletion's default title to be misclassified as custom.
+	t.Run("MergedProgressChangesOrigFileNameDoesNotMisclassifyDefaultTitle", func(t *testing.T) {
+		for _, libID := range []string{"lib-merge-1", "lib-merge-2", "lib-merge-live"} {
+			if err := store.UpsertLibrary(ctx, Library{ID: libID, Name: libID, RootCID: "r-" + libID, Enabled: true}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Deletion 1: default title "OrigVol 01" (unlocked) + locked summary + bgm_subject_id=880001.
+		seedRetainedTestSeries(t, store, "lib-merge-1", "s-m1", "MergeSeries", "b-m1", "OrigVol 01.cbz", 2001)
+		r1aExec(t, store, `
+INSERT INTO series_metadata(series_id, title, bgm_subject_id, updated_at)
+VALUES('s-m1', 'MergeSeries', 880000, '2026-04-01T10:00:00Z')`)
+		r1aExec(t, store, `
+INSERT INTO book_metadata(book_id, title, title_lock, summary, summary_lock, bgm_subject_id, match_origin, updated_at)
+VALUES('b-m1', 'OrigVol 01', 0, '保留手工简介', 1, 880001, 'manual', '2026-04-01T10:00:00Z')`)
+		if err := store.DeleteLibrary(ctx, "lib-merge-1"); err != nil {
+			t.Fatalf("DeleteLibrary(lib-merge-1): %v", err)
+		}
+
+		// Deletion 2: same book (same parent bgm_subject_id + book bgm_subject_id=880001) with
+		// RENAMED filename "RenamedCopy 01.cbz" and progress-only (no manual book_metadata).
+		seedRetainedTestSeries(t, store, "lib-merge-2", "s-m2", "MergeSeries", "b-m2", "RenamedCopy 01.cbz", 2002)
+		r1aExec(t, store, `
+INSERT INTO series_metadata(series_id, title, bgm_subject_id, updated_at)
+VALUES('s-m2', 'MergeSeries', 880000, '2026-04-02T10:00:00Z')`)
+		r1aExec(t, store, `
+INSERT INTO book_metadata(book_id, bgm_subject_id, updated_at)
+VALUES('b-m2', 880001, '2026-04-02T10:00:00Z')`)
+		r1aExec(t, store, `
+INSERT INTO book_read_progress(user_id, book_id, series_id, completed, page, updated_at)
+VALUES('admin', 'b-m2', 's-m2', 0, 12, '2026-04-02T10:00:00Z')`)
+		if err := store.DeleteLibrary(ctx, "lib-merge-2"); err != nil {
+			t.Fatalf("DeleteLibrary(lib-merge-2): %v", err)
+		}
+
+		list, err := store.ListRetainedRecords(ctx, "", 0, 50)
+		if err != nil {
+			t.Fatalf("ListRetainedRecords: %v", err)
+		}
+		var mergedBook RetainedRecordSummary
+		foundMerged := false
+		for _, it := range list.Items {
+			if it.Record.RecordKind == RetainedKindBook && it.Record.BgmSubjectID == 880001 {
+				mergedBook = it
+				foundMerged = true
+				break
+			}
+		}
+		if !foundMerged {
+			t.Fatalf("expected merged book retained record for bgm_subject_id=880001, got %+v", list.Items)
+		}
+		if mergedBook.Record.OrigFileName != "RenamedCopy 01.cbz" {
+			t.Fatalf("merged rec.OrigFileName = %q, want RenamedCopy 01.cbz", mergedBook.Record.OrigFileName)
+		}
+		if mergedBook.Payload.BookMeta == nil || mergedBook.Payload.BookMeta.OrigFileName != "OrigVol 01.cbz" {
+			t.Fatalf("BookMeta.OrigFileName = %+v, want OrigVol 01.cbz", mergedBook.Payload.BookMeta)
+		}
+
+		// Restore onto live book with yet another filename "FinalLive 01.cbz".
+		seedRetainedTestSeries(t, store, "lib-merge-live", "s-live-m", "MergeSeries", "b-live-m", "FinalLive 01.cbz", 2003)
+		if _, err := store.RestoreRetainedRecord(ctx, mergedBook.Record.ID, "b-live-m"); err != nil {
+			t.Fatalf("RestoreRetainedRecord(mergedBook): %v", err)
+		}
+		bm, ok, err := store.BookMetadataByID(ctx, "b-live-m")
+		if err != nil || !ok {
+			t.Fatalf("BookMetadataByID(b-live-m): ok=%v err=%v", ok, err)
+		}
+		if bm.Title != "" || bm.TitleLock {
+			t.Fatalf("old default title misclassified as custom after merge: title=%q lock=%v, want empty (follows FinalLive 01.cbz)", bm.Title, bm.TitleLock)
+		}
+		if bm.Summary != "保留手工简介" || !bm.SummaryLock {
+			t.Fatalf("locked summary not restored: summary=%q lock=%v", bm.Summary, bm.SummaryLock)
+		}
+		var page int
+		if err := store.DB().QueryRowContext(ctx, `SELECT page FROM book_read_progress WHERE user_id='admin' AND book_id='b-live-m'`).Scan(&page); err != nil || page != 12 {
+			t.Fatalf("merged progress page = %d err=%v, want 12", page, err)
+		}
+	})
+}

@@ -1115,6 +1115,50 @@ func (s *Store) LibraryBasic(ctx context.Context, id string) (Library, error) {
 	return s.libraryBasic(ctx, s.db, id)
 }
 
+// LibrarySSEAccessInfo fetches the minimal library visibility fields required for
+// live SSE delivery and Last-Event-ID replay authorization in a single indexed
+// LEFT JOIN union_layers query.
+func (s *Store) LibrarySSEAccessInfo(ctx context.Context, libraryID string) (enabled bool, providerType string, isUnionMember bool, found bool, err error) {
+	if s == nil || s.db == nil {
+		return false, "", false, false, sql.ErrConnDone
+	}
+	libraryID = strings.TrimSpace(libraryID)
+	if libraryID == "" {
+		return false, "", false, false, nil
+	}
+	queryOne := func(id string) (bool, string, bool, bool, error) {
+		var enabledInt, memberInt int
+		var provider string
+		qErr := s.db.QueryRowContext(ctx, `
+SELECT l.enabled, l.provider_type, CASE WHEN ul.union_library_id IS NOT NULL THEN 1 ELSE 0 END
+FROM libraries l
+LEFT JOIN union_layers ul ON ul.member_library_id = l.id
+WHERE l.id = ?`, id).Scan(&enabledInt, &provider, &memberInt)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return false, "", false, false, nil
+		}
+		if qErr != nil {
+			return false, "", false, false, qErr
+		}
+		return enabledInt != 0, normalizeScannedProvider(provider), memberInt != 0, true, nil
+	}
+	enabled, providerType, isUnionMember, found, err = queryOne(libraryID)
+	if err != nil || found {
+		return enabled, providerType, isUnionMember, found, err
+	}
+	resolved, rErr := s.resolveShortIDOnly(ctx, s.db, "libraries", "idx_libraries_short_id", libraryID)
+	if errors.Is(rErr, sql.ErrNoRows) {
+		return false, "", false, false, nil
+	}
+	if rErr != nil {
+		return false, "", false, false, rErr
+	}
+	if resolved == libraryID {
+		return false, "", false, false, nil
+	}
+	return queryOne(resolved)
+}
+
 func (s *Store) libraryBasic(ctx context.Context, q catalogQuerier, id string) (Library, error) {
 	item, err := s.libraryBasicDirect(ctx, q, id)
 	if errors.Is(err, sql.ErrNoRows) {

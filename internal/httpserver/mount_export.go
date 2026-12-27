@@ -1323,46 +1323,25 @@ WHERE b.id = ?`, resolved).Scan(&seriesNSFW, &bookNSFW)
 //   - mount channel (/api/v1/mount/.../events): enforces target library match, CanMountLibrary,
 //     and AllowNSFW (decoupled from upstream personal UI ShowNSFW).
 func (s *Server) allowCatalogSSEEvent(ctx context.Context, sub sseSubscriber, libraryID, providerType string, isNSFW bool) bool {
-	if s == nil || s.store == nil {
+	if s == nil || s.store == nil || strings.TrimSpace(libraryID) == "" {
 		return false
 	}
 	u, err := s.store.UserByID(ctx, sub.userID)
 	if err != nil || !u.Enabled {
 		return false
 	}
-	scope := u.Scope()
-	if !scope.AllowsLibraryWithProvider(libraryID, providerType) {
-		return false
-	}
-	if sub.kind == sseChannelMount {
-		if sub.libraryID != "" && sub.libraryID != libraryID {
-			return false
-		}
-		if !scope.CanMountLibrary(libraryID) {
-			return false
-		}
-		if isNSFW && !scope.AllowNSFW {
-			return false
-		}
-		return true
-	}
-	if isNSFW && !scope.EffectiveShowNSFW() {
-		return false
-	}
-	return true
+	return s.allowSSECatalogEventForUser(ctx, sub, u, libraryID, providerType, isNSFW, nil)
 }
 
 func (s *Server) publishMetadataChangedEvent(ctx context.Context, libraryID, seriesID, bookID string, isNSFW bool) {
-	if s == nil || s.sse == nil || libraryID == "" {
+	if s == nil || s.sse == nil || s.store == nil || strings.TrimSpace(libraryID) == "" {
+		return
+	}
+	enabled, libProvider, isUnionMember, found, err := s.store.LibrarySSEAccessInfo(ctx, libraryID)
+	if err != nil || !found || !enabled || isUnionMember {
 		return
 	}
 	rev, _ := s.store.CatalogRevision(ctx)
-	libProvider := ""
-	if s.store != nil {
-		if lib, err := s.store.LibraryBasic(ctx, libraryID); err == nil {
-			libProvider = lib.ProviderType
-		}
-	}
 	payload := map[string]any{
 		"libraryId":       s.publicLibraryID(ctx, libraryID),
 		"catalogRevision": rev,

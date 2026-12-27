@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -407,7 +409,81 @@ func TestAdminDiagnosticsPprof_CH20(t *testing.T) {
 		}
 	}
 
-	// 5. Admin binary heap (default & explicit) and goroutine snapshots return valid gzip/pprof protobuf.
+	// 5. Admin binary heap (default & explicit) and goroutine snapshots return valid gzip/pprof protobuf
+	//    and strip all host filesystem paths (UD-08).
+	hostSensitive := func() []string {
+		var needles []string
+		add := func(raw string) {
+			raw = strings.TrimSpace(raw)
+			if raw == "" || raw == "/" || raw == `\` {
+				return
+			}
+			for _, existing := range needles {
+				if existing == raw {
+					return
+				}
+			}
+			needles = append(needles, raw)
+		}
+		if exe, err := os.Executable(); err == nil {
+			add(exe)
+			if eval, err := filepath.EvalSymlinks(exe); err == nil {
+				add(eval)
+			}
+		}
+		if home, err := os.UserHomeDir(); err == nil {
+			add(home)
+		}
+		if gr := strings.TrimSpace(runtime.GOROOT()); gr != "" {
+			add(gr)
+		}
+		return needles
+	}()
+
+	extractPprofStringTable := func(t *testing.T, data []byte) []string {
+		t.Helper()
+		var table []string
+		pos := 0
+		for pos < len(data) {
+			tag, nextPos, err := readProtoVarint(data, pos)
+			if err != nil {
+				t.Fatalf("parse sanitized pprof tag at %d: %v", pos, err)
+			}
+			pos = nextPos
+			fieldNum := tag >> 3
+			wireType := tag & 0x7
+			switch wireType {
+			case pprofWireVarint:
+				_, nextPos, err = readProtoVarint(data, pos)
+				if err != nil {
+					t.Fatalf("parse sanitized pprof varint at %d: %v", pos, err)
+				}
+				pos = nextPos
+			case pprofWireFixed64:
+				pos += 8
+			case pprofWireBytes:
+				length, nextPos, err := readProtoVarint(data, pos)
+				if err != nil {
+					t.Fatalf("parse sanitized pprof len at %d: %v", pos, err)
+				}
+				pos = nextPos
+				end := pos + int(length)
+				if end > len(data) {
+					t.Fatalf("sanitized pprof truncated field %d", fieldNum)
+				}
+				if fieldNum == pprofTagStringTable {
+					table = append(table, string(data[pos:end]))
+				}
+				pos = end
+			case pprofWireFixed32:
+				pos += 4
+			default:
+				t.Fatalf("unexpected wire type %d", wireType)
+			}
+		}
+		return table
+	}
+
 	assertValidBinaryPprof := func(t *testing.T, target, wantPrefix string) {
 		t.Helper()
 		rec := doReq(target, adminSess)
@@ -437,12 +513,32 @@ func TestAdminDiagnosticsPprof_CH20(t *testing.T) {
 		if err != nil || len(unpacked) == 0 {
 			t.Fatalf("%s gunzip failed: len=%d err=%v", target, len(unpacked), err)
 		}
+		stringTable := extractPprofStringTable(t, unpacked)
+		if len(stringTable) < 2 || stringTable[0] != "" {
+			t.Fatalf("%s invalid string_table header: len=%d first=%q", target, len(stringTable), func() string {
+				if len(stringTable) > 0 {
+					return stringTable[0]
+				}
+				return "<empty>"
+			}())
+		}
+		for _, entry := range stringTable {
+			if isAbsHostPath(entry) {
+				t.Fatalf("%s string_table leaked absolute host path entry %q", target, entry)
+			}
+		}
+		unpackedStr := string(unpacked)
+		for _, needle := range hostSensitive {
+			if strings.Contains(unpackedStr, needle) {
+				t.Fatalf("%s unpacked binary pprof leaked host path %q", target, needle)
+			}
+		}
 	}
 	assertValidBinaryPprof(t, "/admin/api/diagnostics/pprof", "mangaalpha-heap-")
 	assertValidBinaryPprof(t, "/admin/api/diagnostics/pprof?profile=heap", "mangaalpha-heap-")
 	assertValidBinaryPprof(t, "/admin/api/diagnostics/pprof?profile=goroutine", "mangaalpha-goroutine-")
 
-	// 6. Admin readable goroutine text dump (?profile=goroutine&debug=1).
+	// 6. Admin readable goroutine text dump (?profile=goroutine&debug=1) with UD-08 path redaction.
 	textRec := doReq("/admin/api/diagnostics/pprof?profile=goroutine&debug=1", adminSess)
 	if textRec.Code != http.StatusOK {
 		t.Fatalf("goroutine debug=1 status=%d body=%s", textRec.Code, textRec.Body.String())
@@ -453,8 +549,14 @@ func TestAdminDiagnosticsPprof_CH20(t *testing.T) {
 	if cc := textRec.Header().Get("Cache-Control"); cc != "no-store" {
 		t.Fatalf("goroutine debug=1 Cache-Control=%q, want no-store", cc)
 	}
-	if !strings.Contains(textRec.Body.String(), "goroutine profile: total ") {
-		t.Fatalf("goroutine debug=1 missing expected header, got prefix %q", textRec.Body.String()[:min(120, textRec.Body.Len())])
+	debugBody := textRec.Body.String()
+	if !strings.Contains(debugBody, "goroutine profile: total ") {
+		t.Fatalf("goroutine debug=1 missing expected header, got prefix %q", debugBody[:min(120, len(debugBody))])
+	}
+	for _, needle := range hostSensitive {
+		if strings.Contains(debugBody, needle) {
+			t.Fatalf("goroutine debug=1 leaked host path %q", needle)
+		}
 	}
 
 	// 7. Concurrency guard allows only 1 capture at a time (returns 429 when slot is busy).
@@ -1102,4 +1204,254 @@ func TestProgressThrottle_HTTPServer_KM8_7(t *testing.T) {
 	if active := srv.progressThrottler.ActiveStreams(); active > maxTrackedProgressStreams {
 		t.Fatalf("ActiveStreams=%d exceeded cap %d", active, maxTrackedProgressStreams)
 	}
+}
+
+func TestAdminDiagnosticsPprof_SyntheticSanitization_UD08(t *testing.T) {
+	// Build a minimal synthetic Profile protobuf containing non-string fields
+	// (time_nanos varint, sample bytes) plus string_table entries with Unix,
+	// Windows, UNC, binary, Go stdlib, and module paths.
+	var protoBuf []byte
+	// Field 9 (time_nanos, wire type 0) = 1700000000000000000
+	protoBuf = appendProtoVarint(protoBuf, (9<<3)|pprofWireVarint)
+	protoBuf = appendProtoVarint(protoBuf, 1700000000000000000)
+	// Field 1 (sample_type, wire type 2) = arbitrary nested payload
+	sampleTypePayload := []byte{0x08, 0x01, 0x10, 0x02}
+	protoBuf = appendProtoVarint(protoBuf, (1<<3)|pprofWireBytes)
+	protoBuf = appendProtoVarint(protoBuf, uint64(len(sampleTypePayload)))
+	protoBuf = append(protoBuf, sampleTypePayload...)
+
+	stringsIn := []string{
+		"",
+		"/home/alice/workspace/fake-komga-115/internal/httpserver/diagnostics.go",
+		"/home/alice/bin/mangaalpha",
+		"/usr/local/go/src/runtime/proc.go",
+		"/home/alice/go/pkg/mod/modernc.org/sqlite@v1.34.5/sqlite.go",
+		`C:\Users\alice\work\mangaalpha.exe`,
+		`C:\Users\alice\work\internal\httpserver\diagnostics.go`,
+		`\\nas-host\share\bin\mangaalpha.exe`,
+		"github.com/xJogger/fake-komga-115/internal/httpserver.(*Server).exportDiagnosticsPprof",
+	}
+	for _, s := range stringsIn {
+		protoBuf = appendProtoVarint(protoBuf, (pprofTagStringTable<<3)|pprofWireBytes)
+		protoBuf = appendProtoVarint(protoBuf, uint64(len(s)))
+		protoBuf = append(protoBuf, s...)
+	}
+
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	if _, err := gw.Write(protoBuf); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	sanitizedGZ, err := sanitizePprofGzippedProtobuf(gzBuf.Bytes())
+	if err != nil {
+		t.Fatalf("sanitizePprofGzippedProtobuf: %v", err)
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(sanitizedGZ))
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	unpacked, err := io.ReadAll(gr)
+	_ = gr.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unpackedStr := string(unpacked)
+	for _, forbidden := range []string{"/home/alice", "/usr/local/go", `C:\Users\alice`, `\\nas-host\share`} {
+		if strings.Contains(unpackedStr, forbidden) {
+			t.Fatalf("sanitized protobuf leaked %q", forbidden)
+		}
+	}
+	for _, want := range []string{
+		"internal/httpserver/diagnostics.go",
+		"mangaalpha",
+		"runtime/proc.go",
+		"modernc.org/sqlite@v1.34.5/sqlite.go",
+		"mangaalpha.exe",
+		"github.com/xJogger/fake-komga-115/internal/httpserver.(*Server).exportDiagnosticsPprof",
+	} {
+		if !strings.Contains(unpackedStr, want) {
+			t.Fatalf("sanitized protobuf missing expected safe symbol/path %q", want)
+		}
+	}
+
+	rawDebug := strings.Join([]string{
+		"goroutine profile: total 2",
+		"1 @ 0x471234 0x912345",
+		"#\t0x912344\tgithub.com/xJogger/fake-komga-115/internal/httpserver.(*Server).exportDiagnosticsPprof+0x1a\t/home/alice/repo/internal/httpserver/diagnostics.go:205",
+		"#\t0x471233\truntime.gopark+0x10\t/usr/local/go/src/runtime/proc.go:424",
+		`#	0x471234	main.run+0x20	C:\Users\alice\repo\cmd\server\main.go:88`,
+		"",
+	}, "\n")
+	sanitizedDebug := string(sanitizePprofDebugText([]byte(rawDebug)))
+	for _, forbidden := range []string{"/home/alice", "/usr/local/go", `C:\Users\alice`} {
+		if strings.Contains(sanitizedDebug, forbidden) {
+			t.Fatalf("sanitized debug=1 leaked %q in:\n%s", forbidden, sanitizedDebug)
+		}
+	}
+	for _, want := range []string{
+		"goroutine profile: total 2",
+		"internal/httpserver/diagnostics.go:205",
+		"runtime/proc.go:424",
+		"cmd/server/main.go:88",
+	} {
+		if !strings.Contains(sanitizedDebug, want) {
+			t.Fatalf("sanitized debug=1 missing %q in:\n%s", want, sanitizedDebug)
+		}
+	}
+}
+
+func TestSSE_FailClosedAndUnionMemberIsolation_R1P1_2(t *testing.T) {
+	srv, store, adminSess, _, _, _, _, subAllUser, subAllSess, _, _, _ := setupLane2C2Fixture(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	remoteSeed, err := store.LibraryBasic(ctx, "lib_remote_c2")
+	if err != nil {
+		t.Fatalf("LibraryBasic(lib_remote_c2): %v", err)
+	}
+	// Create a remote_ma library and a local library that will be deleted after events are buffered,
+	// plus a physical library that will be enrolled into a union library.
+	for _, lib := range []database.Library{
+		{ID: "lib_del_rma", Name: "DelRemoteMA", ProviderType: database.ProviderRemoteMA, RemoteAccountID: remoteSeed.RemoteAccountID, RemoteTargetID: "up_del", RootCID: "remote_ma:" + remoteSeed.RemoteAccountID + ":up_del", Enabled: true},
+		{ID: "lib_del_loc", Name: "DelLocal", ProviderType: database.ProviderLocal, RootCID: "local:/del", RootPath: "/del", Enabled: true},
+		{ID: "lib_phys_mem", Name: "PhysMember", ProviderType: database.ProviderLocal, RootCID: "local:/phys", RootPath: "/phys", Enabled: true},
+		{ID: "lib_union_top", Name: "UnionTop", ProviderType: database.ProviderUnion, Enabled: true},
+	} {
+		if err := store.UpsertLibrary(ctx, lib); err != nil {
+			t.Fatalf("UpsertLibrary(%s): %v", lib.ID, err)
+		}
+	}
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	collectReplay := func(sess string, afterSeq uint64) []parsedSSEFrame {
+		reqCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, ts.URL+"/sse/v1/events", nil)
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sess})
+		req.Header.Set("Last-Event-ID", strconv.FormatUint(afterSeq, 10))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("replay request: %v", err)
+		}
+		defer resp.Body.Close()
+		return readSSEFrames(resp.Body)
+	}
+
+	// 1. Deleted libraries (!found) MUST fail closed on Last-Event-ID replay (especially deleted remote_ma).
+	t.Run("DeletedLibraryFailsClosedOnReplay", func(t *testing.T) {
+		srv.sse.PublishForUser(subAllUser.ID, "ReadProgressChanged", map[string]any{"bookId": "marker-del-base"})
+		srv.sse.mu.Lock()
+		baseSeq := srv.sse.nextSeq
+		srv.sse.mu.Unlock()
+
+		delRMAPub := srv.publicLibraryID(ctx, "lib_del_rma")
+		delLocPub := srv.publicLibraryID(ctx, "lib_del_loc")
+
+		srv.NotifyRemoteLibrarySynced("lib_del_rma")
+		srv.NotifyRemoteLibrarySynced("lib_del_loc")
+		srv.publishMetadataChangedEvent(ctx, "lib_del_rma", "ser_del_rma", "", false)
+		srv.publishMetadataChangedEvent(ctx, "lib_del_loc", "ser_del_loc", "", false)
+		srv.sse.PublishForUser(subAllUser.ID, "ReadProgressChanged", map[string]any{"bookId": "suball-sentinel-1"})
+
+		// Physically delete both libraries before reconnect.
+		if _, err := store.DB().ExecContext(ctx, `DELETE FROM libraries WHERE id IN ('lib_del_rma', 'lib_del_loc')`); err != nil {
+			t.Fatalf("delete libraries: %v", err)
+		}
+
+		// AllLibraries=true SubUser MUST NOT receive any buffered events from deleted libraries.
+		subAllFrames := collectReplay(subAllSess, baseSeq)
+		if len(subAllFrames) != 1 || !strings.Contains(subAllFrames[0].Data, "suball-sentinel-1") {
+			t.Fatalf("SubAllUser replay after library deletion = %+v, want only sentinel", subAllFrames)
+		}
+		for _, fr := range subAllFrames {
+			for _, forbidden := range []string{"lib_del_rma", delRMAPub, "lib_del_loc", delLocPub, "ser_del_rma", "ser_del_loc"} {
+				if strings.Contains(fr.Data, forbidden) {
+					t.Fatalf("SubAllUser leaked deleted library %q in %+v", forbidden, fr)
+				}
+			}
+		}
+
+		// Admin also fails closed on deleted libraries (no stale/ghost library replay).
+		adminFrames := collectReplay(adminSess, baseSeq)
+		for _, fr := range adminFrames {
+			for _, forbidden := range []string{"lib_del_rma", delRMAPub, "lib_del_loc", delLocPub, "ser_del_rma", "ser_del_loc"} {
+				if strings.Contains(fr.Data, forbidden) {
+					t.Fatalf("Admin leaked deleted library %q in %+v", forbidden, fr)
+				}
+			}
+		}
+	})
+
+	// 2. Physical library enrolled into union_layers MUST be hidden from non-admin AllLibraries=true
+	//    on BOTH live delivery and Last-Event-ID replay.
+	t.Run("UnionMemberHiddenOnLiveAndReplay", func(t *testing.T) {
+		srv.sse.PublishForUser(subAllUser.ID, "ReadProgressChanged", map[string]any{"bookId": "marker-union-base"})
+		srv.sse.mu.Lock()
+		baseSeq := srv.sse.nextSeq
+		srv.sse.mu.Unlock()
+
+		physPub := srv.publicLibraryID(ctx, "lib_phys_mem")
+		unionPub := srv.publicLibraryID(ctx, "lib_union_top")
+
+		// Publish catalog events while lib_phys_mem is still standalone so they enter the replay ring.
+		srv.NotifyRemoteLibrarySynced("lib_phys_mem")
+		srv.publishMetadataChangedEvent(ctx, "lib_phys_mem", "ser_phys_mem", "", false)
+		srv.NotifyRemoteLibrarySynced("lib_union_top")
+
+		// Enroll lib_phys_mem into lib_union_top via union_layers.
+		if _, err := store.DB().ExecContext(ctx,
+			`INSERT INTO union_layers(union_library_id, member_library_id, priority, created_at) VALUES('lib_union_top', 'lib_phys_mem', 0, ?)`,
+			now,
+		); err != nil {
+			t.Fatalf("insert union_layers: %v", err)
+		}
+
+		// Replay check: SubAllUser sees union_top event, ZERO events for hidden member lib_phys_mem.
+		replayFrames := collectReplay(subAllSess, baseSeq)
+		sawUnion := false
+		for _, fr := range replayFrames {
+			for _, forbidden := range []string{"lib_phys_mem", physPub, "ser_phys_mem"} {
+				if strings.Contains(fr.Data, forbidden) {
+					t.Fatalf("SubAllUser replay leaked hidden union member %q in %+v", forbidden, fr)
+				}
+			}
+			if strings.Contains(fr.Data, unionPub) {
+				sawUnion = true
+			}
+		}
+		if !sawUnion {
+			t.Fatalf("SubAllUser replay missed visible union library %q; got %+v", unionPub, replayFrames)
+		}
+
+		// Live check: connect live stream as SubAllUser, publish events for enrolled union member
+		// (both via publishers and directly via publishCatalogSSEEvent to exercise allowCatalogSSEEvent).
+		liveCtx, liveCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer liveCancel()
+		liveReq, _ := http.NewRequestWithContext(liveCtx, http.MethodGet, ts.URL+"/sse/v1/events", nil)
+		liveReq.AddCookie(&http.Cookie{Name: sessionCookieName, Value: subAllSess})
+		liveResp, err := http.DefaultClient.Do(liveReq)
+		if err != nil {
+			t.Fatalf("open live SSE: %v", err)
+		}
+		defer liveResp.Body.Close()
+		rd := bufio.NewReader(liveResp.Body)
+		readSSEConnected(t, rd)
+
+		srv.NotifyRemoteLibrarySynced("lib_phys_mem")
+		srv.publishMetadataChangedEvent(ctx, "lib_phys_mem", "ser_phys_live", "", false)
+		srv.publishCatalogSSEEvent(ctx, "LibraryChanged", map[string]any{"libraryId": physPub}, "lib_phys_mem", database.ProviderLocal, false)
+		srv.sse.PublishForUser(subAllUser.ID, "ReadProgressChanged", map[string]any{"bookId": "live-sentinel-union"})
+
+		next := readNextSSEFrame(t, rd)
+		if next.Event != "ReadProgressChanged" || !strings.Contains(next.Data, "live-sentinel-union") {
+			t.Fatalf("SubAllUser live stream leaked hidden union member event before sentinel: %+v", next)
+		}
+	})
 }

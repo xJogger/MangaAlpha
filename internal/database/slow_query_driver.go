@@ -74,10 +74,10 @@ func (c *slowQueryConfig) logSlow(op, rawSQL string, elapsed time.Duration, err 
 	)
 }
 
-// sanitizeSlowQuerySQL normalizes whitespace, strips SQL comments, masks all
-// single-quoted and hex-blob literals to '?' (preventing accidental inline
-// secret leakage), applies diagnostics.SanitizeText, and truncates safely on a
-// UTF-8 rune boundary.
+// sanitizeSlowQuerySQL normalizes whitespace, strips SQL comments, handles all
+// SQLite quoting forms (single-quoted literals, hex blobs, double-quoted
+// DQS literals/identifiers, backtick and bracket identifiers), applies
+// diagnostics.SanitizeText, and truncates safely on a UTF-8 rune boundary.
 func sanitizeSlowQuerySQL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -154,6 +154,74 @@ func sanitizeSlowQuerySQL(raw string) string {
 			lastSpace = false
 			continue
 		}
+		// Mask double-quoted tokens "..." (SQLite DQS_DML string literals or
+		// quoted identifiers) so embedded quotes/comments cannot desync the
+		// lexer and double-quoted secrets never leak.
+		if ch == '"' {
+			i++
+			for i < len(trimmed) {
+				if trimmed[i] == '"' {
+					i++
+					if i < len(trimmed) && trimmed[i] == '"' {
+						i++
+						continue
+					}
+					break
+				}
+				i++
+			}
+			b.WriteString(`"?"`)
+			lastSpace = false
+			continue
+		}
+		// Consume backtick-quoted SQLite identifiers `...` (with `` escaping)
+		// without letting inner quotes or comment markers trigger other branches.
+		if ch == '`' {
+			start := i
+			i++
+			closed := false
+			for i < len(trimmed) {
+				if trimmed[i] == '`' {
+					i++
+					if i < len(trimmed) && trimmed[i] == '`' {
+						i++
+						continue
+					}
+					closed = true
+					break
+				}
+				i++
+			}
+			if closed {
+				b.WriteString(trimmed[start:i])
+			} else {
+				b.WriteString("`?`")
+			}
+			lastSpace = false
+			continue
+		}
+		// Consume bracket-quoted SQLite identifiers [...] without letting inner
+		// quotes or comment markers trigger other branches.
+		if ch == '[' {
+			start := i
+			i++
+			closed := false
+			for i < len(trimmed) {
+				if trimmed[i] == ']' {
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if closed {
+				b.WriteString(trimmed[start:i])
+			} else {
+				b.WriteString("[?]")
+			}
+			lastSpace = false
+			continue
+		}
 		// Collapse whitespace.
 		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
 			writeSpace()
@@ -211,6 +279,13 @@ func resolveSQLiteBaseDriver(driverName string) (driver.Driver, error) {
 	sqliteBaseDrivers[driverName] = drv
 	sqliteBaseDriversMu.Unlock()
 	return drv, nil
+}
+
+// OpenSQLiteWithSlowQuery opens a SQLite *sql.DB wrapped with structured
+// slow-query WARN logging (including lock wait). threshold == 0 defaults to
+// 500ms; threshold < 0 disables logging; nil logger falls back to slog.Default().
+func OpenSQLiteWithSlowQuery(driverName, dsn string, threshold time.Duration, logger *slog.Logger) (*sql.DB, error) {
+	return openSQLiteDriverWithConfig(driverName, dsn, newSlowQueryConfig(threshold, logger))
 }
 
 func openSQLiteDriverWithConfig(driverName, dsn string, cfg *slowQueryConfig) (*sql.DB, error) {
