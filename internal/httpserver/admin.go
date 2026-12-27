@@ -641,7 +641,7 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.store.UpsertLibrary(r.Context(), item); err != nil {
+	if err := s.store.UpsertLibraryWithCryptSecret(r.Context(), item, cryptSecret); err != nil {
 		if errors.Is(err, database.ErrWebDAVAccountNotFound) {
 			writeError(w, 400, "INVALID_WEBDAV_ACCOUNT", "Selected WebDAV account does not exist")
 		} else if errors.Is(err, database.ErrGDriveAccountNotFound) {
@@ -658,16 +658,6 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 			s.writeDBError(w, r, err)
 		}
 		return
-	}
-	if cryptSecret != nil {
-		if err := s.store.UpdateLibraryCryptSecret(r.Context(), item.ID, *cryptSecret, false); err != nil {
-			if errors.Is(err, database.ErrCryptUnsupportedProvider) {
-				writeError(w, 400, "CRYPT_UNSUPPORTED_PROVIDER", err.Error())
-				return
-			}
-			s.writeDBError(w, r, err)
-			return
-		}
 	}
 	item, _ = s.store.Library(r.Context(), item.ID)
 	if item.WatchEnabled && item.Enabled {

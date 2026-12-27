@@ -375,3 +375,96 @@ func TestOptionalPostBodyChunkedEmptyBodyCompatibility(t *testing.T) {
 		t.Fatalf("malformed chunked JSON = %d/%s, want 400/INVALID_REQUEST", badRec.Code, errorCode(t, badRec))
 	}
 }
+
+func TestCreateLibraryAtomicCryptSecretRollback_S01F04(t *testing.T) {
+	t.Parallel()
+
+	srv, store, _, _, _, _ := newRetainedTestServer(t)
+	ctx := t.Context()
+
+	okDir := t.TempDir()
+	failDir := t.TempDir()
+
+	postCreate := func(name, rootPath string) *httptest.ResponseRecorder {
+		t.Helper()
+		payload, err := json.Marshal(map[string]any{
+			"name":         name,
+			"providerType": "local",
+			"rootPath":     rootPath,
+			"enabled":      true,
+			"crypt": map[string]any{
+				"enabled":  true,
+				"password": "test-crypt-password-123",
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/admin/api/libraries", strings.NewReader(string(payload)))
+		req.SetBasicAuth("adminuser", "AdminPass123!")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "http://example.com")
+		req.Host = "example.com"
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Simulate failure during the crypt-secret UPDATE phase via SQLite trigger.
+	//    Single-transaction UpsertLibraryWithCryptSecret must roll back the INSERT
+	//    so zero half-created plaintext enabled=1, crypt_enabled=0 library remains.
+	if _, err := store.DB().ExecContext(ctx, `
+CREATE TRIGGER test_fail_crypt_update
+BEFORE UPDATE OF crypt_password ON libraries
+BEGIN
+  SELECT RAISE(ABORT, 'simulated crypt secret write failure');
+END;`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	failRec := postCreate("Atomic Fail Crypt", failDir)
+	if failRec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 when crypt secret update fails, got %d body=%s", failRec.Code, failRec.Body.String())
+	}
+	libsAfterFail, err := store.Libraries(ctx, true)
+	if err != nil {
+		t.Fatalf("Libraries after failed create: %v", err)
+	}
+	for _, lib := range libsAfterFail {
+		if lib.Name == "Atomic Fail Crypt" || lib.RootPath == failDir {
+			t.Fatalf("half-created library leaked after crypt secret failure: %+v", lib)
+		}
+	}
+
+	// 2. Drop trigger and verify valid encrypted library creation commits atomically.
+	if _, err := store.DB().ExecContext(ctx, `DROP TRIGGER test_fail_crypt_update`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+	okRec := postCreate("Atomic OK Crypt", okDir)
+	if okRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for valid crypt library create, got %d body=%s", okRec.Code, okRec.Body.String())
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(okRec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode created library: %v", err)
+	}
+	if created.ID == "" {
+		t.Fatalf("expected non-empty library id, got body=%s", okRec.Body.String())
+	}
+	storedLib, err := store.Library(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("store.Library: %v", err)
+	}
+	if !storedLib.CryptEnabled {
+		t.Fatalf("expected stored library CryptEnabled=true, got %+v", storedLib)
+	}
+	sec, err := store.LibraryCryptSecret(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("LibraryCryptSecret: %v", err)
+	}
+	if !sec.Enabled || sec.Password == "" {
+		t.Fatalf("expected persisted crypt secret, got enabled=%v password_empty=%v", sec.Enabled, sec.Password == "")
+	}
+}
