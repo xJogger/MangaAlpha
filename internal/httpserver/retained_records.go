@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -20,7 +21,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/database"
 )
 
-func parseDeleteLibraryRetainOption(r *http.Request) (bool, error) {
+func parseDeleteLibraryRetainOption(w http.ResponseWriter, r *http.Request) (bool, error) {
 	for _, key := range []string{"retain_user_records", "retainUserRecords"} {
 		if raw := strings.TrimSpace(r.URL.Query().Get(key)); raw != "" {
 			v, err := strconv.ParseBool(raw)
@@ -31,7 +32,7 @@ func parseDeleteLibraryRetainOption(r *http.Request) (bool, error) {
 		}
 	}
 	if r.Body != nil {
-		raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<10))
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<10))
 		if err != nil {
 			return false, err
 		}
@@ -75,6 +76,9 @@ func (s *Server) listRetainedRecordsHandler(w http.ResponseWriter, r *http.Reque
 	}
 	if size > 100 {
 		size = 100
+	}
+	if page > math.MaxInt/size {
+		page = math.MaxInt / size
 	}
 
 	res, err := s.store.ListRetainedRecords(ctx, q, page, size)
@@ -167,8 +171,11 @@ func (s *Server) restoreRetainedRecordHandler(w http.ResponseWriter, r *http.Req
 		TargetID string `json:"targetId"`
 	}
 	if r.Body != nil {
-		raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<10))
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<10))
 		if err != nil {
+			if writeMaxBytesError(w, err) {
+				return
+			}
 			writeError(w, http.StatusBadRequest, "INVALID_JSON", "Invalid request body.")
 			return
 		}
@@ -347,11 +354,11 @@ func (s *Server) buildRetainedMatchesResponse(principal authPrincipal, matches [
 	}
 }
 
-func parseOptionalRecordIDs(r *http.Request) ([]string, error) {
+func parseOptionalRecordIDs(w http.ResponseWriter, r *http.Request) ([]string, error) {
 	if r.Body == nil {
 		return nil, nil
 	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 16<<10))
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<10))
 	if err != nil {
 		return nil, err
 	}
@@ -433,8 +440,11 @@ func (s *Server) postSeriesRetainedRestoreHandler(w http.ResponseWriter, r *http
 		s.writeDBError(w, r, err)
 		return
 	}
-	recordIDs, err := parseOptionalRecordIDs(r)
+	recordIDs, err := parseOptionalRecordIDs(w, r)
 	if err != nil {
+		if writeMaxBytesError(w, err) {
+			return
+		}
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", "Invalid JSON payload.")
 		return
 	}
@@ -493,8 +503,11 @@ func (s *Server) postBookRetainedRestoreHandler(w http.ResponseWriter, r *http.R
 		s.writeDBError(w, r, err)
 		return
 	}
-	recordIDs, err := parseOptionalRecordIDs(r)
+	recordIDs, err := parseOptionalRecordIDs(w, r)
 	if err != nil {
+		if writeMaxBytesError(w, err) {
+			return
+		}
 		writeError(w, http.StatusBadRequest, "INVALID_JSON", "Invalid JSON payload.")
 		return
 	}

@@ -422,6 +422,7 @@ func (s *Server) routes() chi.Router {
 	r.Use(gzipMiddleware)
 	r.Use(s.upgradeMaintenanceMiddleware)
 	r.Use(s.authMiddleware)
+	r.Use(defaultRequestBodyLimitMiddleware)
 
 	r.Get("/health", s.serveHealth)
 	r.Head("/health", s.serveHealth)
@@ -1508,10 +1509,78 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
+const defaultMaxRequestBodyBytes int64 = 1 << 20 // 1 MiB ceiling for standard JSON/action endpoints
+
+// isLargeUploadRoute reports whether the request targets an explicit multipart
+// or chunked upload route that enforces its own higher http.MaxBytesReader ceiling.
+func isLargeUploadRoute(method, rawPath string) bool {
+	p := path.Clean("/" + collapseSlashes(rawPath))
+	switch method {
+	case http.MethodPost:
+		if p == "/admin/api/metadata/sources/upload" ||
+			p == "/admin/api/feedback/submit" ||
+			p == "/admin/api/kobo-send/upload" {
+			return true
+		}
+		if rest, ok := strings.CutPrefix(p, "/admin/api/books/"); ok {
+			if bookID, ok := strings.CutSuffix(rest, "/cover"); ok && bookID != "" && !strings.Contains(bookID, "/") {
+				return true
+			}
+		}
+		if rest, ok := strings.CutPrefix(p, "/admin/api/metadata/sources/"); ok {
+			if sourceID, ok := strings.CutSuffix(rest, "/tag-dict/upload"); ok && sourceID != "" && !strings.Contains(sourceID, "/") {
+				return true
+			}
+		}
+	case http.MethodPut:
+		for _, prefix := range []string{"/admin/api/metadata/sources/upload/", "/admin/api/kobo-send/upload/"} {
+			if rest, ok := strings.CutPrefix(p, prefix); ok {
+				parts := strings.Split(rest, "/")
+				if len(parts) == 3 && parts[0] != "" && parts[1] == "parts" && parts[2] != "" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// defaultRequestBodyLimitMiddleware enforces a 1 MiB ceiling on all non-upload
+// POST/PUT/PATCH/DELETE endpoints so oversized payloads fail closed with 413 without OOM.
+func defaultRequestBodyLimitMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+			if !isLargeUploadRoute(r.Method, r.URL.Path) {
+				if r.ContentLength > defaultMaxRequestBodyBytes {
+					writeError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "Request body too large.")
+					return
+				}
+				if r.Body != nil {
+					r.Body = http.MaxBytesReader(w, r.Body, defaultMaxRequestBodyBytes)
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeMaxBytesError(w http.ResponseWriter, err error) bool {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		writeError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "Request body too large.")
+		return true
+	}
+	return false
+}
+
 func decodeJSON(w http.ResponseWriter, r *http.Request, target any) bool {
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, defaultMaxRequestBodyBytes))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(target); err != nil {
+		if writeMaxBytesError(w, err) {
+			return false
+		}
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return false
 	}

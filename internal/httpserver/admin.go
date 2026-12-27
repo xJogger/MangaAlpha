@@ -970,8 +970,11 @@ SELECT count(*) FROM union_layers WHERE member_library_id=?`,
 			wasRemote = true
 		}
 	}
-	retainUserRecords, err := parseDeleteLibraryRetainOption(r)
+	retainUserRecords, err := parseDeleteLibraryRetainOption(w, r)
 	if err != nil {
+		if writeMaxBytesError(w, err) {
+			return
+		}
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}

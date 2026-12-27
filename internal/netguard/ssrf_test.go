@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"runtime"
 	"slices"
 	"sync"
@@ -629,4 +630,257 @@ func TestNetguardRoundTripBlocksMainDBTxAndStripsMountChainOnCrossHostRedirect(t
 	if seenMountChain != "" || seenAPIKey != "" {
 		t.Fatalf("SafeHTTPClient cross-host redirect leaked headers: mountChain=%q apiKey=%q", seenMountChain, seenAPIKey)
 	}
+}
+
+func TestSSRFIPv6Zone6to4NAT64CGNATTeredoAndReservedBoundaries(t *testing.T) {
+	t.Parallel()
+
+	// Valid public IPv4/IPv6 targets that must NOT be false-positived.
+	allowedPublicAddrs := []string{
+		"93.184.216.34",
+		"1.1.1.1",
+		"100.63.255.254", // just below CGNAT 100.64.0.0/10
+		"100.128.0.1",    // just above CGNAT 100.64.0.0/10
+		"2606:2800:220:1:248:1893:25c8:1946",
+		"2001:4860:4860::8888",
+		"2400:cb00:2048:1::6814:155",
+	}
+	allowedPublicURLs := []string{
+		"https://93.184.216.34/index.json",
+		"https://[2606:2800:220:1:248:1893:25c8:1946]/index.json",
+		"https://[2001:4860:4860::8888]/dns-query",
+		"http://100.63.255.254/ok",
+		"http://100.128.0.1/ok",
+	}
+
+	// SSRF bypass vectors that must be blocked across URL validation, IsPublicAddr,
+	// literal dialing, DNS resolution (rebinding), and HTTP redirects — even when
+	// allowLoopback=true (except canonical 127.0.0.1 / ::1 which are verified separately).
+	blockedURLsAlways := []string{
+		// IPv6 Zone ID (percent-encoded %25 in URL)
+		"http://[::1%25lo]:8080/secret",
+		"http://[fe80::1%25eth0]/secret",
+		"http://[::ffff:127.0.0.1%25eth0]/secret",
+		"http://[2606:2800:220:1:248:1893:25c8:1946%25eth0]/secret",
+		// 6to4 (2002::/16) embedding loopback, private, and public IPv4
+		"http://[2002:7f00:0001::1]/secret",
+		"http://[2002:c0a8:0101::1]/secret",
+		"http://[2002:0a00:0001::1]/secret",
+		"http://[2002:5db8:d822::1]/secret",
+		// NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+		"http://[64:ff9b::127.0.0.1]/secret",
+		"http://[64:ff9b::10.0.0.1]/secret",
+		"http://[64:ff9b::169.254.169.254]/secret",
+		"http://[64:ff9b::93.184.216.34]/secret",
+		"http://[64:ff9b:1::10.0.0.1]/secret",
+		"http://[64:ff9b:1::127.0.0.1]/secret",
+		// CGNAT (100.64.0.0/10) and IPv4-mapped IPv6 forms
+		"http://100.64.0.1/secret",
+		"http://100.127.255.254/secret",
+		"http://[::ffff:100.64.0.1]/secret",
+		"http://[::ffff:6440:1]/secret",
+		"http://[::ffff:647f:fffe]/secret",
+		// Teredo (2001::/32)
+		"http://[2001::1]/secret",
+		"http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/secret",
+		// IPv4-mapped loopback/metadata, unspecified, IPv4-compatible, IPv4-translated, documentation, trailing dots
+		"http://[::ffff:127.0.0.1]/secret",
+		"http://[::ffff:169.254.169.254]/secret",
+		"http://0.0.0.0/secret",
+		"http://[::]/secret",
+		"http://[::127.0.0.1]/secret",
+		"http://[::10.0.0.1]/secret",
+		"http://[::169.254.169.254]/secret",
+		"http://[::ffff:0:127.0.0.1]/secret",
+		"http://[::ffff:0:169.254.169.254]/secret",
+		"http://192.0.2.1/secret",
+		"http://192.88.99.1/secret",
+		"http://[2001:db8::1]/secret",
+		"http://[3fff::1]/secret",
+		"http://localhost../secret",
+		"http://nas.local../secret",
+	}
+
+	// Raw (unencoded) '%' zone IDs fail RFC 6874 URL parsing (ErrInvalidURL) and
+	// must also be rejected if constructed directly in a dial target or *url.URL.
+	rawZoneURLs := []string{
+		"http://[::1%lo]:8080/secret",
+		"http://[fe80::1%eth0]/secret",
+		"http://[::ffff:127.0.0.1%eth0]/secret",
+	}
+
+	blockedParsedAddrsAlways := []string{
+		"::1%lo",
+		"fe80::1%eth0",
+		"::ffff:127.0.0.1%eth0",
+		"2606:2800:220:1:248:1893:25c8:1946%eth0",
+		"2002:7f00:0001::1",
+		"2002:c0a8:0101::1",
+		"2002:0a00:0001::1",
+		"2002:5db8:d822::1",
+		"64:ff9b::127.0.0.1",
+		"64:ff9b::10.0.0.1",
+		"64:ff9b::169.254.169.254",
+		"64:ff9b:1::10.0.0.1",
+		"100.64.0.1",
+		"100.127.255.254",
+		"::ffff:100.64.0.1",
+		"::ffff:6440:1",
+		"2001::1",
+		"2001:0:4136:e378:8000:63bf:3fff:fdd2",
+		"::ffff:127.0.0.1",
+		"::ffff:169.254.169.254",
+		"0.0.0.0",
+		"::",
+		"::127.0.0.1",
+		"::169.254.169.254",
+		"::ffff:0:127.0.0.1",
+		"192.0.2.1",
+		"192.0.2.25",
+		"192.88.99.1",
+	}
+
+	t.Run("IsPublicAddr", func(t *testing.T) {
+		for _, raw := range allowedPublicAddrs {
+			addr := netip.MustParseAddr(raw)
+			if !IsPublicAddr(addr, false) || !IsPublicAddr(addr, true) {
+				t.Errorf("IsPublicAddr(%q) = false, want true", raw)
+			}
+		}
+		for _, raw := range blockedParsedAddrsAlways {
+			addr := netip.MustParseAddr(raw)
+			if IsPublicAddr(addr, false) {
+				t.Errorf("IsPublicAddr(%q, false) = true, want false", raw)
+			}
+			if IsPublicAddr(addr, true) {
+				t.Errorf("IsPublicAddr(%q, true) = true, want false", raw)
+			}
+		}
+		// Canonical loopbacks still work only when allowLoopback=true.
+		for _, raw := range []string{"127.0.0.1", "::1"} {
+			addr := netip.MustParseAddr(raw)
+			if IsPublicAddr(addr, false) {
+				t.Errorf("IsPublicAddr(%q, false) = true, want false", raw)
+			}
+			if !IsPublicAddr(addr, true) {
+				t.Errorf("IsPublicAddr(%q, true) = false, want true", raw)
+			}
+		}
+	})
+
+	t.Run("ValidateExternalURL_and_AllowLoopback", func(t *testing.T) {
+		for _, raw := range allowedPublicURLs {
+			if err := ValidateExternalURL(raw); err != nil {
+				t.Errorf("ValidateExternalURL(%q) unexpected err: %v", raw, err)
+			}
+		}
+		for _, raw := range blockedURLsAlways {
+			if err := ValidateExternalURL(raw); !errors.Is(err, ErrSSRFBlocked) {
+				t.Errorf("ValidateExternalURL(%q) = %v, want ErrSSRFBlocked", raw, err)
+			}
+			if err := ValidateExternalURLAllowLoopback(raw); !errors.Is(err, ErrSSRFBlocked) {
+				t.Errorf("ValidateExternalURLAllowLoopback(%q) = %v, want ErrSSRFBlocked", raw, err)
+			}
+		}
+		for _, raw := range rawZoneURLs {
+			if err := ValidateExternalURL(raw); err == nil {
+				t.Errorf("ValidateExternalURL(%q) = nil, want rejection", raw)
+			}
+			if err := ValidateExternalURLAllowLoopback(raw); err == nil {
+				t.Errorf("ValidateExternalURLAllowLoopback(%q) = nil, want rejection", raw)
+			}
+		}
+	})
+
+	t.Run("SafeRoundTripper_rejects_raw_percent_zone_in_constructed_URL", func(t *testing.T) {
+		client := NewSafeHTTPClientWithOptions("", 5*time.Second, WithAllowLoopbackForTest(true))
+		defer client.CloseIdleConnections()
+		for _, host := range []string{
+			"[::1%lo]:8080",
+			"[::1%25lo]:8080",
+			"[fe80::1%eth0]:80",
+			"[::ffff:127.0.0.1%eth0]:80",
+			"[::ffff:127.0.0.1%25eth0]:80",
+			"[::1%]:80",
+			"[::ffff:127.0.0.1%]:80",
+		} {
+			req := &http.Request{
+				Method: http.MethodGet,
+				URL:    &url.URL{Scheme: "http", Host: host, Path: "/probe"},
+				Header: make(http.Header),
+			}
+			resp, err := client.Do(req)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			if !errors.Is(err, ErrSSRFBlocked) {
+				t.Errorf("SafeRoundTripper host %q: got %v, want ErrSSRFBlocked", host, err)
+			}
+		}
+	})
+
+	t.Run("MakeSafeDialContext_literal_and_DNS_rebinding", func(t *testing.T) {
+		dialSentinel := errors.New("fixture dial reached")
+		for _, allowLoopback := range []bool{false, true} {
+			// Literal targets (including raw % and %25 zone forms) must be blocked without DNS.
+			literalHosts := append(slices.Clone(blockedParsedAddrsAlways),
+				"::1%25lo",
+				"::ffff:127.0.0.1%25eth0",
+				"fe80::1%25eth0",
+				"::1%",
+				"::ffff:127.0.0.1%",
+			)
+			dialer := &recordingDialer{err: dialSentinel}
+			resolver := &stubIPResolver{err: errors.New("unexpected DNS lookup")}
+			dial := MakeSafeDialContext(dialer, resolver, allowLoopback)
+			for _, host := range literalHosts {
+				if _, err := dial(t.Context(), "tcp", net.JoinHostPort(host, "8080")); !errors.Is(err, ErrSSRFBlocked) {
+					t.Errorf("allowLoopback=%v literal %q: got %v, want ErrSSRFBlocked", allowLoopback, host, err)
+				}
+			}
+			if resolver.calls.Load() != 0 {
+				t.Errorf("allowLoopback=%v: expected 0 DNS lookups for blocked literals, got %d", allowLoopback, resolver.calls.Load())
+			}
+			if got := dialer.snapshot(); len(got) != 0 {
+				t.Errorf("allowLoopback=%v: unexpected dials %v", allowLoopback, got)
+			}
+
+			// DNS answers containing any blocked address (including mixed public + blocked) must fail closed.
+			for _, raw := range blockedParsedAddrsAlways {
+				addr := netip.MustParseAddr(raw)
+				if addr.Unmap().IsUnspecified() && addr.Zone() == "" {
+					// Unspecified DNS placeholders are skipped; test pure unspecified below.
+					continue
+				}
+				if allowLoopback && addr.Is4In6() && addr.Zone() == "" && addr.Unmap().IsLoopback() {
+					// In Go's net.IP, a 16-byte IPv4-in-IPv6 slice is indistinguishable from
+					// a canonical IPv4 127.0.0.1 returned by LookupIPAddr; literal blocking
+					// is verified above and DNS allowLoopback=false blocking is verified here.
+					continue
+				}
+				ipAddrs := []net.IPAddr{
+					{IP: netip.MustParseAddr("93.184.216.34").AsSlice()},
+					{IP: addr.AsSlice(), Zone: addr.Zone()},
+				}
+				dnsDialer := &recordingDialer{err: dialSentinel}
+				dnsDial := MakeSafeDialContext(dnsDialer, &stubIPResolver{addrs: ipAddrs}, allowLoopback)
+				if _, err := dnsDial(t.Context(), "tcp", "rebind.example.test:443"); !errors.Is(err, ErrSSRFBlocked) {
+					t.Errorf("allowLoopback=%v DNS mixed %q: got %v, want ErrSSRFBlocked", allowLoopback, raw, err)
+				}
+				if got := dnsDialer.snapshot(); len(got) != 0 {
+					t.Errorf("allowLoopback=%v DNS mixed %q: unexpected dials %v", allowLoopback, raw, got)
+				}
+			}
+
+			// Valid public IPv4/IPv6 DNS answers succeed.
+			for _, pub := range allowedPublicAddrs {
+				addr := netip.MustParseAddr(pub)
+				pubDialer := &recordingDialer{err: dialSentinel}
+				pubDial := MakeSafeDialContext(pubDialer, &stubIPResolver{addrs: []net.IPAddr{{IP: addr.AsSlice()}}}, allowLoopback)
+				if _, err := pubDial(t.Context(), "tcp", "public.example.test:443"); !errors.Is(err, dialSentinel) {
+					t.Errorf("allowLoopback=%v public DNS %q: got %v, want dialSentinel", allowLoopback, pub, err)
+				}
+			}
+		}
+	})
 }

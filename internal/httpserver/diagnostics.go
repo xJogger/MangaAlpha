@@ -222,6 +222,9 @@ func (s *Server) postUpdateApply(w http.ResponseWriter, r *http.Request) {
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			if writeMaxBytesError(w, err) {
+				return
+			}
 			writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "升级请求格式无效。")
 			return
 		}

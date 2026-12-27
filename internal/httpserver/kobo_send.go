@@ -480,6 +480,9 @@ func (s *Server) koboSendUploadComplete(w http.ResponseWriter, r *http.Request) 
 		TargetDeviceID *string            `json:"targetDeviceId"`
 	}
 	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		if writeMaxBytesError(w, err) {
+			return
+		}
 		writeError(w, 400, "INVALID_EPUB_UPLOAD", "Invalid upload completion options.")
 		return
 	}

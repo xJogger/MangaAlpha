@@ -1141,7 +1141,7 @@ func (s *Server) renderSuwayomiChapterList(
 		prevParams.Set("pageNumber", strconv.Itoa(pageNum-1))
 		links = append(links, opdsLink{Rel: opdsRelPrev, Type: opdsMIMELinkAcq, Href: opdsBuildURL(basePath, prevParams)})
 	}
-	if int64(pageNum*pageSize) < total {
+	if total > 0 && pageSize > 0 && int64(pageNum) <= (total-1)/int64(pageSize) {
 		nextParams := cloneURLValues(selfParams)
 		nextParams.Set("pageNumber", strconv.Itoa(pageNum+1))
 		links = append(links, opdsLink{Rel: opdsRelNext, Type: opdsMIMELinkAcq, Href: opdsBuildURL(basePath, nextParams)})

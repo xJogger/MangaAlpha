@@ -285,10 +285,26 @@ func TestPinnedOriginClientAlwaysBlockedAddressesAndNonCanonicalLiterals(t *test
 		"http://[::ffff:a9fe:a9fe]/latest/meta-data/",
 		"http://[fe80::1]/",
 		"http://[fe80::1%25eth0]/",
+		"http://[::1%25lo]:8080/",
+		"http://[::ffff:127.0.0.1%25eth0]/",
+		"http://[2606:2800:220:1:248:1893:25c8:1946%25eth0]/",
 		"http://100.100.100.200/latest/meta-data/",
 		"http://[fd00:ec2::254]/latest/meta-data/",
 		"http://metadata.google.internal/computeMetadata/v1/",
 		"http://metadata.goog/",
+		// 6to4, NAT64, Teredo, IPv4-compatible, IPv4-translated, CGNAT IPv4-mapped
+		"http://[2002:7f00:0001::1]/",
+		"http://[2002:c0a8:0101::1]/",
+		"http://[2002:0a00:0001::1]/",
+		"http://[64:ff9b::127.0.0.1]/",
+		"http://[64:ff9b::10.0.0.1]/",
+		"http://[64:ff9b::169.254.169.254]/",
+		"http://[64:ff9b:1::10.0.0.1]/",
+		"http://[2001::1]/",
+		"http://[::127.0.0.1]/",
+		"http://[::ffff:0:127.0.0.1]/",
+		"http://[::ffff:100.64.0.1]/",
+		"http://[::ffff:6440:1]/",
 		// Unspecified, broadcast, multicast, reserved, documentation
 		"http://0.0.0.0/",
 		"http://0.1.2.3/",
@@ -350,6 +366,19 @@ func TestPinnedOriginClientAlwaysBlockedAddressesAndNonCanonicalLiterals(t *test
 			{"192.0.2.1"},
 			{"100.100.100.200"},
 			{"fd00:ec2::254"},
+			{"fe80::1%eth0"},
+			{"::1%lo"},
+			{"2606:2800:220:1:248:1893:25c8:1946%eth0"},
+			{"2002:7f00:0001::1"},
+			{"2002:c0a8:0101::1"},
+			{"2002:0a00:0001::1"},
+			{"64:ff9b::127.0.0.1"},
+			{"64:ff9b::10.0.0.1"},
+			{"64:ff9b::169.254.169.254"},
+			{"64:ff9b:1::10.0.0.1"},
+			{"2001::1"},
+			{"::127.0.0.1"},
+			{"::ffff:0:127.0.0.1"},
 			// Mixed valid LAN + metadata IP must fail closed without dialing anything.
 			{"10.0.0.1", "169.254.169.254"},
 			{"192.168.1.10", "127.0.0.1"},
@@ -776,6 +805,19 @@ func TestPinnedOriginClientCrossOriginMediaRedirects(t *testing.T) {
 		"http://172.16.0.1:25600/secret",
 		"http://192.168.1.10:25600/secret",
 		"http://100.64.0.1:25600/secret",
+		"http://100.127.255.254:25600/secret",
+		"http://[::ffff:100.64.0.1]/secret",
+		"http://[::ffff:6440:1]/secret",
+		"http://[::1%25lo]:8080/secret",
+		"http://[fe80::1%25eth0]/secret",
+		"http://[::ffff:127.0.0.1%25eth0]/secret",
+		"http://[2002:7f00:0001::1]/secret",
+		"http://[2002:c0a8:0101::1]/secret",
+		"http://[64:ff9b::127.0.0.1]/secret",
+		"http://[64:ff9b:1::10.0.0.1]/secret",
+		"http://[2001::1]/secret",
+		"http://[::127.0.0.1]/secret",
+		"http://[::ffff:0:127.0.0.1]/secret",
 		"http://[fc00::1]:25600/secret",
 		"http://nas.local:25600/secret",
 		"http://169.254.169.254/latest/meta-data/",
@@ -1089,5 +1131,36 @@ func TestPinnedOriginClientMediaModeBlocksDirectOffOriginHop0(t *testing.T) {
 	seenHeadersMu.Unlock()
 	if rtReq.Header.Get("Authorization") != "Bearer rt-secret" || rtReq.Header.Get("X-MA-Mount-Chain") != "inst-rt-1,inst-rt-2" {
 		t.Fatalf("RoundTrip unexpectedly mutated caller request headers")
+	}
+}
+
+func TestPinnedOriginClientAllowsPublicIPv4AndIPv6(t *testing.T) {
+	t.Parallel()
+
+	dialSentinel := errors.New("fixture dial reached")
+	for _, tc := range []struct {
+		name     string
+		baseURL  string
+		wantDial string
+	}{
+		{"public_ipv4", "https://93.184.216.34", "93.184.216.34:443"},
+		{"public_ipv6", "https://[2606:2800:220:1:248:1893:25c8:1946]", "[2606:2800:220:1:248:1893:25c8:1946]:443"},
+	} {
+		dialer := &recordingDialer{err: dialSentinel}
+		resolver := &stubIPResolver{err: errors.New("unexpected DNS lookup for literal IP")}
+		client, err := newPinnedOriginClient(tc.baseURL, 5*time.Second, safeClientOptions{}, dialer, resolver)
+		if err != nil {
+			t.Fatalf("%s constructor err: %v", tc.name, err)
+		}
+		resp, doErr := client.Get(tc.baseURL + "/api/v1/instance-identity")
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if !errors.Is(doErr, dialSentinel) {
+			t.Fatalf("%s Get err = %v, want dialSentinel", tc.name, doErr)
+		}
+		if got := dialer.snapshot(); !slices.Equal(got, []string{tc.wantDial}) {
+			t.Fatalf("%s dialed %v, want [%s]", tc.name, got, tc.wantDial)
+		}
 	}
 }

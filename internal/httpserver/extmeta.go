@@ -286,6 +286,9 @@ func (s *Server) refreshMetadataAuthors(w http.ResponseWriter, r *http.Request) 
 		DryRun bool `json:"dryRun"`
 	}
 	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		if writeMaxBytesError(w, err) {
+			return
+		}
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
@@ -818,6 +821,9 @@ func (s *Server) dismissMetadataChainReminder(w http.ResponseWriter, r *http.Req
 		LibraryID string `json:"libraryId"`
 	}
 	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		if writeMaxBytesError(w, err) {
+			return
+		}
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}

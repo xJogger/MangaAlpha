@@ -356,6 +356,9 @@ func (s *Server) patchKomgaClientSettings(w http.ResponseWriter, r *http.Request
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&request); err != nil {
+		if writeMaxBytesError(w, err) {
+			return
+		}
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
@@ -734,6 +737,9 @@ func (s *Server) readKomgaSearchRequest(
 	var request komgaSearchRequest
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	if err := decoder.Decode(&request); err != nil && !errors.Is(err, io.EOF) {
+		if writeMaxBytesError(w, err) {
+			return komgaSearchFilters{}, false
+		}
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return komgaSearchFilters{}, false
 	}
