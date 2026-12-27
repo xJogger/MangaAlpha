@@ -1167,13 +1167,26 @@ def bubble_magnifier_interactions_and_modes(fixture):
             if outline_box.is_checked():
                 outline_box.uncheck()
 
-            # --- Global-default + follow-global actions, then back to series-only. ---
+            # --- Global-default (auto-prunes identical series override per S15-F04/KM-8#8)
+            #     + explicit follow-global reset after re-diverging, then back to series-only. ---
+            follow_global_btn = page.get_by_role("button", name="恢复跟随全局", exact=True)
             page.get_by_role("button", name="设为全局默认", exact=True).click()
             wait_settings(
-                lambda current: _bub_enabled(current, GLOBAL_SETTING),
-                "global default did not receive the bubble magnifier",
+                lambda current: _bub_enabled(current, GLOBAL_SETTING)
+                and not _bub_has_setting(current, bubbles_key),
+                "global default did not receive the bubble magnifier or failed to prune identical series override",
             )
-            page.get_by_role("button", name="恢复跟随全局", exact=True).click()
+            assert follow_global_btn.is_disabled(), (
+                "follow-global button should be disabled once series override equals global default"
+            )
+            outline_box = _bub_checkbox(page, "显示识别轮廓")
+            outline_box.wait_for(state="attached", timeout=10000)
+            outline_box.check()
+            wait_settings(
+                lambda current: _bub_has_setting(current, bubbles_key),
+                "series override did not reappear after diverging from global default",
+            )
+            follow_global_btn.click()
             wait_settings(
                 lambda current: not _bub_has_setting(current, bubbles_key),
                 "series override was not cleared after following global",

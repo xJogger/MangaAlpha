@@ -645,50 +645,28 @@ func (s *Store) connWithBoundedBusy(ctx context.Context, maxBusy time.Duration) 
 	}, nil
 }
 
-var errOptionalWriteBusyTimeout = errors.New("sqlite_busy: optional cache write busy grace exceeded")
-
 func (s *Store) execOptionalBounded(ctx context.Context, query string, args ...any) (sql.Result, error) {
 	if !OptionalCacheWrites(ctx) {
 		return s.db.ExecContext(ctx, query, args...)
 	}
-	writeCtx, cancel := context.WithTimeout(ctx, downloadStatsBusyGrace)
-	defer cancel()
-	conn, release, err := s.connWithBoundedBusy(writeCtx, downloadStatsBusyGrace)
+	conn, release, err := s.connWithBoundedBusy(ctx, downloadStatsBusyGrace)
 	if err != nil {
-		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
-			return nil, errOptionalWriteBusyTimeout
-		}
 		return nil, err
 	}
 	defer release()
-	res, err := conn.ExecContext(writeCtx, query, args...)
-	if err != nil && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
-		return nil, errOptionalWriteBusyTimeout
-	}
-	return res, err
+	return conn.ExecContext(ctx, query, args...)
 }
 
 func (s *Store) withOptionalBoundedTx(ctx context.Context, fn func(context.Context, *sql.Tx) error) error {
 	if !OptionalCacheWrites(ctx) {
 		return s.WithTxCtx(ctx, fn)
 	}
-	writeCtx, cancel := context.WithTimeout(ctx, downloadStatsBusyGrace)
-	defer cancel()
-	conn, release, err := s.connWithBoundedBusy(writeCtx, downloadStatsBusyGrace)
+	conn, release, err := s.connWithBoundedBusy(ctx, downloadStatsBusyGrace)
 	if err != nil {
-		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
-			return errOptionalWriteBusyTimeout
-		}
 		return err
 	}
 	defer release()
-	if err := withConnTxCtx(writeCtx, conn, fn); err != nil {
-		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
-			return errOptionalWriteBusyTimeout
-		}
-		return err
-	}
-	return nil
+	return withConnTxCtx(ctx, conn, fn)
 }
 
 // UpsertDownloadURLCache persists a resolved 115 download URL, honoring OptionalCacheWrites

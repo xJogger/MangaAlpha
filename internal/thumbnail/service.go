@@ -60,6 +60,10 @@ var errBangumiCoverUnavailable = errors.New("Bangumi cover unavailable")
 // ErrCoverWarming indicates that cover resolution is continuing in the background.
 var ErrCoverWarming = errors.New("cover is warming")
 
+// ErrInvalidCoverImage indicates that uploaded or fetched cover image bytes are invalid,
+// unsupported, or exceed safe image dimension limits.
+var ErrInvalidCoverImage = errors.New("invalid or unsupported cover image")
+
 const (
 	defaultForegroundBudget   = 1500 * time.Millisecond
 	localDiskForegroundBudget = 15 * time.Second
@@ -2017,11 +2021,11 @@ func compressWithMaxEdge(data []byte, maxEdge int) ([]byte, int, int, error) {
 	}
 	config, _, err := einkimg.CheckImageSafe(data)
 	if err != nil {
-		return nil, 0, 0, fmt.Errorf("validate cover image: %w", err)
+		return nil, 0, 0, fmt.Errorf("%w: validate cover image: %w", ErrInvalidCoverImage, err)
 	}
 	source, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
-		return nil, 0, 0, fmt.Errorf("decode cover image: %w", err)
+		return nil, 0, 0, fmt.Errorf("%w: decode cover image: %w", ErrInvalidCoverImage, err)
 	}
 	width, height := scaledSize(config.Width, config.Height, maxEdge)
 	target := image.NewRGBA(image.Rect(0, 0, width, height))

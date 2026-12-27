@@ -443,7 +443,6 @@
     "internal/httpserver/admin_remote_mount.go::(*Server).testRemoteAccount": 31,
     "internal/httpserver/admin_remote_mount.go::(*Server).updateRemoteAccount": 26,
     "internal/httpserver/admin_sweep.go::(*Server).startLibrariesSweep": 67,
-    "internal/httpserver/admin_v34.go::(*Server).putBookCustomCover": 26,
     "internal/httpserver/admin_v34.go::(*Server).readCachedExternalBookCover": 28,
     "internal/httpserver/admin_v35_book_bind.go::(*Server).bookBangumiCandidates": 29,
     "internal/httpserver/admin_watch.go::(*Server).putCD2Watch": 37,

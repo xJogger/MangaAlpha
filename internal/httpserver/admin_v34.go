@@ -18,6 +18,7 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/extmeta"
+	"github.com/xJogger/fake-komga-115/internal/thumbnail"
 )
 
 func (s *Server) patchSeriesOneShot(w http.ResponseWriter, r *http.Request) {
@@ -73,9 +74,7 @@ func (s *Server) putBookCustomCover(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, err = s.thumbs.SaveBookCustomCover(ctx, book.ID, raw)
-		// The thumbnail service wraps image decoding errors with these messages.
-		if err != nil && (strings.HasPrefix(err.Error(), "decode cover image") ||
-			err.Error() == "cover image dimensions are invalid or too large") {
+		if errors.Is(err, thumbnail.ErrInvalidCoverImage) {
 			writeError(w, http.StatusBadRequest, "INVALID_COVER", "Invalid or unsupported cover image.")
 			return
 		}

@@ -334,14 +334,19 @@ func TestAdminV34BookSummaryHidesNSFWBangumiIDWhenDisabled(t *testing.T) {
 	f := newAdminV34Fixture(t)
 	f.library(t, "catalog", "Catalog", true)
 	f.book(t, "catalog", "series", "book", false)
+	f.book(t, "catalog", "legacy-series", "legacy-book", false)
 	f.user(t, "reader", true, "catalog")
 	if err := f.store.UpsertBookScrapedMetadata(t.Context(), "book", database.BookScrapedMetadata{
 		BgmSubjectID: 909, BgmIsNSFW: true, MatchOrigin: "manual",
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Seed a legacy pre-invariant row (parent is_nsfw=0 while child book bgm_is_nsfw=1)
+	// to verify HTTP defense-in-depth redaction of bgmSubjectId alongside the v4.11 storage invariant.
+	f.exec(t, `INSERT INTO book_metadata(book_id,bgm_subject_id,bgm_is_nsfw,match_origin,updated_at)
+VALUES('legacy-book',909,1,'manual','2026-04-01T00:00:00Z')`)
 
-	assertBgmID := func(showNSFW bool, want float64) {
+	setReaderNSFW := func(showNSFW bool) {
 		t.Helper()
 		user, _, err := f.store.UserByUsername(t.Context(), "reader")
 		if err != nil {
@@ -350,19 +355,33 @@ func TestAdminV34BookSummaryHidesNSFWBangumiIDWhenDisabled(t *testing.T) {
 		if _, err := f.store.SetUserShowNSFW(t.Context(), user.ID, showNSFW); err != nil {
 			t.Fatal(err)
 		}
-		bookRec := f.request(t, "reader", http.MethodGet, "/admin/api/books/book/detail", "", http.StatusOK)
+	}
+
+	assertBgmID := func(seriesID, bookID string, showNSFW bool, want float64) {
+		t.Helper()
+		setReaderNSFW(showNSFW)
+		bookRec := f.request(t, "reader", http.MethodGet, "/admin/api/books/"+bookID+"/detail", "", http.StatusOK)
 		bookPayload := decodeV33[struct{ RawBookMeta map[string]any }](t, bookRec)
 		assertAdminV34Fields(t, bookPayload.RawBookMeta, map[string]any{"bgmSubjectId": want})
 
-		seriesRec := f.request(t, "reader", http.MethodGet, "/admin/api/series/series/detail", "", http.StatusOK)
+		seriesRec := f.request(t, "reader", http.MethodGet, "/admin/api/series/"+seriesID+"/detail", "", http.StatusOK)
 		seriesPayload := decodeV33[struct {
 			BookExtras map[string]map[string]any
 		}](t, seriesRec)
-		assertAdminV34Fields(t, seriesPayload.BookExtras["book"], map[string]any{"bgmSubjectId": want})
+		assertAdminV34Fields(t, seriesPayload.BookExtras[bookID], map[string]any{"bgmSubjectId": want})
 	}
 
-	assertBgmID(false, 0)
-	assertBgmID(true, 909)
+	// 1. [S02-F02] Storage invariant: binding a bgm_is_nsfw=1 volume elevates parent series is_nsfw=1,
+	//    hiding both book and series completely (404) when ShowNSFW=false.
+	setReaderNSFW(false)
+	f.request(t, "reader", http.MethodGet, "/admin/api/books/book/detail", "", http.StatusNotFound)
+	f.request(t, "reader", http.MethodGet, "/admin/api/series/series/detail", "", http.StatusNotFound)
+	assertBgmID("series", "book", true, 909)
+
+	// 2. HTTP defense-in-depth: even if a legacy DB row has sm.is_nsfw=0 with bm.bgm_is_nsfw=1,
+	//    bgmSubjectId stays masked as 0 when ShowNSFW=false and visible as 909 when ShowNSFW=true.
+	assertBgmID("legacy-series", "legacy-book", false, 0)
+	assertBgmID("legacy-series", "legacy-book", true, 909)
 }
 
 func TestAdminV34BookCoverSource(t *testing.T) {

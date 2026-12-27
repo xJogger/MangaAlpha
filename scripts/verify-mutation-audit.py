@@ -208,17 +208,13 @@ MUTANT_CATALOG: tuple[MutantSpec, ...] = (
             "\tif !OptionalCacheWrites(ctx) {\n"
             "\t\treturn s.WithTxCtx(ctx, fn)\n"
             "\t}\n"
-            "\twriteCtx, cancel := context.WithTimeout(ctx, downloadStatsBusyGrace)\n"
-            "\tdefer cancel()\n"
-            "\tconn, release, err := s.connWithBoundedBusy(writeCtx, downloadStatsBusyGrace)"
+            "\tconn, release, err := s.connWithBoundedBusy(ctx, downloadStatsBusyGrace)"
         ),
         mutated=(
             "\tif !OptionalCacheWrites(ctx) {\n"
             "\t\treturn s.WithTxCtx(ctx, fn)\n"
             "\t}\n"
-            "\twriteCtx, cancel := context.WithTimeout(ctx, downloadStatsBusyGrace*16)\n"
-            "\tdefer cancel()\n"
-            "\tconn, release, err := s.connWithBoundedBusy(writeCtx, downloadStatsBusyGrace*16)"
+            "\tconn, release, err := s.connWithBoundedBusy(ctx, downloadStatsBusyGrace*16)"
         ),
         package="./internal/database",
         test_regex="^TestCalibrateBookSize_OptionalCacheWritesSkipsBusyAndSyncsUnion$",

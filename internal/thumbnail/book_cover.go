@@ -508,7 +508,32 @@ func (s bookCoverResolver) matchBookCover(ctx context.Context, book database.Boo
 	})
 }
 
+func (s *Service) hasBookMatchCached(bookID string) bool {
+	if s == nil {
+		return false
+	}
+	s.bookMatchMu.RLock()
+	match, ok := s.bookMatchCache[bookID]
+	s.bookMatchMu.RUnlock()
+	return ok && match.SubjectID > 0
+}
+
+func (s *Service) hasTankobonMatcher() bool {
+	if s == nil {
+		return false
+	}
+	s.externalMu.RLock()
+	ok := s.tankobonMatcher != nil
+	s.externalMu.RUnlock()
+	return ok
+}
+
 func (s *Service) lookupOrFindBookCoverMatch(ctx context.Context, book database.Book, meta database.BookMetadata) (VolumeMatchResult, bool) {
+	hasCached := s.hasBookMatchCached(book.ID)
+	hasMatcher := s.hasTankobonMatcher()
+	if !hasCached && !hasMatcher {
+		return VolumeMatchResult{}, false
+	}
 	series, err := s.store.SeriesByID(ctx, book.SeriesID)
 	if err != nil {
 		return VolumeMatchResult{}, false
@@ -520,14 +545,14 @@ func (s *Service) lookupOrFindBookCoverMatch(ctx context.Context, book database.
 	if cached, ok := s.cachedBookMatch(book.ID, *seriesMeta.BgmSubjectID); ok {
 		return cached, true
 	}
-	return s.findBookCoverMatch(ctx, book, meta)
+	if !hasMatcher {
+		return VolumeMatchResult{}, false
+	}
+	return s.findBookCoverMatchWithSeries(ctx, book, meta, series, seriesMeta)
 }
 
 func (s *Service) findBookCoverMatch(ctx context.Context, book database.Book, meta database.BookMetadata) (VolumeMatchResult, bool) {
-	s.externalMu.RLock()
-	hasMatcher := s.tankobonMatcher != nil
-	s.externalMu.RUnlock()
-	if !hasMatcher || database.ProtectedBookMatch(meta.MatchOrigin) {
+	if !s.hasTankobonMatcher() || database.ProtectedBookMatch(meta.MatchOrigin) {
 		return VolumeMatchResult{}, false
 	}
 	series, err := s.store.SeriesByID(ctx, book.SeriesID)
@@ -536,6 +561,13 @@ func (s *Service) findBookCoverMatch(ctx context.Context, book database.Book, me
 	}
 	seriesMeta, err := s.store.SeriesMetadataByID(ctx, series)
 	if err != nil || seriesMeta.BgmSubjectID == nil || *seriesMeta.BgmSubjectID <= 0 {
+		return VolumeMatchResult{}, false
+	}
+	return s.findBookCoverMatchWithSeries(ctx, book, meta, series, seriesMeta)
+}
+
+func (s *Service) findBookCoverMatchWithSeries(ctx context.Context, book database.Book, meta database.BookMetadata, series database.Series, seriesMeta database.SeriesMetadata) (VolumeMatchResult, bool) {
+	if database.ProtectedBookMatch(meta.MatchOrigin) {
 		return VolumeMatchResult{}, false
 	}
 	rows, err := s.store.DB().QueryContext(ctx, `
