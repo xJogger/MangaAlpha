@@ -17,7 +17,7 @@
     bumpCoverVersion, currentUserId, isSeriesPath, loadCoverVersion, renderSeriesDetail,
     syncCatalogRevision, renderBookDetail,
     renderAccountPage, renderCollectionDetail, renderCollections, renderHistory,
-    renderKoboSend, renderReadListDetail, renderReadLists,
+    renderKoboSend, renderPageFavorites, renderReadListDetail, renderReadLists,
   } = MA.shelf;
   const { renderAdmin, runAdminSubRender, renderAdminBangumi } = MA.admin;
   // </shard-imports>
@@ -1398,6 +1398,7 @@
     state.taxonomies = { loaded: false, key: '', genres: [], tags: [], publishers: [] };
     state.historyView = null;
     state.shelfView = null;
+    state.pageFavoritesView = null;
     if (typeof resetDisplayPrefs === 'function') {
       try { resetDisplayPrefs(); } catch (_) { /* ignore */ }
     }
@@ -1885,6 +1886,7 @@
     state.taxonomies = { loaded: false, key: '', genres: [], tags: [], publishers: [] };
     state.historyView = null;
     state.shelfView = null;
+    state.pageFavoritesView = null;
     if (!resetPrefsAndDom) return;
     resetDisplayPrefs();
     const appEl = document.getElementById('app');
@@ -1920,6 +1922,36 @@
     } else if (sameUserScopeChanged) {
       clearScopedAuthCaches(false);
     }
+  }
+
+  /**
+   * @param {string} p
+   * @returns {Promise<boolean>}
+   */
+  async function dispatchBooklistRoute(p) {
+    if (p === '/collections') {
+      await renderCollections();
+      return true;
+    }
+    if (p.startsWith('/collections/')) {
+      const cid = decodeURIComponent(p.slice('/collections/'.length));
+      await renderCollectionDetail(cid);
+      return true;
+    }
+    if (p === '/readlists') {
+      await renderReadLists();
+      return true;
+    }
+    if (p.startsWith('/readlists/')) {
+      const rid = decodeURIComponent(p.slice('/readlists/'.length));
+      await renderReadListDetail(rid);
+      return true;
+    }
+    if (p === '/page-favorites' || p === '/page-favorites/') {
+      await renderPageFavorites();
+      return true;
+    }
+    return false;
   }
 
   let routeSeq = 0;
@@ -2141,22 +2173,7 @@
         await renderLibraries(libID, { scrollTop, shelfAnchor });
         return;
       }
-      if (p === '/collections') {
-        await renderCollections();
-        return;
-      }
-      if (p.startsWith('/collections/')) {
-        const cid = decodeURIComponent(p.slice('/collections/'.length));
-        await renderCollectionDetail(cid);
-        return;
-      }
-      if (p === '/readlists') {
-        await renderReadLists();
-        return;
-      }
-      if (p.startsWith('/readlists/')) {
-        const rid = decodeURIComponent(p.slice('/readlists/'.length));
-        await renderReadListDetail(rid);
+      if (await dispatchBooklistRoute(p)) {
         return;
       }
       if (p === '/history') {

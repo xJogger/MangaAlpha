@@ -6230,3 +6230,224 @@ html[data-card-size="compact"] .book-poster-actions .btn {
     font-size: 12.5px;
   }
 }
+
+/* Page Favorites masonry gallery & high-res lightbox (100% CSS vars, Chrome 80+ safe) */
+.pf-masonry {
+  column-count: 5;
+  column-gap: 16px;
+}
+
+.pf-card {
+  display: inline-block;
+  width: 100%;
+  margin: 0 0 16px;
+  break-inside: avoid;
+  page-break-inside: avoid;
+  -webkit-column-break-inside: avoid;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  cursor: pointer;
+  vertical-align: top;
+  transition: border-color 0.15s, transform 0.15s, box-shadow 0.15s;
+}
+
+.pf-card:hover {
+  border-color: var(--accent-40-border);
+  transform: translateY(-2px);
+  box-shadow: var(--shadow);
+}
+
+.pf-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.pf-card-thumb {
+  position: relative;
+  width: 100%;
+  background: var(--bg-input);
+  overflow: hidden;
+}
+
+.pf-card-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.pf-offline-badge {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--warn-45-border);
+  color: var(--warn-text);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.pf-card-body {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pf-card-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pf-card-meta {
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pf-lightbox {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.pf-lightbox-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 160px;
+  padding: 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.pf-lightbox-img {
+  display: block;
+  max-width: 100%;
+  max-height: 66vh;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: var(--radius-sm);
+}
+
+@supports (max-height: 66dvh) {
+  .pf-lightbox-img {
+    max-height: 66dvh;
+  }
+}
+
+.pf-lightbox-specs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.pf-lightbox-spec {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.pf-lightbox-offline-note {
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-45-border);
+  color: var(--warn-text);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.pf-lightbox-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  width: 100%;
+}
+
+.pf-delete-btn {
+  color: var(--danger);
+  border-color: var(--danger-40);
+}
+
+.pf-delete-btn:hover:not(:disabled) {
+  background: var(--danger-soft);
+}
+
+@media (max-width: 1280px) {
+  .pf-masonry {
+    column-count: 4;
+  }
+}
+
+@media (max-width: 960px) {
+  .pf-masonry {
+    column-count: 3;
+  }
+}
+
+@media (max-width: 767px) {
+  .org-booklist-switch {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .org-booklist-tab {
+    min-width: 0;
+    padding: 4px 8px;
+    white-space: normal;
+    text-align: center;
+    line-height: 1.25;
+  }
+
+  .pf-lightbox-actions {
+    justify-content: stretch;
+  }
+
+  .pf-lightbox-actions .btn {
+    flex: 1 1 auto;
+    justify-content: center;
+    white-space: normal;
+    height: auto;
+    min-height: 34px;
+    padding: 6px 10px;
+    line-height: 1.3;
+    text-align: center;
+  }
+}
+
+@media (max-width: 640px) {
+  .pf-masonry {
+    column-count: 2;
+    column-gap: 10px;
+  }
+
+  .pf-card {
+    margin-bottom: 10px;
+  }
+
+  .pf-card-body {
+    padding: 8px 10px;
+  }
+}

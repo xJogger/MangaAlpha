@@ -475,6 +475,7 @@
           <div class="org-booklist-switch" role="tablist" aria-label="${esc(_t('书单类型切换'))}">
             <a href="/collections" data-nav role="tab" aria-selected="true" class="org-booklist-tab active" data-booklist-tab="collections">${esc(_t('收藏夹'))}</a>
             <a href="/readlists" data-nav role="tab" aria-selected="false" class="org-booklist-tab" data-booklist-tab="readlists">${esc(_t('阅读列表'))}</a>
+            <a href="/page-favorites" data-nav role="tab" aria-selected="false" class="org-booklist-tab" data-booklist-tab="page-favorites">${esc(_t('单页收藏'))}</a>
           </div>
           <div class="section-head" style="flex-wrap:wrap;gap:10px">
             <h2>${esc(_t('收藏夹（{count}）', { count: page ? page.totalElements : items.length }))}</h2>
@@ -692,6 +693,7 @@
           <div class="org-booklist-switch" role="tablist" aria-label="${esc(_t('书单类型切换'))}">
             <a href="/collections" data-nav role="tab" aria-selected="false" class="org-booklist-tab" data-booklist-tab="collections">${esc(_t('收藏夹'))}</a>
             <a href="/readlists" data-nav role="tab" aria-selected="true" class="org-booklist-tab active" data-booklist-tab="readlists">${esc(_t('阅读列表'))}</a>
+            <a href="/page-favorites" data-nav role="tab" aria-selected="false" class="org-booklist-tab" data-booklist-tab="page-favorites">${esc(_t('单页收藏'))}</a>
           </div>
           <div class="section-head" style="flex-wrap:wrap;gap:10px">
             <h2>${esc(_t('阅读列表（{count}）', { count: page ? page.totalElements : items.length }))}</h2>

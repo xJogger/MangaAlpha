@@ -29,6 +29,18 @@ export const READER_HOST_EN_DICT: Record<string, string> = {
     '跨设备进度提示': 'Cross-device progress notice',
     '其他设备已读到第 {page} 页': 'Other device reached page {page}',
 
+    // Page Favorites Toolbar Control
+    '收藏本页': 'Favorite Page',
+    '取消收藏本页': 'Remove Page Favorite',
+    '收藏当前双页': 'Favorite Spread Pages',
+    '☆ 收藏左页（第 {page} 页）': '☆ Favorite Left Page (Page {page})',
+    '★ 取消左页收藏（第 {page} 页）': '★ Unfavorite Left Page (Page {page})',
+    '☆ 收藏右页（第 {page} 页）': '☆ Favorite Right Page (Page {page})',
+    '★ 取消右页收藏（第 {page} 页）': '★ Unfavorite Right Page (Page {page})',
+    '已收藏第 {page} 页': 'Favorited page {page}',
+    '已取消第 {page} 页收藏': 'Removed page {page} favorite',
+    '单页收藏操作失败': 'Failed to update page favorite',
+
     // Reader entry, legacy route & encrypted archive unlock (KomgaReaderApp)
     '无法打开阅读器': 'Unable to Open Reader',
     '旧版阅读链接已失效': 'Legacy Reader Link Expired',

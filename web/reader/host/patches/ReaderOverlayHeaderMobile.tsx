@@ -32,6 +32,7 @@ import {
 import { defaultPromiseErrorHandler } from '@/lib/DefaultPromiseErrorHandler.ts';
 import { ShareGuard } from '@/base/components/guard/ShareGuard.tsx';
 import { KomgaHostBridge } from '@/host/KomgaHostBridge.ts';
+import { ReaderPageFavoriteControl } from '@/host/ReaderPageFavoriteControl.tsx';
 import { getSeriesLinkHref, handleSeriesExitClick } from '@/host/patches/ReaderRoutingAndThemePatch.ts';
 
 const DEFAULT_MANGA = { ...FALLBACK_MANGA, title: '' };
@@ -87,6 +88,7 @@ const BaseReaderOverlayHeaderMobile = ({ isVisible, ref }: MobileHeaderProps & {
                         <LoadingPlaceholder />
                     )}
                 </Stack>
+                <ReaderPageFavoriteControl variant="mobile" />
                 <IconButton {...bindTrigger(popupState)} color="inherit">
                     <MoreVertIcon />
                 </IconButton>
