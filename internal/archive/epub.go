@@ -975,7 +975,7 @@ func readFullAt(r io.ReaderAt, p []byte, off int64) error {
 		return nil
 	}
 	n, err := r.ReadAt(p, off)
-	if n == len(p) {
+	if n == len(p) && (err == nil || errors.Is(err, io.EOF)) {
 		return nil
 	}
 	if err != nil {
@@ -1021,8 +1021,11 @@ func loadEPUBDirectory(key comicInfoKey, source io.ReaderAt, size int64) (epubDi
 		if z64OffU <= uint64(size) && size-int64(z64OffU) >= 56 {
 			z64Off := int64(z64OffU)
 			var z64 [56]byte
-			if err := readFullAt(bufReader, z64[:], z64Off); err == nil &&
-				binary.LittleEndian.Uint32(z64[0:4]) == 0x06064b50 {
+			if err := readFullAt(bufReader, z64[:], z64Off); err != nil {
+				if isTransportOrContextError(err) {
+					return epubDirectory{}, err
+				}
+			} else if binary.LittleEndian.Uint32(z64[0:4]) == 0x06064b50 {
 				cdRecords = binary.LittleEndian.Uint64(z64[32:40])
 				cdSize = binary.LittleEndian.Uint64(z64[40:48])
 				cdOffset = binary.LittleEndian.Uint64(z64[48:56])

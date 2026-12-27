@@ -108,20 +108,25 @@ func (r *comicInfoZIPReader) dataOffset(file *zip.File, source io.ReaderAt) (int
 		return offset, nil
 	}
 
+	tracker := &trackingReaderAt{base: source}
 	r.fallbackMu.Lock()
-	r.ReaderAt = source
+	r.ReaderAt = tracker
 	offset, err := file.DataOffset()
 	r.ReaderAt = nil
 	r.fallbackMu.Unlock()
-	if err == nil {
-		r.mu.Lock()
-		if r.offsets == nil {
-			r.offsets = make(map[*zip.File]int64)
+	if err != nil {
+		if tErr := tracker.transportErr(); tErr != nil {
+			return 0, tErr
 		}
-		r.offsets[file] = offset
-		r.mu.Unlock()
+		return 0, err
 	}
-	return offset, err
+	r.mu.Lock()
+	if r.offsets == nil {
+		r.offsets = make(map[*zip.File]int64)
+	}
+	r.offsets[file] = offset
+	r.mu.Unlock()
+	return offset, nil
 }
 
 type comicInfoHintKey struct{}
@@ -493,7 +498,7 @@ func (z *ZIPService) readComicInfo(ctx context.Context, book database.Book, hint
 		return nil, ErrInvalidZIP
 	}
 	compressed := make([]byte, int(entry.CompressedSize64))
-	if _, err := readerAt.ReadAt(compressed, offset); err != nil {
+	if err := readFullAt(readerAt, compressed, offset); err != nil {
 		return nil, err
 	}
 	if !encrypted {

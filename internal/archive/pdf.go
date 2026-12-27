@@ -168,6 +168,9 @@ func (s *pdfService) buildIndex(reader *pdfReader) ([]PageEntry, error) {
 		return nil, reader.err
 	}
 	if err != nil {
+		if isTransportOrContextError(err) || errors.Is(err, ErrPageTooLarge) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("%w: page tree: %w", ErrInvalidPDF, err)
 	}
 	if len(entries) == 0 {
@@ -234,6 +237,10 @@ func (s *pdfService) readPage(ctx context.Context, book database.Book, number in
 		if reader.err != nil && !errors.Is(reader.err, ErrPageTooLarge) {
 			recordPDFDiagnosticError(ctx, book.ID, "page_read", "extract_pdf", number, openStart, reader.err)
 			return PageData{}, reader.err
+		}
+		if isTransportOrContextError(err) {
+			recordPDFDiagnosticError(ctx, book.ID, "page_read", "extract_pdf", number, openStart, err)
+			return PageData{}, err
 		}
 		if errors.Is(err, ErrInvalidPDF) {
 			recordPDFDiagnosticError(ctx, book.ID, "page_read", "extract_pdf", number, openStart, err)

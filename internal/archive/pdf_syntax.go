@@ -57,7 +57,13 @@ func (r *pdfReader) ReadAt(p []byte, off int64) (int, error) {
 		if err == nil {
 			err = io.ErrUnexpectedEOF
 		}
-		r.err = err
+		if r.err == nil {
+			r.err = err
+		}
+	} else if err != nil && !errors.Is(err, io.EOF) {
+		if r.err == nil {
+			r.err = err
+		}
 	}
 	return n, err
 }

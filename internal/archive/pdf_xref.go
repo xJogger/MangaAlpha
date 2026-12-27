@@ -2,6 +2,7 @@ package archive
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -41,6 +42,12 @@ func openPDF(reader *pdfReader) (*pdfDocument, error) {
 		loading: make(map[pdfRef]bool), objectStreams: make(map[int]pdfObjectStream),
 	}
 	if err := doc.readXrefs(); err != nil {
+		if reader.err != nil && (isTransportOrContextError(reader.err) || errors.Is(reader.err, ErrPageTooLarge)) {
+			return nil, reader.err
+		}
+		if isTransportOrContextError(err) || errors.Is(err, ErrPageTooLarge) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("%w: cross-reference: %w", ErrInvalidPDF, err)
 	}
 	return doc, nil

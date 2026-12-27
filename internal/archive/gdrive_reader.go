@@ -86,6 +86,9 @@ func (r *GDriveReaderAt) ReadAt(p []byte, off int64) (int, error) {
 			func(ctx context.Context) ([]byte, error) { return r.fetchBlock(ctx, blockIndex) },
 		)
 		if err != nil {
+			if !isTransportOrContextError(err) {
+				err = wrapRemoteIOError(err)
+			}
 			return written, err
 		}
 		if blockOffset >= int64(len(block)) {

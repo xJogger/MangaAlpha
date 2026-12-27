@@ -2,6 +2,7 @@ package archive
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 
@@ -57,12 +58,19 @@ func (r *pdfRangeReader) ReadAt(p []byte, off int64) (int, error) {
 				if n > r.remaining {
 					return written, ErrPageTooLarge
 				}
-				r.remaining -= n
 				r.blocks[1].data = nil
 				data := make([]byte, n)
-				if _, err := r.ReaderAtCloser.ReadAt(data, start); err != nil {
+				readN, err := r.ReaderAtCloser.ReadAt(data, start)
+				if readN != int(n) {
+					if err == nil || errors.Is(err, io.EOF) {
+						err = io.ErrUnexpectedEOF
+					}
 					return written, err
 				}
+				if err != nil && !errors.Is(err, io.EOF) {
+					return written, err
+				}
+				r.remaining -= n
 				r.blocks[1] = pdfRangeBlock{start: start, data: data}
 			}
 			r.blocks[0], r.blocks[1] = r.blocks[1], r.blocks[0]

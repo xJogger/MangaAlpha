@@ -134,8 +134,14 @@ func loadZIPDirectory(key comicInfoKey, source io.ReaderAt, size int64) (zipDire
 				if z64OffU <= uint64(size) && size-int64(z64OffU) >= 56 {
 					z64Off := int64(z64OffU)
 					var z64 [56]byte
-					if err := readFullAt(bufReader, z64[:], z64Off); err == nil &&
-						binary.LittleEndian.Uint32(z64[0:4]) == 0x06064b50 {
+					if err := readFullAt(bufReader, z64[:], z64Off); err != nil {
+						if isTransportOrContextError(err) {
+							return zipDirectory{}, err
+						}
+						if tErr := tracker.transportErr(); tErr != nil {
+							return zipDirectory{}, tErr
+						}
+					} else if binary.LittleEndian.Uint32(z64[0:4]) == 0x06064b50 {
 						cdRecords = binary.LittleEndian.Uint64(z64[32:40])
 						cdSize = binary.LittleEndian.Uint64(z64[40:48])
 						cdOffset = binary.LittleEndian.Uint64(z64[48:56])
@@ -577,7 +583,7 @@ func (z *ZIPService) readZIPEntry(ctx context.Context, book database.Book, entry
 	}
 	compressed := make([]byte, int(entry.CompressedSize))
 	reportLoadBytes(ctx, 0, int64(entry.CompressedSize))
-	if _, err := readerAt.ReadAt(compressed, offset); err != nil {
+	if err := readFullAt(readerAt, compressed, offset); err != nil {
 		return nil, err
 	}
 	reportLoadStage(ctx, "decompressing", "正在解压页面图像…")
