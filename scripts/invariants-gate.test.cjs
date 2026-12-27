@@ -4694,6 +4694,37 @@ function extractCssRuleBodies(strippedCss, exactSelector) {
   return bodies;
 }
 
+function extractTopLevelCssRuleBodies(strippedCss, exactSelector) {
+  const norm = (s) => s.replace(/\s+/g, ' ').trim();
+  const target = norm(exactSelector);
+  const bodies = [];
+  let cursor = 0;
+  while (cursor < strippedCss.length) {
+    while (cursor < strippedCss.length && /\s/.test(strippedCss[cursor])) {
+      cursor += 1;
+    }
+    if (cursor >= strippedCss.length) break;
+    const nextBrace = strippedCss.indexOf('{', cursor);
+    const nextSemi = strippedCss.indexOf(';', cursor);
+    if (nextSemi >= 0 && (nextBrace < 0 || nextSemi < nextBrace)) {
+      cursor = nextSemi + 1;
+      continue;
+    }
+    if (nextBrace < 0) break;
+    const header = strippedCss.slice(cursor, nextBrace).trim();
+    const block = extractBalancedBlockFrom(strippedCss, nextBrace);
+    assert.ok(block, `unbalanced top-level CSS block for ${header.slice(0, 60)}`);
+    if (!header.startsWith('@')) {
+      const selectors = header.split(',').map(norm);
+      if (selectors.includes(target)) {
+        bodies.push(block.slice(1, -1));
+      }
+    }
+    cursor = nextBrace + block.length;
+  }
+  return bodies;
+}
+
 function computeCssSelectorSpecificity(sel) {
   let ids = 0;
   let classesAttrsPseudos = 0;
@@ -4910,7 +4941,19 @@ test('invariant: §6.1 app.css consolidated layout, responsive breakpoints, cove
   }
 
   // 7. Mobile bottom 5-Tab bar offset, keyboard collapse & bottom surface clearance.
-  assert.match(stripped, /--mobile-tabbar-offset:\s*0px;/);
+  const topLevelRootBodies = extractTopLevelCssRuleBodies(stripped, ':root');
+  assert.ok(topLevelRootBodies.length > 0, 'app.css must define a top-level :root rule block');
+  const topLevelRootJoined = topLevelRootBodies.join('\n');
+  assert.match(
+    topLevelRootJoined,
+    /(?:^|[;\s])--mobile-tabbar-h:\s*\d+px\s*;/,
+    'top-level :root must define default --mobile-tabbar-h token',
+  );
+  assert.match(
+    topLevelRootJoined,
+    /(?:^|[;\s])--mobile-tabbar-offset:\s*0px\s*;/,
+    'top-level :root must define default --mobile-tabbar-offset: 0px; (must not false-pass via html.kb-typing)',
+  );
   assert.match(stripped, /\.mobile-tabbar\s*\{\s*display:\s*none;\s*\}/);
   assert.match(stripped, /\.mobile-search-btn\s*\{\s*display:\s*none;\s*\}/);
   const media767Blocks = extractCssAtRuleBlocks(stripped, '@media (max-width: 767px)');
