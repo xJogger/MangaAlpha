@@ -866,6 +866,325 @@ class ReaderProgressTest {
         }
     }
 
+    @Test
+    fun replayAccountQueueDropsStaleEntriesFromSyncedAndClearsUnconfirmedDraft() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val offlineFlag = AtomicBoolean(true)
+        val staleBooks = setOf("book-stale-only", "book-stale-mixed")
+        val okServerUpdatedAt = "2026-12-27T08:30:00.250Z"
+        val replayServer = LocalTestHttpServer { req ->
+            when {
+                req.path == "/api/v1/users/me" -> LocalTestHttpServer.Response(200, "OK")
+                    .setHeader("Content-Type", "application/json")
+                    .body("""{"id":"user-stale-replay","roles":["USER"]}""")
+                req.method == "PATCH" && req.path.endsWith("/read-progress") -> {
+                    if (offlineFlag.get()) {
+                        return@LocalTestHttpServer LocalTestHttpServer.Response(503, "Service Unavailable")
+                            .body("""{"error":"OFFLINE"}""")
+                    }
+                    val bookId = req.path.removePrefix("/api/v1/books/").removeSuffix("/read-progress")
+                    val resp = LocalTestHttpServer.Response(204, "No Content")
+                    if (bookId in staleBooks) {
+                        resp.setHeader(ReaderApi.PROGRESS_STALE_HEADER, "1")
+                    } else {
+                        resp.setHeader(ReaderApi.PROGRESS_UPDATED_AT_HEADER, okServerUpdatedAt)
+                    }
+                    resp
+                }
+                else -> LocalTestHttpServer.Response(404, "Not Found")
+            }
+        }
+        try {
+            val replayOrigin = ServerOrigin.parse(replayServer.url())
+            setSession(replayOrigin, "stale-replay-${UUID.randomUUID()}")
+            val session = ReaderPreferences.Session(replayOrigin, false)
+            val originKey = progressOriginKey(replayOrigin, false)
+            val store = SharedPreferencesProgressQueueStore.forContext(app)
+            val api = ReaderApi(session).apply { identify() }
+            // Simulate a fast device clock (09:00Z) ahead of remote progress (08:15Z).
+            val fastClockMs = checkNotNull(ProgressInstant.parseRfc3339("2026-12-27T09:00:00.000Z")).epochMillis
+            val remoteTs = checkNotNull(ProgressInstant.parseRfc3339("2026-12-27T08:15:00.000Z"))
+            val progress = ReaderProgress(api, incognito = false, queueStore = store, nowMillis = { fastClockMs })
+
+            // Case 1: Stale-only offline entry via replayIfPending -> dequeued, callback NOT invoked, draft cleared.
+            val staleOnlyBook = ReaderBook("book-stale-only", "series-stale", "Stale Only", "1", 1)
+            progress.viewed(staleOnlyBook, page = 5, total = 30)
+            awaitJob(progress.flush())
+            assertTrue(store.hasPending(originKey, "user-stale-replay"))
+            assertNotNull(store.loadLocalSnapshot(originKey, "user-stale-replay", staleOnlyBook.id))
+
+            offlineFlag.set(false)
+            val callbackCalls = AtomicInteger(0)
+            val job = ReaderProgressReplayer.replayIfPending(
+                store = store,
+                session = session,
+                userId = "user-stale-replay",
+                deviceId = "dev-1",
+                callback = ReaderProgressReplayer.SyncCallback { _, _ -> callbackCalls.incrementAndGet() },
+            )
+            awaitJob(job)
+            assertFalse("Stale entry must be dequeued so it never replays infinitely", store.hasPending(originKey, "user-stale-replay"))
+            assertEquals("Stale-only replay must not fire shelf SyncCallback", 0, callbackCalls.get())
+            assertNull(
+                "Unconfirmed local draft must be cleared after stale rejection",
+                store.loadLocalSnapshot(originKey, "user-stale-replay", staleOnlyBook.id),
+            )
+            val readerAfterReplay = ReaderProgress(api, incognito = false, queueStore = store, nowMillis = { fastClockMs })
+            assertEquals(
+                "Reopen after stale draft cleanup must fall back to server resume page",
+                22,
+                readerAfterReplay.resolveLocalOpenPage(staleOnlyBook.id, requestedPage = 0, fallbackResumePage = 22, totalPages = 30),
+            )
+            assertNotNull(
+                "Clearing fast-clock rejected draft must allow conflict detection against earlier server timestamp",
+                evaluateRemoteProgressConflict(
+                    bookId = staleOnlyBook.id,
+                    currentPage = 5,
+                    totalPages = 30,
+                    localUpdatedAt = readerAfterReplay.localSnapshot(staleOnlyBook.id)?.updatedAt,
+                    remote = RemoteReadProgress(22, completed = false, updatedAt = remoteTs, rawUpdatedAt = "2026-12-27T08:15:00.000Z"),
+                ),
+            )
+
+            // Case 2: Mixed batch [stale, accepted] via replayAccountQueue -> both dequeued, only accepted in synced.
+            offlineFlag.set(true)
+            val staleMixedBook = ReaderBook("book-stale-mixed", "series-stale", "Stale Mixed", "2", 1)
+            val okBook = ReaderBook("book-ok-mixed", "series-stale", "OK Mixed", "3", 1)
+            val offlineProgress = ReaderProgress(api, incognito = false, queueStore = store, nowMillis = { fastClockMs })
+            offlineProgress.viewed(staleMixedBook, page = 4, total = 30)
+            offlineProgress.viewed(okBook, page = 11, total = 30)
+            awaitJob(offlineProgress.flush())
+            assertTrue(store.hasPending(originKey, "user-stale-replay"))
+
+            offlineFlag.set(false)
+            val synced = ReaderProgressReplayer.replayAccountQueue(store, session, "user-stale-replay", "dev-1")
+            assertFalse("Both stale and accepted entries must be dequeued", store.hasPending(originKey, "user-stale-replay"))
+            assertEquals(listOf(okBook.id), synced.map { it.bookId })
+            assertNull(store.loadLocalSnapshot(originKey, "user-stale-replay", staleMixedBook.id))
+            val okSnap = checkNotNull(store.loadLocalSnapshot(originKey, "user-stale-replay", okBook.id))
+            assertEquals(11, okSnap.page)
+            assertEquals(okServerUpdatedAt, okSnap.serverBaselineUpdatedAt)
+        } finally {
+            replayServer.close()
+        }
+    }
+
+    @Test
+    fun replayAccountQueueAcceptedWriteAdvancesPersistedBaselineAndMonotonicClock() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val offlineFlag = AtomicBoolean(true)
+        val serverUpdatedAt = "2026-12-27T08:45:00.500Z"
+        val serverInstant = checkNotNull(ProgressInstant.parseRfc3339(serverUpdatedAt))
+        val recordedPatches = CopyOnWriteArrayList<RecordedPatch>()
+        val replayServer = LocalTestHttpServer { req ->
+            when {
+                req.path == "/api/v1/users/me" -> LocalTestHttpServer.Response(200, "OK")
+                    .setHeader("Content-Type", "application/json")
+                    .body("""{"id":"user-ok-replay","roles":["USER"]}""")
+                req.method == "PATCH" && req.path.endsWith("/read-progress") -> {
+                    if (offlineFlag.get()) {
+                        return@LocalTestHttpServer LocalTestHttpServer.Response(503, "Service Unavailable")
+                            .body("""{"error":"OFFLINE"}""")
+                    }
+                    val bookId = req.path.removePrefix("/api/v1/books/").removeSuffix("/read-progress")
+                    val payload = JSONObject(String(req.body, Charsets.UTF_8))
+                    recordedPatches += RecordedPatch(
+                        bookId = bookId,
+                        userId = req.header("X-FK115-User-Id"),
+                        orderHeader = req.header(ReaderApi.PROGRESS_ORDER_HEADER),
+                        clientUpdatedAt = req.header(ReaderApi.PROGRESS_CLIENT_UPDATED_AT_HEADER),
+                        baselineUpdatedAt = req.header(ReaderApi.PROGRESS_BASELINE_UPDATED_AT_HEADER),
+                        page = payload.getInt("page"),
+                        completed = payload.getBoolean("completed"),
+                    )
+                    LocalTestHttpServer.Response(204, "No Content")
+                        .setHeader(ReaderApi.PROGRESS_UPDATED_AT_HEADER, serverUpdatedAt)
+                }
+                else -> LocalTestHttpServer.Response(404, "Not Found")
+            }
+        }
+        try {
+            val replayOrigin = ServerOrigin.parse(replayServer.url())
+            setSession(replayOrigin, "ok-replay-${UUID.randomUUID()}")
+            val session = ReaderPreferences.Session(replayOrigin, false)
+            val originKey = progressOriginKey(replayOrigin, false)
+            val store = SharedPreferencesProgressQueueStore.forContext(app)
+            val api = ReaderApi(session).apply { identify() }
+            // Device clock lags behind server clock (08:00Z < 08:45:00.500Z).
+            val slowClockMs = checkNotNull(ProgressInstant.parseRfc3339("2026-12-27T08:00:00.000Z")).epochMillis
+            val offlineProgress = ReaderProgress(api, incognito = false, queueStore = store, nowMillis = { slowClockMs })
+            val book = ReaderBook("book-ok-replay", "series-ok", "OK Replay", "1", 1)
+
+            offlineProgress.viewed(book, page = 14, total = 40)
+            awaitJob(offlineProgress.flush())
+            assertTrue(store.hasPending(originKey, "user-ok-replay"))
+            assertNull(store.loadLocalSnapshot(originKey, "user-ok-replay", book.id)?.serverBaselineUpdatedAt)
+            assertTrue(checkNotNull(store.lastClockInstant(originKey, "user-ok-replay")) < serverInstant)
+
+            offlineFlag.set(false)
+            val synced = ReaderProgressReplayer.replayAccountQueue(store, session, "user-ok-replay", "dev-1")
+            assertEquals(listOf(book.id), synced.map { it.bookId })
+            assertFalse(store.hasPending(originKey, "user-ok-replay"))
+
+            val updatedSnap = checkNotNull(store.loadLocalSnapshot(originKey, "user-ok-replay", book.id))
+            assertEquals(14, updatedSnap.page)
+            assertEquals(
+                "Accepted replay must persist serverBaselineUpdatedAt on LocalProgressSnapshot",
+                serverUpdatedAt,
+                updatedSnap.serverBaselineUpdatedAt,
+            )
+            val persistedClock = checkNotNull(store.lastClockInstant(originKey, "user-ok-replay"))
+            assertTrue(
+                "Accepted replay must advance persisted monotonic clock via noteClockInstant",
+                persistedClock >= serverInstant,
+            )
+
+            // Subsequent foreground write on a new ReaderProgress instance inherits both baseline and clock.
+            val nextProgress = ReaderProgress(api, incognito = false, queueStore = store, nowMillis = { slowClockMs })
+            nextProgress.viewed(book, page = 15, total = 40)
+            awaitJob(nextProgress.flush())
+            assertEquals(2, recordedPatches.size)
+            assertEquals(serverUpdatedAt, recordedPatches[1].baselineUpdatedAt)
+            val nextClientTs = checkNotNull(ProgressInstant.parseRfc3339(recordedPatches[1].clientUpdatedAt))
+            assertTrue("Follow-up write after replay must advance strictly past server timestamp", nextClientTs > serverInstant)
+        } finally {
+            replayServer.close()
+        }
+    }
+
+    @Test
+    fun flushStaleAckDoesNotPolluteSavedOrLeaveUnconfirmedFastClockDraftWhileAcceptedPersists() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val staleNext = AtomicBoolean(false)
+        val serverUpdatedHeader = AtomicReference<String?>(null)
+        val flushServer = LocalTestHttpServer { req ->
+            when {
+                req.path == "/api/v1/users/me" -> LocalTestHttpServer.Response(200, "OK")
+                    .setHeader("Content-Type", "application/json")
+                    .body("""{"id":"user-flush-ack","roles":["USER"]}""")
+                req.method == "PATCH" && req.path.endsWith("/read-progress") -> {
+                    val resp = LocalTestHttpServer.Response(204, "No Content")
+                    if (staleNext.get()) {
+                        resp.setHeader(ReaderApi.PROGRESS_STALE_HEADER, "1")
+                    } else {
+                        serverUpdatedHeader.get()?.let { resp.setHeader(ReaderApi.PROGRESS_UPDATED_AT_HEADER, it) }
+                    }
+                    resp
+                }
+                else -> LocalTestHttpServer.Response(404, "Not Found")
+            }
+        }
+        try {
+            val flushOrigin = ServerOrigin.parse(flushServer.url())
+            setSession(flushOrigin, "flush-ack-${UUID.randomUUID()}")
+            val session = ReaderPreferences.Session(flushOrigin, false)
+            val store = SharedPreferencesProgressQueueStore.forContext(app)
+            val api = ReaderApi(session).apply { identify() }
+            var wallMs = checkNotNull(ProgressInstant.parseRfc3339("2026-12-27T09:00:00.000Z")).epochMillis
+            val remoteTs = checkNotNull(ProgressInstant.parseRfc3339("2026-12-27T08:15:00.000Z"))
+            val progress = ReaderProgress(api, incognito = false, queueStore = store, nowMillis = { wallMs })
+
+            // Case 1: Fresh book with fast local clock rejected as stale -> saved stays clean, unconfirmed draft removed.
+            val freshStaleBook = ReaderBook("book-flush-stale", "series-flush", "Fresh Stale", "1", 1)
+            staleNext.set(true)
+            progress.viewed(freshStaleBook, page = 6, total = 30)
+            awaitJob(progress.flush())
+            assertFalse("Stale flush must dequeue pending write", progress.hasPending)
+            assertTrue(
+                "Stale flush must NOT write rejected position into saved/changed",
+                progress.changed.none { it.book.id == freshStaleBook.id },
+            )
+            assertNull(
+                "Stale flush must remove unconfirmed fast-clock LocalProgressSnapshot draft",
+                progress.localSnapshot(freshStaleBook.id),
+            )
+            assertEquals(
+                24,
+                progress.resolveLocalOpenPage(freshStaleBook.id, requestedPage = 0, fallbackResumePage = 24, totalPages = 30),
+            )
+            assertNotNull(
+                "Removing rejected fast-clock draft must allow remote conflict banner to trigger",
+                evaluateRemoteProgressConflict(
+                    bookId = freshStaleBook.id,
+                    currentPage = 6,
+                    totalPages = 30,
+                    localUpdatedAt = progress.localSnapshot(freshStaleBook.id)?.updatedAt,
+                    remote = RemoteReadProgress(24, completed = false, updatedAt = remoteTs, rawUpdatedAt = "2026-12-27T08:15:00.000Z"),
+                ),
+            )
+
+            // Case 2: Previously confirmed book followed by stale fast-clock turn -> reverts to prior confirmed snapshot.
+            val rollbackBook = ReaderBook("book-flush-rollback", "series-flush", "Rollback", "2", 1)
+            val t1 = "2026-12-27T08:01:00.100Z"
+            staleNext.set(false)
+            serverUpdatedHeader.set(t1)
+            progress.viewed(rollbackBook, page = 4, total = 30)
+            awaitJob(progress.flush())
+            assertEquals(4, progress.changed.single { it.book.id == rollbackBook.id }.page)
+            assertEquals(t1, progress.localSnapshot(rollbackBook.id)?.serverBaselineUpdatedAt)
+
+            wallMs = checkNotNull(ProgressInstant.parseRfc3339("2026-12-27T09:10:00.000Z")).epochMillis
+            staleNext.set(true)
+            progress.viewed(rollbackBook, page = 8, total = 30)
+            awaitJob(progress.flush())
+            assertFalse(progress.hasPending)
+            assertEquals(
+                "Stale follow-up flush must NOT overwrite previously confirmed saved page",
+                4,
+                progress.changed.single { it.book.id == rollbackBook.id }.page,
+            )
+            val revertedSnap = checkNotNull(progress.localSnapshot(rollbackBook.id))
+            assertEquals("Stale draft page 8 must be rolled back to confirmed page 4", 4, revertedSnap.page)
+            assertEquals(t1, revertedSnap.serverBaselineUpdatedAt)
+            assertNotNull(
+                "Rolled-back confirmed server timestamp must not suppress conflict banner for newer remote",
+                evaluateRemoteProgressConflict(
+                    bookId = rollbackBook.id,
+                    currentPage = 4,
+                    totalPages = 30,
+                    localUpdatedAt = revertedSnap.updatedAt,
+                    remote = RemoteReadProgress(24, completed = false, updatedAt = remoteTs, rawUpdatedAt = "2026-12-27T08:15:00.000Z"),
+                ),
+            )
+
+            // Case 3: Accepted flush persists saved entry, baseline, and local snapshot normally.
+            val okBook = ReaderBook("book-flush-ok", "series-flush", "Accepted", "3", 1)
+            val t2 = "2026-12-27T08:50:00.100Z"
+            staleNext.set(false)
+            serverUpdatedHeader.set(t2)
+            progress.viewed(okBook, page = 12, total = 30)
+            awaitJob(progress.flush())
+            assertFalse(progress.hasPending)
+            assertEquals(12, progress.changed.single { it.book.id == okBook.id }.page)
+            val okSnap = checkNotNull(progress.localSnapshot(okBook.id))
+            assertEquals(12, okSnap.page)
+            assertEquals(t2, okSnap.serverBaselineUpdatedAt)
+
+            // Case 4: Unconfirmed offline draft seeded at open and later rejected on replayPersisted()
+            // must also clear seeded saved[bookId] and work identically with MemoryProgressQueueStore.
+            val memStore = MemoryProgressQueueStore()
+            val seededBook = ReaderBook("book-seeded-stale", "series-flush", "Seeded Stale", "4", 1)
+            val memProgress = ReaderProgress(api, incognito = false, queueStore = memStore, nowMillis = { wallMs })
+            staleNext.set(true)
+            memProgress.viewed(seededBook, page = 7, total = 30)
+            val seededSnap = checkNotNull(memProgress.localSnapshot(seededBook.id))
+            val reopenedProgress = ReaderProgress(api, incognito = false, queueStore = memStore, nowMillis = { wallMs })
+            reopenedProgress.seedOpenedPosition(seededBook, page = 7, total = 30, pageFinished = true, snapshot = seededSnap)
+            awaitJob(reopenedProgress.replayPersisted(force = true))
+            assertFalse(reopenedProgress.hasPending)
+            assertTrue(
+                "Stale replayPersisted must clear unconfirmed seeded saved entry",
+                reopenedProgress.changed.none { it.book.id == seededBook.id },
+            )
+            assertNull(
+                "MemoryProgressQueueStore must clear unconfirmed draft on stale ack",
+                reopenedProgress.localSnapshot(seededBook.id),
+            )
+        } finally {
+            flushServer.close()
+        }
+    }
+
     private fun waitUntilMain(predicate: () -> Boolean) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
         val looper = shadowOf(Looper.getMainLooper())

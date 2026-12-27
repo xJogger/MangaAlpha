@@ -205,6 +205,7 @@ internal data class LocalProgressSnapshot(
     val completed: Boolean,
     val updatedAt: ProgressInstant,
     val serverBaselineUpdatedAt: String? = null,
+    val confirmed: Boolean = false,
 ) {
     val resumePage: Int get() = if (completed) 1 else page.coerceAtLeast(1)
 }
@@ -300,6 +301,19 @@ internal interface ProgressQueueStore {
     fun load(originKey: String, userId: String): List<PersistedProgressEntry>
     fun hasPending(originKey: String, userId: String): Boolean
     fun saveLocalSnapshot(originKey: String, userId: String, snapshot: LocalProgressSnapshot)
+    fun confirmLocalSnapshot(
+        originKey: String,
+        userId: String,
+        snapshot: LocalProgressSnapshot,
+        writeUpdatedAt: ProgressInstant,
+        fallbackBaselineUpdatedAt: String? = null,
+    )
+    fun discardUnconfirmedLocalSnapshot(
+        originKey: String,
+        userId: String,
+        bookId: String,
+        maxUpdatedAt: ProgressInstant,
+    ): LocalProgressSnapshot?
     fun loadLocalSnapshot(originKey: String, userId: String, bookId: String): LocalProgressSnapshot?
     fun lastClockInstant(originKey: String, userId: String): ProgressInstant?
     fun noteClockInstant(originKey: String, userId: String, instant: ProgressInstant)
@@ -308,20 +322,189 @@ internal interface ProgressQueueStore {
 internal fun progressOriginKey(origin: ServerOrigin, local: Boolean): String =
     if (local) "local" else origin.url
 
-internal class MemoryProgressQueueStore : ProgressQueueStore {
-    private data class Bucket(
-        val writerId: String = generateWriterId(),
-        var nextSequence: Long = 1L,
-        var lastClock: ProgressInstant? = null,
-        val entries: LinkedHashMap<String, PersistedProgressEntry> = linkedMapOf(),
-        val snapshots: LinkedHashMap<String, LocalProgressSnapshot> = linkedMapOf(),
-    )
+internal data class ProgressWriteAckOutcome(
+    val accepted: Boolean,
+    val serverBaselineUpdatedAt: String? = null,
+    val serverInstant: ProgressInstant? = null,
+    val restoredConfirmedSnapshot: LocalProgressSnapshot? = null,
+)
 
+// Shared §3.7 write-acknowledgement state transition for foreground flush() and offline replayAccountQueue().
+internal fun applyWriteAck(
+    store: ProgressQueueStore,
+    originKey: String,
+    userId: String,
+    bookId: String,
+    seriesId: String,
+    page: Int,
+    total: Int,
+    completed: Boolean,
+    writerId: String,
+    sequence: Long,
+    writeUpdatedAt: ProgressInstant,
+    writeBaselineUpdatedAt: String?,
+    ack: ProgressWriteAck,
+): ProgressWriteAckOutcome {
+    // Always dequeue the exact matched entry, including on stale rejection so CAS-rejected writes never loop.
+    store.removeIfMatching(originKey, userId, bookId, writerId, sequence)
+    if (ack.stale) {
+        val restored = store.discardUnconfirmedLocalSnapshot(
+            originKey = originKey,
+            userId = userId,
+            bookId = bookId,
+            maxUpdatedAt = writeUpdatedAt,
+        )
+        return ProgressWriteAckOutcome(
+            accepted = false,
+            restoredConfirmedSnapshot = restored,
+        )
+    }
+    val normalizedServerUpdatedAt = ack.serverUpdatedAt?.trim()?.takeIf { it.isNotEmpty() }
+    val parsedServerTs = ProgressInstant.parseRfc3339(normalizedServerUpdatedAt)
+    if (parsedServerTs != null) {
+        store.noteClockInstant(originKey, userId, parsedServerTs)
+    }
+    val confirmedSnap = LocalProgressSnapshot(
+        bookId = bookId,
+        seriesId = seriesId,
+        page = page,
+        total = total,
+        completed = completed,
+        updatedAt = parsedServerTs ?: writeUpdatedAt,
+        serverBaselineUpdatedAt = normalizedServerUpdatedAt,
+        confirmed = true,
+    )
+    store.confirmLocalSnapshot(
+        originKey = originKey,
+        userId = userId,
+        snapshot = confirmedSnap,
+        writeUpdatedAt = writeUpdatedAt,
+        fallbackBaselineUpdatedAt = writeBaselineUpdatedAt,
+    )
+    return ProgressWriteAckOutcome(
+        accepted = true,
+        serverBaselineUpdatedAt = normalizedServerUpdatedAt,
+        serverInstant = parsedServerTs,
+        restoredConfirmedSnapshot = confirmedSnap,
+    )
+}
+
+private class ProgressBucketState(
+    val writerId: String = generateWriterId(),
+    var nextSequence: Long = 1L,
+    var lastClock: ProgressInstant? = null,
+    val entries: LinkedHashMap<String, PersistedProgressEntry> = linkedMapOf(),
+    val snapshots: LinkedHashMap<String, LocalProgressSnapshot> = linkedMapOf(),
+    val rollbackSnapshots: LinkedHashMap<String, LocalProgressSnapshot> = linkedMapOf(),
+) {
+    fun noteClock(instant: ProgressInstant): Boolean {
+        val existing = lastClock
+        if (existing == null || instant > existing) {
+            lastClock = instant
+            return true
+        }
+        return false
+    }
+
+    fun saveSnapshot(snapshot: LocalProgressSnapshot) {
+        noteClock(snapshot.updatedAt)
+        val existing = snapshots[snapshot.bookId]
+        if (snapshot.confirmed) {
+            rollbackSnapshots.remove(snapshot.bookId)
+        } else if (existing != null && existing.confirmed) {
+            rollbackSnapshots.remove(snapshot.bookId)
+            rollbackSnapshots[snapshot.bookId] = existing
+            while (rollbackSnapshots.size > MAX_LOCAL_SNAPSHOTS) {
+                val oldest = rollbackSnapshots.keys.firstOrNull() ?: break
+                rollbackSnapshots.remove(oldest)
+            }
+        }
+        snapshots.remove(snapshot.bookId)
+        snapshots[snapshot.bookId] = snapshot
+        while (snapshots.size > MAX_LOCAL_SNAPSHOTS) {
+            val oldest = snapshots.keys.firstOrNull() ?: break
+            snapshots.remove(oldest)
+            rollbackSnapshots.remove(oldest)
+        }
+    }
+
+    fun confirmSnapshot(
+        snapshot: LocalProgressSnapshot,
+        writeUpdatedAt: ProgressInstant,
+        fallbackBaselineUpdatedAt: String?,
+    ) {
+        val existingSnap = snapshots[snapshot.bookId]
+        val effectiveBaseline = snapshot.serverBaselineUpdatedAt
+            ?: existingSnap?.serverBaselineUpdatedAt
+            ?: fallbackBaselineUpdatedAt
+        val confirmedSnap = snapshot.copy(
+            serverBaselineUpdatedAt = effectiveBaseline,
+            confirmed = true,
+        )
+        noteClock(confirmedSnap.updatedAt)
+        val hasNewerPending = entries[confirmedSnap.bookId] != null
+        val shouldUpdateActive = when {
+            existingSnap == null -> true
+            existingSnap.confirmed && existingSnap.updatedAt > confirmedSnap.updatedAt -> false
+            !hasNewerPending && existingSnap.updatedAt <= writeUpdatedAt -> true
+            else -> false
+        }
+        if (shouldUpdateActive) {
+            rollbackSnapshots.remove(confirmedSnap.bookId)
+            snapshots.remove(confirmedSnap.bookId)
+            snapshots[confirmedSnap.bookId] = confirmedSnap
+            while (snapshots.size > MAX_LOCAL_SNAPSHOTS) {
+                val oldest = snapshots.keys.firstOrNull() ?: break
+                snapshots.remove(oldest)
+                rollbackSnapshots.remove(oldest)
+            }
+        } else if (existingSnap != null && !existingSnap.confirmed) {
+            val existingRollback = rollbackSnapshots[confirmedSnap.bookId]
+            if (existingRollback == null || confirmedSnap.updatedAt >= existingRollback.updatedAt) {
+                rollbackSnapshots.remove(confirmedSnap.bookId)
+                rollbackSnapshots[confirmedSnap.bookId] = confirmedSnap
+                while (rollbackSnapshots.size > MAX_LOCAL_SNAPSHOTS) {
+                    val oldest = rollbackSnapshots.keys.firstOrNull() ?: break
+                    rollbackSnapshots.remove(oldest)
+                }
+            }
+        }
+    }
+
+    fun discardUnconfirmedSnapshot(bookId: String, maxUpdatedAt: ProgressInstant): Pair<Boolean, LocalProgressSnapshot?> {
+        val existingSnap = snapshots[bookId]
+        if (entries[bookId] != null) {
+            val fallback = if (existingSnap != null && existingSnap.confirmed) existingSnap else rollbackSnapshots[bookId]
+            return false to fallback
+        }
+        if (existingSnap == null) {
+            val removedRollback = rollbackSnapshots.remove(bookId) != null
+            return removedRollback to null
+        }
+        if (existingSnap.confirmed) {
+            val removedRollback = rollbackSnapshots.remove(bookId) != null
+            return removedRollback to existingSnap
+        }
+        if (existingSnap.updatedAt > maxUpdatedAt) {
+            return false to rollbackSnapshots[bookId]
+        }
+        val rollback = rollbackSnapshots.remove(bookId)
+        if (rollback != null) {
+            snapshots.remove(bookId)
+            snapshots[bookId] = rollback
+            return true to rollback
+        }
+        snapshots.remove(bookId)
+        return true to null
+    }
+}
+
+internal class MemoryProgressQueueStore : ProgressQueueStore {
     private val lock = Any()
-    private val buckets = mutableMapOf<Pair<String, String>, Bucket>()
+    private val buckets = mutableMapOf<Pair<String, String>, ProgressBucketState>()
 
     override fun allocateOrder(originKey: String, userId: String): Pair<String, Long> = synchronized(lock) {
-        val bucket = buckets.getOrPut(originKey to userId) { Bucket() }
+        val bucket = buckets.getOrPut(originKey to userId) { ProgressBucketState() }
         val seq = bucket.nextSequence
         bucket.nextSequence = seq + 1L
         bucket.writerId to seq
@@ -329,7 +512,7 @@ internal class MemoryProgressQueueStore : ProgressQueueStore {
 
     override fun upsert(originKey: String, userId: String, entry: PersistedProgressEntry) {
         synchronized(lock) {
-            val bucket = buckets.getOrPut(originKey to userId) { Bucket(writerId = entry.writerId) }
+            val bucket = buckets.getOrPut(originKey to userId) { ProgressBucketState(writerId = entry.writerId) }
             bucket.entries.remove(entry.bookId)
             bucket.entries[entry.bookId] = entry
             while (bucket.entries.size > MAX_PERSISTED_ENTRIES) {
@@ -367,18 +550,32 @@ internal class MemoryProgressQueueStore : ProgressQueueStore {
 
     override fun saveLocalSnapshot(originKey: String, userId: String, snapshot: LocalProgressSnapshot) {
         synchronized(lock) {
-            val bucket = buckets.getOrPut(originKey to userId) { Bucket() }
-            val existingClock = bucket.lastClock
-            if (existingClock == null || snapshot.updatedAt > existingClock) {
-                bucket.lastClock = snapshot.updatedAt
-            }
-            bucket.snapshots.remove(snapshot.bookId)
-            bucket.snapshots[snapshot.bookId] = snapshot
-            while (bucket.snapshots.size > MAX_LOCAL_SNAPSHOTS) {
-                val oldest = bucket.snapshots.keys.firstOrNull() ?: break
-                bucket.snapshots.remove(oldest)
-            }
+            val bucket = buckets.getOrPut(originKey to userId) { ProgressBucketState() }
+            bucket.saveSnapshot(snapshot)
         }
+    }
+
+    override fun confirmLocalSnapshot(
+        originKey: String,
+        userId: String,
+        snapshot: LocalProgressSnapshot,
+        writeUpdatedAt: ProgressInstant,
+        fallbackBaselineUpdatedAt: String?,
+    ) {
+        synchronized(lock) {
+            val bucket = buckets.getOrPut(originKey to userId) { ProgressBucketState() }
+            bucket.confirmSnapshot(snapshot, writeUpdatedAt, fallbackBaselineUpdatedAt)
+        }
+    }
+
+    override fun discardUnconfirmedLocalSnapshot(
+        originKey: String,
+        userId: String,
+        bookId: String,
+        maxUpdatedAt: ProgressInstant,
+    ): LocalProgressSnapshot? = synchronized(lock) {
+        val bucket = buckets[originKey to userId] ?: return@synchronized null
+        bucket.discardUnconfirmedSnapshot(bookId, maxUpdatedAt).second
     }
 
     override fun loadLocalSnapshot(originKey: String, userId: String, bookId: String): LocalProgressSnapshot? =
@@ -395,11 +592,8 @@ internal class MemoryProgressQueueStore : ProgressQueueStore {
 
     override fun noteClockInstant(originKey: String, userId: String, instant: ProgressInstant) {
         synchronized(lock) {
-            val bucket = buckets.getOrPut(originKey to userId) { Bucket() }
-            val existing = bucket.lastClock
-            if (existing == null || instant > existing) {
-                bucket.lastClock = instant
-            }
+            val bucket = buckets.getOrPut(originKey to userId) { ProgressBucketState() }
+            bucket.noteClock(instant)
         }
     }
 }
@@ -407,14 +601,6 @@ internal class MemoryProgressQueueStore : ProgressQueueStore {
 // Persist offline reading progress strictly bucketed by (originKey, userId) with monotonic
 // (writerId, sequence) headers so account/server switches never cross-write or roll back state.
 internal class SharedPreferencesProgressQueueStore(private val prefs: SharedPreferences) : ProgressQueueStore {
-    private data class BucketState(
-        val writerId: String,
-        var nextSequence: Long,
-        var lastClock: ProgressInstant?,
-        val entries: LinkedHashMap<String, PersistedProgressEntry>,
-        val snapshots: LinkedHashMap<String, LocalProgressSnapshot>,
-    )
-
     private val lock = Any()
 
     override fun allocateOrder(originKey: String, userId: String): Pair<String, Long> = synchronized(lock) {
@@ -474,18 +660,38 @@ internal class SharedPreferencesProgressQueueStore(private val prefs: SharedPref
     override fun saveLocalSnapshot(originKey: String, userId: String, snapshot: LocalProgressSnapshot) {
         synchronized(lock) {
             val state = readBucketLocked(originKey, userId)
-            val existingClock = state.lastClock
-            if (existingClock == null || snapshot.updatedAt > existingClock) {
-                state.lastClock = snapshot.updatedAt
-            }
-            state.snapshots.remove(snapshot.bookId)
-            state.snapshots[snapshot.bookId] = snapshot
-            while (state.snapshots.size > MAX_LOCAL_SNAPSHOTS) {
-                val oldest = state.snapshots.keys.firstOrNull() ?: break
-                state.snapshots.remove(oldest)
-            }
+            state.saveSnapshot(snapshot)
             writeBucketLocked(originKey, userId, state)
         }
+    }
+
+    override fun confirmLocalSnapshot(
+        originKey: String,
+        userId: String,
+        snapshot: LocalProgressSnapshot,
+        writeUpdatedAt: ProgressInstant,
+        fallbackBaselineUpdatedAt: String?,
+    ) {
+        synchronized(lock) {
+            val state = readBucketLocked(originKey, userId)
+            state.confirmSnapshot(snapshot, writeUpdatedAt, fallbackBaselineUpdatedAt)
+            writeBucketLocked(originKey, userId, state)
+        }
+    }
+
+    override fun discardUnconfirmedLocalSnapshot(
+        originKey: String,
+        userId: String,
+        bookId: String,
+        maxUpdatedAt: ProgressInstant,
+    ): LocalProgressSnapshot? = synchronized(lock) {
+        val raw = prefs.getString(bucketKey(originKey, userId), null) ?: return@synchronized null
+        val state = readBucketLocked(originKey, userId, raw)
+        val (changed, restored) = state.discardUnconfirmedSnapshot(bookId, maxUpdatedAt)
+        if (changed) {
+            writeBucketLocked(originKey, userId, state)
+        }
+        restored
     }
 
     override fun loadLocalSnapshot(originKey: String, userId: String, bookId: String): LocalProgressSnapshot? =
@@ -502,9 +708,7 @@ internal class SharedPreferencesProgressQueueStore(private val prefs: SharedPref
     override fun noteClockInstant(originKey: String, userId: String, instant: ProgressInstant) {
         synchronized(lock) {
             val state = readBucketLocked(originKey, userId)
-            val existing = state.lastClock
-            if (existing == null || instant > existing) {
-                state.lastClock = instant
+            if (state.noteClock(instant)) {
                 writeBucketLocked(originKey, userId, state)
             }
         }
@@ -514,12 +718,11 @@ internal class SharedPreferencesProgressQueueStore(private val prefs: SharedPref
         originKey: String,
         userId: String,
         rawOverride: String? = prefs.getString(bucketKey(originKey, userId), null),
-    ): BucketState {
-        val raw = rawOverride ?: return BucketState(generateWriterId(), 1L, null, linkedMapOf(), linkedMapOf())
-        val parsed = runCatching { JSONObject(raw) }.getOrNull()
-            ?: return BucketState(generateWriterId(), 1L, null, linkedMapOf(), linkedMapOf())
+    ): ProgressBucketState {
+        val raw = rawOverride ?: return ProgressBucketState()
+        val parsed = runCatching { JSONObject(raw) }.getOrNull() ?: return ProgressBucketState()
         if (parsed.optString("origin") != originKey || parsed.optString("userId") != userId) {
-            return BucketState(generateWriterId(), 1L, null, linkedMapOf(), linkedMapOf())
+            return ProgressBucketState()
         }
         val storedWriter = parsed.optString("writerId").trim().lowercase()
         val writerId = if (isValidWriterId(storedWriter)) storedWriter else generateWriterId()
@@ -558,38 +761,78 @@ internal class SharedPreferencesProgressQueueStore(private val prefs: SharedPref
                 )
             }
         }
-        val snapshots = linkedMapOf<String, LocalProgressSnapshot>()
-        val snapArray = parsed.optJSONArray("snapshots")
-        if (snapArray != null) {
-            for (index in 0 until snapArray.length()) {
-                val item = snapArray.optJSONObject(index) ?: continue
-                val bookId = item.optString("bookId").trim()
-                val seriesId = item.optString("seriesId").trim()
-                val page = item.optInt("page", 0)
-                val total = item.optInt("total", 0)
-                val tsMillis = item.optLong("updatedAtMillis", 0L)
-                val tsSubNanos = item.optInt("updatedAtSubNanos", 0).coerceIn(0, 999_999)
-                if (bookId.isEmpty() || page < 1 || total < 1 || tsMillis <= 0L) continue
-                val instant = ProgressInstant(tsMillis, tsSubNanos)
-                if (lastClock == null || instant > lastClock) {
-                    lastClock = instant
-                }
-                val baseline = item.optString("serverBaselineUpdatedAt").trim().takeIf { it.isNotEmpty() }
-                snapshots[bookId] = LocalProgressSnapshot(
-                    bookId = bookId,
-                    seriesId = seriesId,
-                    page = page,
-                    total = total,
-                    completed = item.optBoolean("completed", page >= total),
-                    updatedAt = instant,
-                    serverBaselineUpdatedAt = baseline,
-                )
-            }
+        val (snapshots, snapClock) = parseSnapshotsArray(parsed.optJSONArray("snapshots"), defaultConfirmed = false)
+        if (snapClock != null && (lastClock == null || snapClock > lastClock)) {
+            lastClock = snapClock
         }
-        return BucketState(writerId, nextSequence, lastClock, entries, snapshots)
+        val (rollbackSnapshots, rollbackClock) = parseSnapshotsArray(
+            parsed.optJSONArray("rollbackSnapshots"),
+            defaultConfirmed = true,
+        )
+        if (rollbackClock != null && (lastClock == null || rollbackClock > lastClock)) {
+            lastClock = rollbackClock
+        }
+        return ProgressBucketState(writerId, nextSequence, lastClock, entries, snapshots, rollbackSnapshots)
     }
 
-    private fun writeBucketLocked(originKey: String, userId: String, state: BucketState) {
+    private fun parseSnapshotsArray(
+        array: JSONArray?,
+        defaultConfirmed: Boolean,
+    ): Pair<LinkedHashMap<String, LocalProgressSnapshot>, ProgressInstant?> {
+        val out = linkedMapOf<String, LocalProgressSnapshot>()
+        var maxClock: ProgressInstant? = null
+        if (array == null) return out to null
+        for (index in 0 until array.length()) {
+            val item = array.optJSONObject(index) ?: continue
+            val bookId = item.optString("bookId").trim()
+            val seriesId = item.optString("seriesId").trim()
+            val page = item.optInt("page", 0)
+            val total = item.optInt("total", 0)
+            val tsMillis = item.optLong("updatedAtMillis", 0L)
+            val tsSubNanos = item.optInt("updatedAtSubNanos", 0).coerceIn(0, 999_999)
+            if (bookId.isEmpty() || page < 1 || total < 1 || tsMillis <= 0L) continue
+            val instant = ProgressInstant(tsMillis, tsSubNanos)
+            if (maxClock == null || instant > maxClock) {
+                maxClock = instant
+            }
+            val baseline = item.optString("serverBaselineUpdatedAt").trim().takeIf { it.isNotEmpty() }
+            out[bookId] = LocalProgressSnapshot(
+                bookId = bookId,
+                seriesId = seriesId,
+                page = page,
+                total = total,
+                completed = item.optBoolean("completed", page >= total),
+                updatedAt = instant,
+                serverBaselineUpdatedAt = baseline,
+                confirmed = item.optBoolean("confirmed", defaultConfirmed),
+            )
+        }
+        return out to maxClock
+    }
+
+    private fun encodeSnapshotsArray(snapshots: Map<String, LocalProgressSnapshot>): JSONArray {
+        val out = JSONArray()
+        for (snapshot in snapshots.values) {
+            val obj = JSONObject()
+                .put("bookId", snapshot.bookId)
+                .put("seriesId", snapshot.seriesId)
+                .put("page", snapshot.page)
+                .put("total", snapshot.total)
+                .put("completed", snapshot.completed)
+                .put("updatedAtMillis", snapshot.updatedAt.epochMillis)
+                .put("updatedAtSubNanos", snapshot.updatedAt.subMilliNanos)
+            if (!snapshot.serverBaselineUpdatedAt.isNullOrBlank()) {
+                obj.put("serverBaselineUpdatedAt", snapshot.serverBaselineUpdatedAt)
+            }
+            if (snapshot.confirmed) {
+                obj.put("confirmed", true)
+            }
+            out.put(obj)
+        }
+        return out
+    }
+
+    private fun writeBucketLocked(originKey: String, userId: String, state: ProgressBucketState) {
         val entriesArray = JSONArray()
         for (entry in state.entries.values) {
             val obj = JSONObject()
@@ -607,28 +850,16 @@ internal class SharedPreferencesProgressQueueStore(private val prefs: SharedPref
             }
             entriesArray.put(obj)
         }
-        val snapshotsArray = JSONArray()
-        for (snapshot in state.snapshots.values) {
-            val obj = JSONObject()
-                .put("bookId", snapshot.bookId)
-                .put("seriesId", snapshot.seriesId)
-                .put("page", snapshot.page)
-                .put("total", snapshot.total)
-                .put("completed", snapshot.completed)
-                .put("updatedAtMillis", snapshot.updatedAt.epochMillis)
-                .put("updatedAtSubNanos", snapshot.updatedAt.subMilliNanos)
-            if (!snapshot.serverBaselineUpdatedAt.isNullOrBlank()) {
-                obj.put("serverBaselineUpdatedAt", snapshot.serverBaselineUpdatedAt)
-            }
-            snapshotsArray.put(obj)
-        }
         val root = JSONObject()
             .put("origin", originKey)
             .put("userId", userId)
             .put("writerId", state.writerId)
             .put("nextSequence", state.nextSequence)
             .put("entries", entriesArray)
-            .put("snapshots", snapshotsArray)
+            .put("snapshots", encodeSnapshotsArray(state.snapshots))
+        if (state.rollbackSnapshots.isNotEmpty()) {
+            root.put("rollbackSnapshots", encodeSnapshotsArray(state.rollbackSnapshots))
+        }
         state.lastClock?.let { clock ->
             root.put("lastClockMillis", clock.epochMillis)
             root.put("lastClockSubNanos", clock.subMilliNanos)
@@ -858,6 +1089,7 @@ internal class ReaderProgress(
                 completed = remoteCompleted,
                 updatedAt = remoteUpdatedAt,
                 serverBaselineUpdatedAt = baseline,
+                confirmed = true,
             ),
         )
     }
@@ -1020,25 +1252,52 @@ internal class ReaderProgress(
                     // A subsequent turn, pause, replay, or explicit exit can retry the latest position.
                     return@launch
                 }
-                queueStore.removeIfMatching(originKey, queued.userId, position.book.id, queued.writerId, queued.sequence)
-                if (!ack.stale && !ack.serverUpdatedAt.isNullOrBlank()) {
-                    serverBaselines[position.book.id] = ack.serverUpdatedAt
-                    val parsedServerTs = ProgressInstant.parseRfc3339(ack.serverUpdatedAt)
-                    if (parsedServerTs != null) {
-                        clock.alignAtLeast(parsedServerTs)
-                        queueStore.noteClockInstant(originKey, queued.userId, parsedServerTs)
+                val outcome = applyWriteAck(
+                    store = queueStore,
+                    originKey = originKey,
+                    userId = queued.userId,
+                    bookId = position.book.id,
+                    seriesId = position.book.seriesId,
+                    page = position.page,
+                    total = position.total,
+                    completed = position.completed,
+                    writerId = queued.writerId,
+                    sequence = queued.sequence,
+                    writeUpdatedAt = queued.updatedAt,
+                    writeBaselineUpdatedAt = queued.baselineUpdatedAt,
+                    ack = ack,
+                )
+                if (outcome.accepted) {
+                    if (outcome.serverBaselineUpdatedAt != null) {
+                        serverBaselines[position.book.id] = outcome.serverBaselineUpdatedAt
                     }
-                    val existingSnap = queueStore.loadLocalSnapshot(originKey, queued.userId, position.book.id)
-                    if (existingSnap != null && existingSnap.updatedAt <= queued.updatedAt) {
-                        queueStore.saveLocalSnapshot(
-                            originKey,
-                            queued.userId,
-                            existingSnap.copy(serverBaselineUpdatedAt = ack.serverUpdatedAt),
-                        )
+                    if (outcome.serverInstant != null) {
+                        clock.alignAtLeast(outcome.serverInstant)
+                    }
+                    saved[position.book.id] = position
+                    if (pending[position.book.id] == queued) pending.remove(position.book.id)
+                } else {
+                    val existingSaved = saved[position.book.id]
+                    if (existingSaved != null &&
+                        existingSaved.page == position.page &&
+                        existingSaved.total == position.total &&
+                        existingSaved.completed == position.completed
+                    ) {
+                        saved.remove(position.book.id)
+                    }
+                    if (pending[position.book.id] == queued) {
+                        val currentMemBaseline = serverBaselines[position.book.id]
+                        if (currentMemBaseline == null || currentMemBaseline == queued.baselineUpdatedAt) {
+                            val restoredBaseline = outcome.restoredConfirmedSnapshot?.serverBaselineUpdatedAt
+                            if (restoredBaseline != null) {
+                                serverBaselines[position.book.id] = restoredBaseline
+                            } else {
+                                serverBaselines.remove(position.book.id)
+                            }
+                        }
+                        pending.remove(position.book.id)
                     }
                 }
-                saved[position.book.id] = position
-                if (pending[position.book.id] == queued) pending.remove(position.book.id)
             }
         }.also { writing = it }
     }
@@ -1161,7 +1420,7 @@ object ReaderProgressReplayer {
         val synced = mutableListOf<PersistedProgressEntry>()
         for (entry in entries) {
             if (!session.current()) break
-            try {
+            val ack = try {
                 ReaderWrites.progress.withLock {
                     api.progress(
                         entry.bookId,
@@ -1182,8 +1441,26 @@ object ReaderProgressReplayer {
             } catch (_: IOException) {
                 break
             }
-            store.removeIfMatching(originKey, userId, entry.bookId, entry.writerId, entry.sequence)
-            synced += entry
+            val writeUpdatedAt = ProgressInstant.parseRfc3339(entry.clientUpdatedAt)
+                ?: ProgressInstant(entry.updatedAt.coerceAtLeast(1L))
+            val outcome = applyWriteAck(
+                store = store,
+                originKey = originKey,
+                userId = userId,
+                bookId = entry.bookId,
+                seriesId = entry.seriesId,
+                page = entry.page,
+                total = entry.total,
+                completed = entry.completed,
+                writerId = entry.writerId,
+                sequence = entry.sequence,
+                writeUpdatedAt = writeUpdatedAt,
+                writeBaselineUpdatedAt = entry.baselineUpdatedAt,
+                ack = ack,
+            )
+            if (outcome.accepted) {
+                synced += entry
+            }
         }
         return synced
     }
