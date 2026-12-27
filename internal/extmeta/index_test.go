@@ -188,7 +188,12 @@ type extmetaDelayConn struct {
 
 func (c *extmetaDelayConn) Prepare(q string) (driver.Stmt, error) { return c.inner.Prepare(q) }
 func (c *extmetaDelayConn) Close() error                          { return c.inner.Close() }
-func (c *extmetaDelayConn) Begin() (driver.Tx, error)             { return c.inner.Begin() }
+func (c *extmetaDelayConn) Begin() (driver.Tx, error) {
+	return c.BeginTx(context.Background(), driver.TxOptions{})
+}
+func (c *extmetaDelayConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	return c.inner.(driver.ConnBeginTx).BeginTx(ctx, opts)
+}
 func (c *extmetaDelayConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	time.Sleep(c.delay)
 	return c.inner.(driver.QueryerContext).QueryContext(ctx, query, args)
@@ -239,7 +244,12 @@ func TestExtmetaSQLiteSlowQueryLogging(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = rows.Close()
+	defer rows.Close()
+	for rows.Next() {
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
 
 	handler.mu.Lock()
 	entries := append([]map[string]any(nil), handler.entries...)

@@ -1005,9 +1005,31 @@ export class KomgaGraphqlShim {
                     if (storageKey) {
                         let effectiveMeta = meta;
                         if (typeof pruneSeriesOverridesAgainstDefaults === 'function') {
+                            // Compute series-effective defaults (honoring automatic server metadata
+                            // direction/mode so overriding an RTL/WEBTOON series back to the global
+                            // value is never falsely pruned and snapped back to server metadata).
+                            const effectiveGlobal: Record<string, string> = { ...globalMeta };
+                            const effectiveDir = this.resolveEffectiveReadingDirection(mangaId, this.activeChapterId);
+                            if (effectiveDir === 'LEFT_TO_RIGHT') {
+                                effectiveGlobal.webUI_readingDirection = '0';
+                            } else if (effectiveDir === 'RIGHT_TO_LEFT') {
+                                effectiveGlobal.webUI_readingDirection = '1';
+                            }
+                            const autoPolicy = this.getSeriesAutoWebtoonPolicy(mangaId);
+                            if (autoPolicy.forceWebtoon) {
+                                effectiveGlobal.webUI_readingMode = '4';
+                            } else if (autoPolicy.readingDirection === 'VERTICAL') {
+                                effectiveGlobal.webUI_readingMode = '2';
+                            } else if (
+                                !autoPolicy.suppressAutoWebtoon &&
+                                globalMeta.webUI_shouldUseAutoWebtoonMode !== 'false' &&
+                                this.progressSync.isAutoWebtoonDetected(mangaId)
+                            ) {
+                                effectiveGlobal.webUI_readingMode = '4';
+                            }
                             const pruned = pruneSeriesOverridesAgainstDefaults(
                                 meta,
-                                globalMeta,
+                                effectiveGlobal,
                                 systemDefaults,
                                 (key) => key.startsWith('webUI_'),
                             );

@@ -1523,3 +1523,89 @@ test('P1-4 & P2-4: empty globalMeta prunes against WEBUI_SYSTEM_DEFAULT_META, is
     'webui.reader.series.REM_004',
   ]);
 });
+
+test('KM-8#8 regression: overriding an RTL series to LTR is preserved even when global default is LTR', async () => {
+  const serverRemote = {
+    'webui.reader.global': { webUI_readingDirection: '0', webUI_readingMode: '0' },
+  };
+  const deletedPayloads = [];
+  const loader = createReaderModuleLoader({
+    window: { innerWidth: 1280 },
+    fetch: async (url, init = {}) => {
+      const u = String(url);
+      if (u === '/api/v2/users/me') {
+        return new Response(JSON.stringify({ id: 'u_rtl' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'X-FK115-User-Id': 'u_rtl' },
+        });
+      }
+      if (u === '/api/v1/client-settings/user/list') {
+        const payload = Object.fromEntries(
+          Object.entries(serverRemote).map(([k, v]) => [k, { value: JSON.stringify(v) }]),
+        );
+        return new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'X-FK115-User-Id': 'u_rtl' },
+        });
+      }
+      if (u === '/api/v1/client-settings/user' && init.method === 'PATCH') {
+        const body = JSON.parse(String(init.body));
+        for (const [k, spec] of Object.entries(body)) {
+          const cur = { ...(serverRemote[k] || {}) };
+          for (const [field, val] of Object.entries(spec.changes || {})) {
+            if (val === null) delete cur[field];
+            else cur[field] = val;
+          }
+          serverRemote[k] = cur;
+        }
+        return new Response(null, { status: 204 });
+      }
+      if (u === '/api/v1/client-settings/user' && init.method === 'DELETE') {
+        const keys = JSON.parse(String(init.body));
+        deletedPayloads.push(keys);
+        for (const k of keys) delete serverRemote[k];
+        return new Response(null, { status: 204 });
+      }
+      if (u === '/api/v1/series/SER_RTL') {
+        return new Response(
+          JSON.stringify({ id: 'SER_RTL', name: 'RTL Manga', metadata: { readingDirection: 'RIGHT_TO_LEFT' } }),
+          { status: 200, headers: { 'content-type': 'application/json', 'X-FK115-User-Id': 'u_rtl' } },
+        );
+      }
+      if (u === '/api/v1/books/B_RTL') {
+        return new Response(
+          JSON.stringify({ id: 'B_RTL', seriesId: 'SER_RTL', name: 'Vol 1', media: { pagesCount: 10 }, readerSourceOrder: 1 }),
+          { status: 200, headers: { 'content-type': 'application/json', 'X-FK115-User-Id': 'u_rtl' } },
+        );
+      }
+      if (u === '/api/v1/books/B_RTL/pages') {
+        return new Response(JSON.stringify([{ number: 1, mediaType: 'image/png' }]), {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'X-FK115-User-Id': 'u_rtl' },
+        });
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    },
+  });
+
+  const { KomgaHostBridge } = loader.loadHost('KomgaHostBridge.ts');
+  const entry = await KomgaHostBridge.prepareEntry('SER_RTL', 'B_RTL');
+  const storageKey = 'fk115_reader_series_meta_v2:u:u_rtl:SER_RTL';
+
+  // Global is LTR ('0'), but SER_RTL server metadata forces RTL ('1').
+  // Explicitly overriding SER_RTL to LTR ('0') MUST be preserved (NOT pruned against global '0')!
+  await KomgaHostBridge.executeOperation('UPDATE_MANGA_METADATA', {
+    hasUpdates: true,
+    updateInput: { metas: [{ mangaId: entry.mangaId, key: 'webUI_readingDirection', value: '0' }] },
+  });
+  assert.deepEqual(JSON.parse(loader.storageMap.get(storageKey)), { webUI_readingDirection: '0' });
+  assert.equal(deletedPayloads.length, 0);
+
+  // Reverting SER_RTL back to RTL ('1', matching its server-metadata effective default) MUST prune & delete!
+  await KomgaHostBridge.executeOperation('UPDATE_MANGA_METADATA', {
+    hasUpdates: true,
+    updateInput: { metas: [{ mangaId: entry.mangaId, key: 'webUI_readingDirection', value: '1' }] },
+  });
+  assert.equal(loader.storageMap.has(storageKey), false);
+  assert.deepEqual(plain(deletedPayloads), [['webui.reader.series.SER_RTL']]);
+});

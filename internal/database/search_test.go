@@ -910,11 +910,13 @@ func TestSearchCH16CJKSuffixFallbackStrictBoundaries(t *testing.T) {
 		t.Fatalf("continuous CJK >3-step must stop at 3 steps: total=%d meta=%+v", contOverflow.Total, contOverflow.Fallback)
 	}
 
-	// 4. >= 2 tokens floor MUST be strictly preserved (never strip down to 1 word or 1 CJK rune).
+	// 4. >= 2 tokens floor MUST be strictly preserved (never strip down to 1 word or < 4 continuous CJK runes).
 	for _, floorQ := range []string{
 		"进击 未知1 未知2", // step 1 leaves "进击 未知1" (2 words); must NOT strip to 1 word "进击"
 		"进击 未知",      // already 2 words; must NOT strip to 1 word "进击"
 		"钢假",         // 2 CJK chars; must NOT strip to 1 char "钢"
+		"水星领假",       // 4 continuous CJK chars (2 CJK words floor); must NOT strip to 3 chars "水星领"
+		"水星领假字",      // 5 continuous CJK chars: step 1 tries "水星领假" (0 hits), must NOT strip to 3 chars "水星领"
 	} {
 		res, err := store.SeriesPageWithMeta(ctx, SeriesQuery{Search: floorQ, Size: 20})
 		if err != nil {

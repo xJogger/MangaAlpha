@@ -1482,7 +1482,12 @@ type bangumiDelayConn struct {
 
 func (c *bangumiDelayConn) Prepare(q string) (driver.Stmt, error) { return c.inner.Prepare(q) }
 func (c *bangumiDelayConn) Close() error                          { return c.inner.Close() }
-func (c *bangumiDelayConn) Begin() (driver.Tx, error)             { return c.inner.Begin() }
+func (c *bangumiDelayConn) Begin() (driver.Tx, error) {
+	return c.BeginTx(context.Background(), driver.TxOptions{})
+}
+func (c *bangumiDelayConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	return c.inner.(driver.ConnBeginTx).BeginTx(ctx, opts)
+}
 func (c *bangumiDelayConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	time.Sleep(c.delay)
 	return c.inner.(driver.QueryerContext).QueryContext(ctx, query, args)
@@ -1533,7 +1538,12 @@ func TestArchiveSQLiteSlowQueryLogging(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = rows.Close()
+	defer rows.Close()
+	for rows.Next() {
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
 
 	handler.mu.Lock()
 	entries := append([]map[string]any(nil), handler.entries...)

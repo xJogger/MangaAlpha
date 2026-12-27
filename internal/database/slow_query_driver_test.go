@@ -142,13 +142,19 @@ type delayTestStmt struct {
 func (s *delayTestStmt) Close() error  { return s.inner.Close() }
 func (s *delayTestStmt) NumInput() int { return s.inner.NumInput() }
 func (s *delayTestStmt) Exec(args []driver.Value) (driver.Result, error) {
-	time.Sleep(s.delay)
-	return s.inner.Exec(args)
-} //nolint:staticcheck // SA1019
+	named := make([]driver.NamedValue, len(args))
+	for i, v := range args {
+		named[i] = driver.NamedValue{Ordinal: i + 1, Value: v}
+	}
+	return s.ExecContext(context.Background(), named)
+}
 func (s *delayTestStmt) Query(args []driver.Value) (driver.Rows, error) {
-	time.Sleep(s.delay)
-	return s.inner.Query(args)
-} //nolint:staticcheck // SA1019
+	named := make([]driver.NamedValue, len(args))
+	for i, v := range args {
+		named[i] = driver.NamedValue{Ordinal: i + 1, Value: v}
+	}
+	return s.QueryContext(context.Background(), named)
+}
 func (s *delayTestStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
 	time.Sleep(s.delay)
 	return s.inner.(driver.StmtExecContext).ExecContext(ctx, args)
@@ -232,18 +238,23 @@ func TestSlowQueryDriverLogsSlowOpsSilentFastOpsAndRedactsSecrets(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = rows.Close()
+	defer rows.Close()
+	for rows.Next() {
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
 
 	// Slow prepared statement (PrepareContext + StmtExecContext + StmtQueryContext).
 	stmt, err := slowDB.PrepareContext(ctx, `SELECT id FROM auth_test WHERE id = ?`)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer stmt.Close()
 	var scannedID string
 	if err := stmt.QueryRowContext(ctx, boundToken).Scan(&scannedID); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal(err)
 	}
-	_ = stmt.Close()
 
 	entries := slowHandler.slowEntries()
 	if len(entries) < 4 {
@@ -562,7 +573,12 @@ func TestSlowQuerySanitizeQuoteLexing_R1P1_3(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = rows.Close()
+	defer rows.Close()
+	for rows.Next() {
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
 	entries := handler.slowEntries()
 	if len(entries) == 0 {
 		t.Fatal("expected slow query WARN entry for quoted query")

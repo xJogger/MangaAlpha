@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -434,8 +433,11 @@ func TestAdminDiagnosticsPprof_CH20(t *testing.T) {
 		if home, err := os.UserHomeDir(); err == nil {
 			add(home)
 		}
-		if gr := strings.TrimSpace(runtime.GOROOT()); gr != "" {
+		if gr := strings.TrimSpace(os.Getenv("GOROOT")); gr != "" {
 			add(gr)
+		}
+		if grSrc, _ := pprofPathHints(); grSrc != "" {
+			add(strings.TrimSuffix(grSrc, "/src/"))
 		}
 		return needles
 	}()
@@ -1136,9 +1138,9 @@ func TestProgressThrottle_HTTPServer_KM8_7(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer subResp.Body.Close()
 	subDone := make(chan []parsedSSEFrame, 1)
 	go func() {
-		defer subResp.Body.Close()
 		subDone <- readSSEFrames(subResp.Body)
 	}()
 

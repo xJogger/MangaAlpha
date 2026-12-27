@@ -826,8 +826,8 @@
         : (activeLib ? _t('当前书库内的全部作品') : _t('全部已启用书库'));
       const browseSubText = _t('{scope} · 每页 {size} 部 · {mode}', { scope: browseScopeLabel, size, mode: modeLabel });
       const shelfCountHTML = (count) => esc(_t('共 {n} 部作品', { n: '__N__' })).replace('__N__', `<strong>${count.toLocaleString()}</strong>`);
-      const searchFallback = normalizeSearchFallback(res, q);
-      const searchFallbackHTML = renderSearchFallbackBannerHTML(searchFallback);
+      const searchFallback = typeof normalizeSearchFallback === 'function' ? normalizeSearchFallback(res, q) : null;
+      const searchFallbackHTML = typeof renderSearchFallbackBannerHTML === 'function' ? renderSearchFallbackBannerHTML(searchFallback) : '';
       const resultsHTML = `
         ${searchFallbackHTML}
         <div class="shelf-toolbar">

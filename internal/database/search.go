@@ -1099,8 +1099,9 @@ func exactFoldedTaxonomyMatch(cleaned, folded []string, lookups ...string) (stri
 }
 
 const (
-	ftsFallbackMaxSteps  = 3
-	ftsFallbackMinTokens = 2
+	ftsFallbackMaxSteps              = 3
+	ftsFallbackMinTokens             = 2
+	ftsFallbackMinContinuousCJKUnits = 4
 )
 
 // SearchFallbackInfo describes an automatic 0-hit CJK suffix-stripping fallback
@@ -1342,11 +1343,13 @@ func buildCJKSuffixFallbackQueries(raw string) []string {
 	}
 
 	// Single continuous word without whitespace (e.g. "水星领航员特别篇"):
-	// strip trailing CJK rune tokens one at a time while keeping >= 2 tokens
+	// strip trailing CJK rune tokens one at a time while keeping >= 4 CJK units
+	// (>= 2 two-character CJK words, honoring CH-16 ">=2 词" floor so short 5-char
+	// queries like "独立卷简介" never collapse to 2-3 chars and collide with titles)
 	// and stopping immediately before any trailing Latin or digit unit.
 	word := words[0]
 	units := scanFallbackUnits(word)
-	for step := 0; step < ftsFallbackMaxSteps && len(units) > ftsFallbackMinTokens; step++ {
+	for step := 0; step < ftsFallbackMaxSteps && len(units) > ftsFallbackMinContinuousCJKUnits; step++ {
 		if !units[len(units)-1].isCJK {
 			break
 		}

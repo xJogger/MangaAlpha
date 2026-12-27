@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"runtime/debug"
 	"runtime/pprof"
@@ -262,8 +264,15 @@ var (
 
 func pprofPathHints() (gorootSrc, mainMod string) {
 	pprofPathHintsOnce.Do(func() {
-		if gr := strings.TrimSpace(runtime.GOROOT()); gr != "" {
+		if gr := strings.TrimSpace(os.Getenv("GOROOT")); gr != "" {
 			pprofGorootSrc = strings.TrimRight(filepath.ToSlash(filepath.Clean(gr)), "/") + "/src/"
+		} else if fn := runtime.FuncForPC(reflect.ValueOf(time.Now).Pointer()); fn != nil {
+			if file, _ := fn.FileLine(fn.Entry()); file != "" {
+				norm := strings.ReplaceAll(file, "\\", "/")
+				if idx := strings.LastIndex(norm, "/src/time/"); idx >= 0 {
+					pprofGorootSrc = norm[:idx+len("/src/")]
+				}
+			}
 		}
 		if bi, ok := debug.ReadBuildInfo(); ok && bi != nil {
 			pprofMainModPath = strings.Trim(strings.TrimSpace(bi.Main.Path), "/")
