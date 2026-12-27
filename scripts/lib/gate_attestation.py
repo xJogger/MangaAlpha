@@ -89,6 +89,15 @@ REQUIRED_CANARY_BACKUP_TRACKS: tuple[str, ...] = (
     "cross_era_v470",
 )
 
+CANARY_STANDARD_CONVERGENCE_LIMIT_MS = 300000
+CANARY_FTS_ERA_CONVERGENCE_LIMIT_MS = 420000
+CANARY_FTS_ERA_TRACK_PREFIX = "fts_era"
+CANARY_TRACK_CONVERGENCE_FIELDS: tuple[str, ...] = (
+    "core_migration_ms",
+    "upgrade_gate_ms",
+    "full_fts_ms",
+)
+
 NON_INHERITABLE_GATES: frozenset[str] = frozenset({
     "fast_ci",
     "local_real_upgrade_canary",
@@ -1211,6 +1220,23 @@ def _is_finite_number(val: Any) -> bool:
     return math.isfinite(val)
 
 
+def _is_fts_era_canary_track(track_name: Any) -> bool:
+    return (
+        isinstance(track_name, str)
+        and track_name.strip().startswith(CANARY_FTS_ERA_TRACK_PREFIX)
+    )
+
+
+def _has_fts_era_canary_track(metrics: dict[str, Any]) -> bool:
+    te = metrics.get("tracks_executed")
+    if isinstance(te, list) and any(_is_fts_era_canary_track(item) for item in te):
+        return True
+    td = metrics.get("tracks_detail")
+    if isinstance(td, dict) and any(_is_fts_era_canary_track(key) for key in td.keys()):
+        return True
+    return False
+
+
 def get_repo_go_package_count(repo: Path | None, override: int | None = None) -> tuple[int | None, str | None]:
     """Return current Go package count via `go list ./...` (or test override)."""
     if override is not None:
@@ -2163,21 +2189,35 @@ def validate_gate_metrics(
         lhm = metrics.get("live_health_ms")
         if not _is_finite_number(lhm) or not (0 < lhm <= 3000):
             errors.append(f"live_health_ms must satisfy 0 < ms <= 3000 (got {lhm!r})")
-        # INVARIANT(§2.9, §6.13): UpgradeMaintenanceGate convergence budget is 5 min (300000 ms),
-        # while initial /health, live /health, and second warm restart must stay <= 3000 ms.
+        # INVARIANT(§2.9, §6.13): Standard tracks enforce a 5 min (300000 ms) UpgradeMaintenanceGate
+        # convergence budget, while full-FTS rebuild tracks (prefix "fts_era") allow up to 7 min
+        # (420000 ms); aux migration (<= 20000 ms), initial/live /health, and warm restart (<= 3000 ms)
+        # stay fixed, and per-track detail checks keep standard tracks capped at 300000 ms.
+        has_fts_era_track = _has_fts_era_canary_track(metrics)
+        top_convergence_limit_ms = (
+            CANARY_FTS_ERA_CONVERGENCE_LIMIT_MS
+            if has_fts_era_track
+            else CANARY_STANDARD_CONVERGENCE_LIMIT_MS
+        )
         scmm = metrics.get("sandbox_core_migration_ms")
-        if not _is_finite_number(scmm) or not (0 < scmm <= 300000):
-            errors.append(f"sandbox_core_migration_ms must satisfy 0 < ms <= 300000 (got {scmm!r})")
+        if not _is_finite_number(scmm) or not (0 < scmm <= top_convergence_limit_ms):
+            errors.append(
+                f"sandbox_core_migration_ms must satisfy 0 < ms <= {top_convergence_limit_ms} (got {scmm!r})"
+            )
         sacmm = metrics.get("sandbox_aux_core_migration_ms")
         if not _is_finite_number(sacmm) or not (0 < sacmm <= 20000):
             errors.append(f"sandbox_aux_core_migration_ms must satisfy 0 < ms <= 20000 (got {sacmm!r})")
         if "sandbox_upgrade_gate_ms" in metrics:
             sugm = metrics.get("sandbox_upgrade_gate_ms")
-            if not _is_finite_number(sugm) or not (0 < sugm <= 300000):
-                errors.append(f"sandbox_upgrade_gate_ms must satisfy 0 < ms <= 300000 (got {sugm!r})")
+            if not _is_finite_number(sugm) or not (0 < sugm <= top_convergence_limit_ms):
+                errors.append(
+                    f"sandbox_upgrade_gate_ms must satisfy 0 < ms <= {top_convergence_limit_ms} (got {sugm!r})"
+                )
         sffm = metrics.get("sandbox_full_fts_ms")
-        if not _is_finite_number(sffm) or not (0 < sffm <= 300000):
-            errors.append(f"sandbox_full_fts_ms must satisfy 0 < ms <= 300000 (got {sffm!r})")
+        if not _is_finite_number(sffm) or not (0 < sffm <= top_convergence_limit_ms):
+            errors.append(
+                f"sandbox_full_fts_ms must satisfy 0 < ms <= {top_convergence_limit_ms} (got {sffm!r})"
+            )
         swrm = metrics.get("sandbox_warm_restart_ms")
         if not _is_finite_number(swrm) or not (0 < swrm <= 3000):
             errors.append(f"sandbox_warm_restart_ms must satisfy 0 < ms <= 3000 (got {swrm!r})")
@@ -2218,6 +2258,19 @@ def validate_gate_metrics(
                         errors.append(
                             f"tracks_detail[{t_name!r}].passed must be true (got {t_info.get('passed')!r})"
                         )
+                    track_limit = (
+                        CANARY_FTS_ERA_CONVERGENCE_LIMIT_MS
+                        if _is_fts_era_canary_track(t_name)
+                        else CANARY_STANDARD_CONVERGENCE_LIMIT_MS
+                    )
+                    for field in CANARY_TRACK_CONVERGENCE_FIELDS:
+                        if field in t_info and t_info[field] is not None:
+                            val = t_info[field]
+                            if not _is_finite_number(val) or not (0 < val <= track_limit):
+                                errors.append(
+                                    f"tracks_detail[{t_name!r}].{field} must satisfy "
+                                    f"0 < ms <= {track_limit} (got {val!r})"
+                                )
         has_tracks_fields = (
             "tracks_executed" in metrics
             or "historical_backup_tracks_passed" in metrics
