@@ -809,7 +809,32 @@ class DomElement extends EventTargetMixin {
 
   get elements() {
     if (this.tagName !== 'FORM') return [];
-    return this.querySelectorAll('input, select, textarea, button');
+    const controls = this.querySelectorAll('input, select, textarea, button');
+    return new Proxy(controls, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'symbol' || prop in target || /^(?:0|[1-9]\d*)$/.test(String(prop))) {
+          return Reflect.get(target, prop, receiver);
+        }
+        const key = String(prop);
+        const matches = target.filter((el) => el.name === key || el.id === key);
+        if (matches.length === 0) return undefined;
+        if (matches.length === 1) return matches[0];
+        // RadioNodeList-compatible multi-control collection with `.value` getter/setter
+        return Object.defineProperty(matches, 'value', {
+          configurable: true,
+          get() {
+            const checkedRadio = matches.find((el) => el.type === 'radio' && el.checked);
+            return checkedRadio ? checkedRadio.value : (matches[0]?.value ?? '');
+          },
+          set(nextVal) {
+            const s = String(nextVal ?? '');
+            for (const el of matches) {
+              if (el.type === 'radio') el.checked = (el.value === s);
+            }
+          },
+        });
+      },
+    });
   }
 
   setAttribute(name, value) {
@@ -2195,7 +2220,7 @@ const DEFAULT_AUTH = Object.freeze({
   allLibraries: true,
   authorizedLibrariesCount: 0,
   hasHiddenLibraries: false,
-  version: 'v4.10.0',
+  version: 'v4.0.0',
   codename: '誓言',
   codenameQuote: '',
 });
@@ -2449,7 +2474,7 @@ function createSpaHarness(opts = {}) {
     if (p === '/admin/api/status') {
       return {
         libraries: 0, hiddenLibraries: 0, series: 0, books: 0, comicBytes: 0,
-        bgmMatched: 0, configured115: false, webdavAccounts: 0, version: currentAuth.version || 'v4.10.0',
+        bgmMatched: 0, configured115: false, webdavAccounts: 0, version: currentAuth.version || 'v4.0.0',
       };
     }
     if (p === '/admin/api/self-update/status') return { supported: true, state: 'idle' };
