@@ -193,6 +193,7 @@ WHERE user_id IN (?...)
 
 		// Identify strictly qualifying books (blank books produce ZERO writes).
 		var qualifyingIDs []string
+		var maybeCustomTitleIDs []string
 		qualManual := make(map[string]bool)
 		for _, bid := range chunk {
 			hasProg := len(progByBook[bid]) > 0
@@ -220,6 +221,36 @@ WHERE user_id IN (?...)
 			if hasProg || hasMeta || hasRL {
 				qualifyingIDs = append(qualifyingIDs, bid)
 				qualManual[bid] = hasMeta
+			} else if bm, ok := metaByBook[bid]; ok && strings.TrimSpace(bm.Title) != "" {
+				maybeCustomTitleIDs = append(maybeCustomTitleIDs, bid)
+			}
+		}
+		// Books with an unlocked custom/scraped title (old_title != old_filename_stem)
+		// also qualify for retention so CH-21 can preserve custom titles on restore.
+		if len(maybeCustomTitleIDs) > 0 {
+			cArgs := make([]any, len(maybeCustomTitleIDs))
+			for i, bid := range maybeCustomTitleIDs {
+				cArgs[i] = bid
+			}
+			if err := func() error {
+				rows, err := tx.QueryContext(ctx, ExpandInPlaceholders(`SELECT id, name FROM books WHERE id IN (?...)`, len(maybeCustomTitleIDs)), cArgs...)
+				if err != nil {
+					return err
+				}
+				defer rows.Close()
+				for rows.Next() {
+					var bid, bName string
+					if err := rows.Scan(&bid, &bName); err != nil {
+						return err
+					}
+					if bm, ok := metaByBook[bid]; ok && isCustomRetainedTitle(bm.Title, bName) {
+						qualifyingIDs = append(qualifyingIDs, bid)
+						qualManual[bid] = true
+					}
+				}
+				return rows.Err()
+			}(); err != nil {
+				return nil, err
 			}
 		}
 		if len(qualifyingIDs) == 0 {
@@ -390,6 +421,9 @@ WHERE series_id IN (?...)`, len(sChunk)), sArgs...)
 			} else if pm.extSourceID != "" && pm.extEntryID != "" {
 				payload.SeriesExtSourceID = pm.extSourceID
 				payload.SeriesExtEntryID = pm.extEntryID
+			}
+			if !qualManual[bid] && hasBM && isCustomRetainedTitle(bm.Title, bc.name) {
+				qualManual[bid] = true
 			}
 			if qualManual[bid] {
 				if hasBM {
@@ -625,7 +659,7 @@ func retainDeletedSeriesTx(ctx context.Context, tx *sql.Tx, libraryID, libraryNa
 			sm, hasSM := metaBySeries[sid]
 			hasCol := len(colsBySeries[sid]) > 0
 			hasMeta := sc.oneShotOverride
-			if hasSM && seriesMetaHasManualEdits(sm) {
+			if hasSM && (seriesMetaHasManualEdits(sm) || isCustomRetainedTitle(sm.Title, sc.name)) {
 				hasMeta = true
 			}
 			if !hasMeta {
@@ -649,6 +683,7 @@ func retainDeletedSeriesTx(ctx context.Context, tx *sql.Tx, libraryID, libraryNa
 			}
 
 			var payload RetainedPayload
+			payload.OrigSeriesName = strings.TrimSpace(sc.name)
 			payload.CollectionRefs = colsBySeries[sid]
 			var bgmID int64
 			var extSrc, extEntry string

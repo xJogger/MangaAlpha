@@ -307,6 +307,42 @@ func isCustomCoverSourceID(sourceID string) bool {
 	}
 }
 
+// stripKnownArchiveStem removes a trailing known archive extension (case-insensitive)
+// and surrounding whitespace while preserving non-extension dots in titles/folders
+// (such as "Dr. Stone" or "Re:Zero Vol.1").
+func stripKnownArchiveStem(name string) string {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return ""
+	}
+	for _, ext := range archiveSuffixes {
+		if len(trimmed) > len(ext) && hasSuffixASCIIFold(trimmed, ext) {
+			return strings.TrimSpace(trimmed[:len(trimmed)-len(ext)])
+		}
+	}
+	for _, ext := range []string{".kepub", ".cb7", ".7z"} {
+		if len(trimmed) > len(ext) && hasSuffixASCIIFold(trimmed, ext) {
+			return strings.TrimSpace(trimmed[:len(trimmed)-len(ext)])
+		}
+	}
+	return trimmed
+}
+
+// isCustomRetainedTitle reports whether oldTitle is a genuinely customized or
+// scraped title distinct from the old filename/folder stem (ignoring known
+// archive extensions and outer whitespace).
+func isCustomRetainedTitle(oldTitle, oldFileOrDirName string) bool {
+	title := strings.TrimSpace(oldTitle)
+	if title == "" {
+		return false
+	}
+	oldStem := stripKnownArchiveStem(oldFileOrDirName)
+	if oldStem == "" {
+		return false
+	}
+	return stripKnownArchiveStem(title) != oldStem
+}
+
 func seriesMetaHasManualEdits(m SeriesMetadata) bool {
 	if isManualOrigin(m.MatchOrigin) {
 		return true

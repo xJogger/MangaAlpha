@@ -489,6 +489,21 @@ func (s *Store) CollectionSeriesPage(
 	q SeriesQuery,
 	unpaged bool,
 ) ([]Series, int64, error) {
+	sink := q.SearchFallback
+	q.SearchFallback = nil
+	return runSearchWithCJKFallback(q.Search, sink, func(search string) ([]Series, int64, error) {
+		attempt := q
+		attempt.Search = search
+		return s.collectionSeriesPageExact(ctx, collectionID, attempt, unpaged)
+	})
+}
+
+func (s *Store) collectionSeriesPageExact(
+	ctx context.Context,
+	collectionID string,
+	q SeriesQuery,
+	unpaged bool,
+) ([]Series, int64, error) {
 	c, err := s.CollectionByID(ctx, collectionID)
 	if err != nil {
 		return nil, 0, err
@@ -1242,6 +1257,20 @@ ON CONFLICT(readlist_id,book_id) DO UPDATE SET position=excluded.position`,
 }
 
 func (s *Store) ReadListBooksPage(
+	ctx context.Context,
+	readListID string,
+	q BookQuery,
+) ([]Book, int64, error) {
+	sink := q.SearchFallback
+	q.SearchFallback = nil
+	return runSearchWithCJKFallback(q.Search, sink, func(search string) ([]Book, int64, error) {
+		attempt := q
+		attempt.Search = search
+		return s.readListBooksPageExact(ctx, readListID, attempt)
+	})
+}
+
+func (s *Store) readListBooksPageExact(
 	ctx context.Context,
 	readListID string,
 	q BookQuery,

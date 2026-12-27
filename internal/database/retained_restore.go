@@ -9,8 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-
-	"github.com/xJogger/fake-komga-115/internal/cjk"
 )
 
 func (s *Store) visibleTopLevelLibraries(ctx context.Context) ([]string, map[string]string, error) {
@@ -131,7 +129,7 @@ ORDER BY s.updated_at DESC, s.id ASC LIMIT 1`, len(libIDs)),
 		}
 		// 2c. CJK variant match via FTS5 series_search_fts (when ready) + Go NormalizeMatchKey verification.
 		if seriesReady, _ := s.SearchIndexReady(); rec.NormTitle != "" && rec.OrigName != "" && seriesReady {
-			if phrase := cjk.FTSQueryPhrase(rec.OrigName); phrase != "" {
+			if phrase := safeFTSQueryPhrase(rec.OrigName); phrase != "" {
 				rows, err := s.db.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT s.id, s.short_id, s.name, s.library_id, COALESCE(sm.title,'')
 FROM series_search_fts f
@@ -424,7 +422,7 @@ LIMIT 5`, len(libIDs)), append(append([]any{}, libArgs...), payload.OrigSeriesNa
 		if qSeed == "" {
 			qSeed = strings.TrimSpace(rec.OrigName)
 		}
-		if phrase := cjk.FTSQueryPhrase(qSeed); phrase != "" {
+		if phrase := safeFTSQueryPhrase(qSeed); phrase != "" {
 			rows, err := s.db.QueryContext(ctx, ExpandInPlaceholders(`
 SELECT b.id, b.short_id, b.series_id, s.short_id, s.name, b.name, b.library_id,
        COALESCE(sm.title,''), COALESCE(sm.bgm_subject_id,0), COALESCE(sm.ext_source_id,''), COALESCE(sm.ext_entry_id,'')
@@ -658,7 +656,7 @@ ON CONFLICT(user_id,book_id) DO UPDATE SET
 	return true, nil
 }
 
-func applyRetainedSeriesMeta(dst *SeriesMetadata, src *RetainedSeriesMetaSnapshot, seriesName string) {
+func applyRetainedSeriesMeta(dst *SeriesMetadata, src *RetainedSeriesMetaSnapshot, seriesName, oldSeriesName string) {
 	if src == nil {
 		return
 	}
@@ -703,23 +701,32 @@ func applyRetainedSeriesMeta(dst *SeriesMetadata, src *RetainedSeriesMetaSnapsho
 			dst.StatusLock = true
 		}
 	}
-	if src.TitleLock || (isManual && src.Title != "") {
+	customTitle := isCustomRetainedTitle(src.Title, oldSeriesName)
+	legacyManualTitle := strings.TrimSpace(oldSeriesName) == "" && isManual && strings.TrimSpace(src.Title) != ""
+	if src.TitleLock {
 		if strings.TrimSpace(src.Title) != "" {
 			dst.Title = strings.TrimSpace(src.Title)
 			dst.titleSourceProjection = ""
 		} else if dst.Title == "" {
 			dst.Title = seriesName
 		}
-		if src.TitleLock {
-			dst.TitleLock = true
+		dst.TitleLock = true
+	} else if !dst.TitleLock && (customTitle || legacyManualTitle) {
+		if strings.TrimSpace(src.Title) != "" {
+			dst.Title = strings.TrimSpace(src.Title)
+			dst.titleSourceProjection = ""
 		}
 	}
-	if src.TitleSortLock || (isManual && src.TitleSort != "") {
+	customTitleSort := isCustomRetainedTitle(src.TitleSort, oldSeriesName)
+	legacyManualTitleSort := strings.TrimSpace(oldSeriesName) == "" && isManual && strings.TrimSpace(src.TitleSort) != ""
+	if src.TitleSortLock {
 		if strings.TrimSpace(src.TitleSort) != "" {
 			dst.TitleSort = strings.TrimSpace(src.TitleSort)
 		}
-		if src.TitleSortLock {
-			dst.TitleSortLock = true
+		dst.TitleSortLock = true
+	} else if !dst.TitleSortLock && (customTitleSort || legacyManualTitleSort) {
+		if strings.TrimSpace(src.TitleSort) != "" {
+			dst.TitleSort = strings.TrimSpace(src.TitleSort)
 		}
 	}
 	if src.SummaryLock || (isManual && src.Summary != "") {
@@ -812,16 +819,25 @@ func applyRetainedSeriesMeta(dst *SeriesMetadata, src *RetainedSeriesMetaSnapsho
 	}
 }
 
-func applyRetainedBookMeta(dst *BookMetadata, src *RetainedBookMetaSnapshot) {
+func applyRetainedBookMeta(dst *BookMetadata, src *RetainedBookMetaSnapshot, oldFileName string) {
 	if src == nil {
 		return
 	}
 	isManual := isManualOrigin(src.MatchOrigin)
-	if src.TitleLock || (isManual && src.Title != "") || src.ExplicitEmpty&bookTitleOverride != 0 {
+	customTitle := isCustomRetainedTitle(src.Title, oldFileName)
+	legacyManualTitle := strings.TrimSpace(oldFileName) == "" && isManual && strings.TrimSpace(src.Title) != ""
+	if src.TitleLock {
 		dst.Title = src.Title
 		dst.explicitEmpty |= src.ExplicitEmpty & bookTitleOverride
-		if src.TitleLock {
-			dst.TitleLock = true
+		dst.TitleLock = true
+	} else if !dst.TitleLock {
+		switch {
+		case customTitle || legacyManualTitle:
+			dst.Title = strings.TrimSpace(src.Title)
+			dst.explicitEmpty |= src.ExplicitEmpty & bookTitleOverride
+		case src.ExplicitEmpty&bookTitleOverride != 0 && strings.TrimSpace(src.Title) == "":
+			dst.Title = ""
+			dst.explicitEmpty |= bookTitleOverride
 		}
 	}
 	if src.SummaryLock || (isManual && src.Summary != "") || src.ExplicitEmpty&bookSummaryOverride != 0 {
@@ -944,7 +960,8 @@ WHERE s.id=?`, targetID).Scan(&series.ID, &series.ShortID, &series.LibraryID, &s
 			if err != nil {
 				return RetainedRestoreResult{}, err
 			}
-			applyRetainedSeriesMeta(&current, payload.SeriesMeta, series.Name)
+			oldSeriesName := firstNonEmpty(strings.TrimSpace(payload.OrigSeriesName), strings.TrimSpace(rec.OrigName))
+			applyRetainedSeriesMeta(&current, payload.SeriesMeta, series.Name, oldSeriesName)
 			if err := upsertSeriesMetadataAndTaxonomyTx(ctx, tx, current, now); err != nil {
 				return RetainedRestoreResult{}, err
 			}
@@ -1051,7 +1068,7 @@ WHERE b.id=?`, targetID).Scan(&bookID, &seriesID); err != nil {
 
 	if payload.BookMeta != nil {
 		changed, err := updateBookMetadataTx(ctx, tx, bookID, func(m *BookMetadata) error {
-			applyRetainedBookMeta(m, payload.BookMeta)
+			applyRetainedBookMeta(m, payload.BookMeta, strings.TrimSpace(rec.OrigFileName))
 			return nil
 		})
 		if err != nil {

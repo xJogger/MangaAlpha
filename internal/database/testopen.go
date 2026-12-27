@@ -2,7 +2,6 @@ package database
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -104,7 +103,7 @@ func OpenTestStore(tb testing.TB, path string) (*Store, error) {
 		dsnQuery = strings.Replace(dsnQuery, "_pragma=cache_size(-16384)", "_pragma=cache_size(-2048)", 1)
 	}
 	dsn := SQLiteFileURI(path, dsnQuery)
-	db, err := sql.Open("sqlite", dsn)
+	db, err := openSQLiteDriverWithConfig("sqlite", dsn, nil)
 	if err != nil {
 		return nil, err
 	}
