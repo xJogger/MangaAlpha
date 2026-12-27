@@ -38,11 +38,23 @@ RE_EXTRACT_SLICE = re.compile(r"\bextractSlice\b")
 RE_READ_FILE_SYNC = re.compile(r"\breadFileSync\b|\b(?:fs\.)?promises\.readFile\b")
 RE_FS_PROMISES_IMPORT = re.compile(r"""(?:require\s*\(\s*|from\s+)['"](?:node:)?fs/promises['"]""")
 RE_READ_FILE_CALL = re.compile(r"\breadFile\s*\(")
+RE_SNEAKY_FS_WRAPPER = re.compile(
+    r"\b(?:fs\.)?openSync\s*\(|\b(?:fs\.)?readSync\s*\(|\b(?:fs\.)?createReadStream\s*\(|\b(?:fs\.)?promises\.open\s*\("
+)
+RE_REDACTED_SECRET_BACKDOOR = re.compile(r"<REDACTED_SECRET>")
 
 REWRITE_HINT = (
     "禁止新增水泥测试（extractSlice 或 readFileSync / fs.promises.readFile 源码字面正则断言）。"
     "请改写为：(1) 直接导入运行期公开模块（如 `MA.*` / `window.__MA_INTERNAL__` / 导出的 ESM/CJS 函数）执行行为断言；"
     "或 (2) 编写针对服务端的 HTTP 黑盒契约测试。"
+)
+SNEAKY_WRAPPER_HINT = (
+    "禁止使用 fs.openSync / fs.readSync / fs.createReadStream / fs.promises.open 换皮包装器规避水泥测试门禁。"
+    "纯 UI 测试请走 MA.* 运行时；合法跨语言/CSS 静态架构门禁请光明正大登记在 invariants-gate.test.cjs 并使用原生 fs.readFileSync。"
+)
+REDACTED_BACKDOOR_HINT = (
+    "禁止在测试断言中写入 '<REDACTED_SECRET>' 豁免/吞错后门（如放行 STALE_SEAL 印章失配），"
+    "严防生产门禁被脱敏占位符静默绕过。"
 )
 
 
@@ -53,6 +65,10 @@ class CementFileScan:
     read_file_sync: int
     first_extract_slice_line: int
     first_read_file_sync_line: int
+    sneaky_wrapper_hits: int = 0
+    first_sneaky_wrapper_line: int = 0
+    redacted_backdoor_hits: int = 0
+    first_redacted_backdoor_line: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -365,8 +381,19 @@ def scan_test_file(rel_path: str, src: str) -> CementFileScan:
     code_only = strip_js_comments_and_strings(src)
     es_hits = 0
     rf_hits = 0
+    sneaky_hits = 0
+    backdoor_hits = 0
     first_es_line = 0
     first_rf_line = 0
+    first_sneaky_line = 0
+    first_backdoor_line = 0
+
+    for line_no, line in enumerate(no_comments.splitlines(), start=1):
+        bd_matches = RE_REDACTED_SECRET_BACKDOOR.findall(line)
+        if bd_matches:
+            if first_backdoor_line == 0:
+                first_backdoor_line = line_no
+            backdoor_hits += len(bd_matches)
 
     for line_no, line in enumerate(code_only.splitlines(), start=1):
         es_matches = RE_EXTRACT_SLICE.findall(line)
@@ -380,6 +407,12 @@ def scan_test_file(rel_path: str, src: str) -> CementFileScan:
             if first_rf_line == 0:
                 first_rf_line = line_no
             rf_hits += len(rf_matches)
+
+        sneaky_matches = RE_SNEAKY_FS_WRAPPER.findall(line)
+        if sneaky_matches:
+            if first_sneaky_line == 0:
+                first_sneaky_line = line_no
+            sneaky_hits += len(sneaky_matches)
 
         if imports_fs_promises:
             # Subtract any promises.readFile already counted above to avoid double-counting.
@@ -397,6 +430,10 @@ def scan_test_file(rel_path: str, src: str) -> CementFileScan:
         read_file_sync=rf_hits,
         first_extract_slice_line=first_es_line,
         first_read_file_sync_line=first_rf_line,
+        sneaky_wrapper_hits=sneaky_hits,
+        first_sneaky_wrapper_line=first_sneaky_line,
+        redacted_backdoor_hits=backdoor_hits,
+        first_redacted_backdoor_line=first_backdoor_line,
     )
 
 
@@ -531,6 +568,36 @@ def evaluate_cement(
 
     for scan in scans:
         rel = scan.rel_path
+        if scan.sneaky_wrapper_hits > 0:
+            findings.append(
+                {
+                    "code": "SNEAKY_FS_READ_WRAPPER",
+                    "message": (
+                        f"{rel}:{scan.first_sneaky_wrapper_line}: test uses disguised low-level fs read wrapper "
+                        f"(openSync/readSync/createReadStream/promises.open, hits={scan.sneaky_wrapper_hits})"
+                    ),
+                    "file": rel,
+                    "line": scan.first_sneaky_wrapper_line,
+                    "severity": "error",
+                    "fixable": True,
+                    "hint": SNEAKY_WRAPPER_HINT,
+                }
+            )
+        if scan.redacted_backdoor_hits > 0:
+            findings.append(
+                {
+                    "code": "REDACTED_SECRET_GATE_BACKDOOR",
+                    "message": (
+                        f"{rel}:{scan.first_redacted_backdoor_line}: test contains '<REDACTED_SECRET>' "
+                        f"assertion backdoor (hits={scan.redacted_backdoor_hits})"
+                    ),
+                    "file": rel,
+                    "line": scan.first_redacted_backdoor_line,
+                    "severity": "error",
+                    "fixable": True,
+                    "hint": REDACTED_BACKDOOR_HINT,
+                }
+            )
         if rel not in ratchet_files:
             if scan.extract_slice > 0 or scan.read_file_sync > 0:
                 first_line = min(

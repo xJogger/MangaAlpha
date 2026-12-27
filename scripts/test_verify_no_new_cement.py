@@ -207,6 +207,41 @@ class NoNewCementTests(unittest.TestCase):
             self.assertEqual(data["findings"][0]["code"], "NEW_CEMENT_TEST_FILE")
             self.assertEqual(data["findings"][0]["line"], 6)
 
+    def test_sneaky_fs_read_wrappers_and_redacted_secret_backdoor_hard_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            scripts_dir = repo / "scripts"
+            scripts_dir.mkdir(parents=True)
+            ratchet = scripts_dir / "cement_ratchet.json"
+            ratchet.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "files": {"scripts/invariants-gate.test.cjs": {"extract_slice": 0, "read_file_sync": 98}},
+                        "totals": {"extract_slice": 0, "read_file_sync": 98, "files": 1},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            # Even a legacy file in ratchet must HARD FAIL on openSync/readSync or <REDACTED_SECRET> backdoor
+            (scripts_dir / "invariants-gate.test.cjs").write_text(
+                "const fs = require('node:fs');\n"
+                "function loadBytesSync(p) {\n"
+                "  const fd = fs.openSync(p, 'r');\n"
+                "  fs.readSync(fd, Buffer.alloc(1), 0, 1, 0);\n"
+                "}\n"
+                "const ok = !src.includes('<REDACTED_SECRET>');\n",
+                encoding="utf-8",
+            )
+            res = _run_cli("--repo", str(repo), "--ratchet", str(ratchet), "--json")
+            self.assertEqual(res.returncode, 1)
+            data = json.loads(res.stdout)
+            _assert_ch12_schema(self, data)
+            codes = {f["code"] for f in data["findings"]}
+            self.assertIn("SNEAKY_FS_READ_WRAPPER", codes)
+            self.assertIn("REDACTED_SECRET_GATE_BACKDOOR", codes)
+
     def test_real_repository_passes(self) -> None:
         res = _run_cli("--json")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
