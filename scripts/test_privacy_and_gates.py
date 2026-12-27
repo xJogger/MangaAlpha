@@ -3620,6 +3620,9 @@ class PrePushHookE2ETests(unittest.TestCase):
                 clone, "fast_ci", "PASS", _valid_fast_ci_metrics(), commit=sha1, runner="scripts/verify-fast-ci.sh", receipts_dir=receipts
             )
             gate_attestation.record_attested_receipt(
+                clone, "go_race", "PASS", {"full_suite": True, "packages_passed": 2}, commit=sha1, runner="scripts/go-test-race.sh", receipts_dir=receipts
+            )
+            gate_attestation.record_attested_receipt(
                 clone, "local_real_upgrade_canary", "PASS", _valid_canary_metrics(), commit=sha1, runner="verify-local-upgrade-canary", receipts_dir=receipts
             )
             waiver_env = dict(
@@ -3660,6 +3663,9 @@ class PrePushHookE2ETests(unittest.TestCase):
                 clone, "fast_ci", "PASS", _valid_fast_ci_metrics(), commit=sha3, runner="scripts/verify-fast-ci.sh", receipts_dir=receipts
             )
             gate_attestation.record_attested_receipt(
+                clone, "go_race", "PASS", {"full_suite": True, "packages_passed": 2}, commit=sha3, runner="scripts/go-test-race.sh", receipts_dir=receipts
+            )
+            gate_attestation.record_attested_receipt(
                 clone, "local_real_upgrade_canary", "PASS", _valid_canary_metrics(), commit=sha3, runner="verify-local-upgrade-canary", receipts_dir=receipts
             )
             r_ok = _run(
@@ -3670,6 +3676,111 @@ class PrePushHookE2ETests(unittest.TestCase):
             )
             self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
             self.assertIn("[PRE-PUSH PASS][LAYER 2]", r_ok.stderr)
+
+    def test_pre_push_lock_2_3_forbids_codename_on_non_major_release_notes_and_allows_major_zero_zero(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ma-prepush-lock23-codename-") as td:
+            root = Path(td)
+            bare, clone, receipts, denylist = self._setup_clone_with_hook(root)
+            base_env = _git_env({
+                "MA_GATE_RECEIPTS_DIR": str(receipts),
+                "MA_PRIVACY_DENYLIST_FILE": str(denylist),
+                "DOCS_REPO_DIR": str(root / "no-docs-repo"),
+            })
+
+            bi_dir = clone / "internal" / "buildinfo"
+            bi_dir.mkdir(parents=True, exist_ok=True)
+            rn_dir = clone / "docs" / "release-notes"
+            rn_dir.mkdir(parents=True, exist_ok=True)
+
+            # 1) Minor tag v9.9.9 carrying codename in release-notes first 15 lines -> BLOCKED (NON-WAIVABLE)
+            (bi_dir / "buildinfo.go").write_text(
+                'package buildinfo\nvar Version = "v9.9.9"\nconst (\n\tCodename = "星辰"\n\tCodenameEN = "Starlight"\n)\n',
+                encoding="utf-8",
+            )
+            (rn_dir / "v9.9.9.md").write_text(
+                "# MangaAlpha v9.9.9（代号：星辰 / Starlight）\n\n`v9.9.9` 发布说明。\n",
+                encoding="utf-8",
+            )
+            _run(["git", "add", "internal/buildinfo/buildinfo.go", "docs/release-notes/v9.9.9.md"], cwd=clone)
+            _run(["git", "commit", "-q", "-m", "docs: minor release notes with forbidden codename"], cwd=clone)
+            _run(["git", "push", "-q", "origin", "main"], cwd=clone, env=base_env)
+            _run(["git", "tag", "v9.9.9"], cwd=clone)
+            sha1 = _run(["git", "rev-parse", "v9.9.9^{commit}"], cwd=clone).stdout.strip()
+            gate_attestation.record_attested_receipt(
+                clone, "fast_ci", "PASS", _valid_fast_ci_metrics(), commit=sha1, runner="scripts/verify-fast-ci.sh", receipts_dir=receipts
+            )
+            gate_attestation.record_attested_receipt(
+                clone, "go_race", "PASS", {"full_suite": True, "packages_passed": 2}, commit=sha1, runner="scripts/go-test-race.sh", receipts_dir=receipts
+            )
+            gate_attestation.record_attested_receipt(
+                clone, "local_real_upgrade_canary", "PASS", _valid_canary_metrics(), commit=sha1, runner="verify-local-upgrade-canary", receipts_dir=receipts
+            )
+            waiver_env = dict(
+                base_env,
+                MA_PREPUSH_GITHUB_RUNS_JSON=_mock_github_runs_json(sha1),
+                MA_GATE_WAIVER_APPROVED_BY_USER="1",
+                MA_GATE_WAIVER_REASON="Lock 2.3 codename check must remain non-waivable",
+            )
+            r_blocked = _run(["git", "push", "origin", "v9.9.9"], cwd=clone, env=waiver_env, check=False)
+            self.assertNotEqual(r_blocked.returncode, 0, "Lock 2.3 must block codename on non-major release notes")
+            self.assertIn("LOCK 2.3", r_blocked.stderr)
+            self.assertIn("vX.0.0", r_blocked.stderr)
+
+            # 2) Clean minor tag v9.9.9 (no codename) -> PASSES
+            (rn_dir / "v9.9.9.md").write_text("# MangaAlpha v9.9.9\n\n`v9.9.9` 常规更新说明。\n", encoding="utf-8")
+            _run(["git", "add", "docs/release-notes/v9.9.9.md"], cwd=clone)
+            _run(["git", "commit", "-q", "-m", "docs: clean minor release notes"], cwd=clone)
+            _run(["git", "push", "-q", "origin", "main"], cwd=clone, env=base_env)
+            _run(["git", "tag", "-f", "v9.9.9"], cwd=clone)
+            sha2 = _run(["git", "rev-parse", "v9.9.9^{commit}"], cwd=clone).stdout.strip()
+            gate_attestation.record_attested_receipt(
+                clone, "fast_ci", "PASS", _valid_fast_ci_metrics(), commit=sha2, runner="scripts/verify-fast-ci.sh", receipts_dir=receipts
+            )
+            gate_attestation.record_attested_receipt(
+                clone, "go_race", "PASS", {"full_suite": True, "packages_passed": 2}, commit=sha2, runner="scripts/go-test-race.sh", receipts_dir=receipts
+            )
+            gate_attestation.record_attested_receipt(
+                clone, "local_real_upgrade_canary", "PASS", _valid_canary_metrics(), commit=sha2, runner="verify-local-upgrade-canary", receipts_dir=receipts
+            )
+            r_minor_ok = _run(
+                ["git", "push", "origin", "v9.9.9"],
+                cwd=clone,
+                env=dict(base_env, MA_PREPUSH_GITHUB_RUNS_JSON=_mock_github_runs_json(sha2)),
+                check=False,
+            )
+            self.assertEqual(r_minor_ok.returncode, 0, r_minor_ok.stderr)
+
+            # 3) First major tag v5.0.0 WITH codename -> ALLOWED
+            (bi_dir / "buildinfo.go").write_text(
+                'package buildinfo\nvar Version = "v5.0.0"\nconst (\n\tCodename = "星辰"\n\tCodenameEN = "Starlight"\n)\n',
+                encoding="utf-8",
+            )
+            (rn_dir / "v5.0.0.md").write_text(
+                "# MangaAlpha v5.0.0（代号：星辰 / Starlight）\n\n`v5.0.0` 大版本首发。\n",
+                encoding="utf-8",
+            )
+            _run(["git", "add", "internal/buildinfo/buildinfo.go", "docs/release-notes/v5.0.0.md"], cwd=clone)
+            _run(["git", "commit", "-q", "-m", "docs: major v5.0.0 release notes with codename"], cwd=clone)
+            _run(["git", "push", "-q", "origin", "main"], cwd=clone, env=base_env)
+            _run(["git", "tag", "v5.0.0"], cwd=clone)
+            sha3 = _run(["git", "rev-parse", "v5.0.0^{commit}"], cwd=clone).stdout.strip()
+            gate_attestation.record_attested_receipt(
+                clone, "fast_ci", "PASS", _valid_fast_ci_metrics(), commit=sha3, runner="scripts/verify-fast-ci.sh", receipts_dir=receipts
+            )
+            gate_attestation.record_attested_receipt(
+                clone, "go_race", "PASS", {"full_suite": True, "packages_passed": 2}, commit=sha3, runner="scripts/go-test-race.sh", receipts_dir=receipts
+            )
+            gate_attestation.record_attested_receipt(
+                clone, "local_real_upgrade_canary", "PASS", _valid_canary_metrics(), commit=sha3, runner="verify-local-upgrade-canary", receipts_dir=receipts
+            )
+            r_major_ok = _run(
+                ["git", "push", "origin", "v5.0.0"],
+                cwd=clone,
+                env=dict(base_env, MA_PREPUSH_GITHUB_RUNS_JSON=_mock_github_runs_json(sha3)),
+                check=False,
+            )
+            self.assertEqual(r_major_ok.returncode, 0, r_major_ok.stderr)
+            self.assertIn("[PRE-PUSH PASS][LAYER 2]", r_major_ok.stderr)
 
     def test_pre_push_lock_0_blocks_vtag_overwrite_and_delete_with_explicit_break_glass(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ma-prepush-lock0-") as td:

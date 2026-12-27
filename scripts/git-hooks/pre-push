@@ -740,6 +740,7 @@ PY
 
   # INVARIANT(§6.13): Lock 2.3 requires a non-empty docs/release-notes/vX.Y.Z.md in the tagged commit
   # (when docs/release-notes exists in the repo) AND a non-empty changelog/vX.Y.Z.md draft when sibling docs repo exists.
+  # Generation codename boundary: ONLY v<MAJOR>.0.0 first major releases may label a codename in release notes / changelogs.
   if [[ "${vtag_name}" =~ ${FORMAL_SEMVER_TAG_RE} ]] && git -C "${REPO_ROOT}" ls-tree -d --name-only "${tagged_sha}" -- docs/release-notes 2>/dev/null | grep -qx "docs/release-notes"; then
     relnotes_rel="docs/release-notes/${vtag_name}.md"
     relnotes_ready=0
@@ -759,6 +760,50 @@ PY
         echo "========================================================================"
       } >&2
       exit 1
+    fi
+
+    if [[ ! "${vtag_name}" =~ ^v[0-9]+\.0\.0$ ]]; then
+      buildinfo_src="$(git -C "${REPO_ROOT}" cat-file -p "${tagged_sha}:internal/buildinfo/buildinfo.go" 2>/dev/null || true)"
+      relnotes_bad_hit="$(
+        git -C "${REPO_ROOT}" cat-file -p "${tagged_sha}:${relnotes_rel}" 2>/dev/null | \
+          BUILDINFO_SRC="${buildinfo_src}" python3 -c '
+import os, re, sys
+head_lines = sys.stdin.read().splitlines()[:15]
+buildinfo = os.environ.get("BUILDINFO_SRC", "")
+patterns = [
+    re.compile(r"代号"),
+    re.compile(r"\bCodename\b", re.IGNORECASE),
+    re.compile(r"「(?:誓言|长夜)」"),
+    re.compile(r"\(\s*\*{0,2}\"?(?:Oath|Vow|Long\s+Night)\"?\*{0,2}\s*\)", re.IGNORECASE),
+    re.compile(r"（\s*\*{0,2}「?(?:誓言|长夜)」?\*{0,2}\s*）"),
+]
+for m in re.finditer(r"^\s*Codename\s*=\s*\"([^\"]+)\"", buildinfo, re.MULTILINE):
+    val = m.group(1).strip()
+    if val:
+        patterns.append(re.compile(re.escape(val)))
+for m in re.finditer(r"^\s*CodenameEN\s*=\s*\"([^\"]+)\"", buildinfo, re.MULTILINE):
+    val = m.group(1).strip()
+    if val:
+        patterns.append(re.compile(r"\b" + re.escape(val) + r"\b", re.IGNORECASE))
+for idx, line in enumerate(head_lines, 1):
+    for pat in patterns:
+        if pat.search(line):
+            print(f"L{idx}: {line.strip()[:120]}")
+            sys.exit(0)
+'
+      )"
+      if [[ -n "${relnotes_bad_hit}" ]]; then
+        {
+          echo "========================================================================"
+          echo "[PRE-PUSH BLOCKED][LAYER 2][LOCK 2.3] 非大版本首发（非 vX.0.0）的发布说明严禁携带世代代号尾标!"
+          echo "  Tag   : ${vtag_name} (${tagged_sha:0:12})"
+          echo "  File  : ${relnotes_rel} (${relnotes_bad_hit})"
+          echo "  Rule  : 世代代号仅限软件/官网页脚常驻与 v<MAJOR>.0.0 大版本首发日志标注；请删除标题与首段代号后重新提交再推。"
+          echo "  Policy: Lock 2.3 is NON-WAIVABLE."
+          echo "========================================================================"
+        } >&2
+        exit 1
+      fi
     fi
   fi
 
@@ -790,6 +835,54 @@ PY
         echo "========================================================================"
       } >&2
       exit 1
+    fi
+
+    if [[ ! "${vtag_name}" =~ ^v[0-9]+\.0\.0$ ]]; then
+      buildinfo_src="${buildinfo_src:-$(git -C "${REPO_ROOT}" cat-file -p "${tagged_sha}:internal/buildinfo/buildinfo.go" 2>/dev/null || true)}"
+      changelog_bad_hit="$(
+        BUILDINFO_SRC="${buildinfo_src}" python3 - "${changelog_draft}" "${RESOLVED_DOCS_REPO_DIR}/docs/en/changelog/${vtag_name}.md" <<'PY'
+import os, re, sys
+from pathlib import Path
+buildinfo = os.environ.get("BUILDINFO_SRC", "")
+patterns = [
+    re.compile(r"代号"),
+    re.compile(r"\bCodename\b", re.IGNORECASE),
+    re.compile(r"「(?:誓言|长夜)」"),
+    re.compile(r"\(\s*\*{0,2}\"?(?:Oath|Vow|Long\s+Night)\"?\*{0,2}\s*\)", re.IGNORECASE),
+    re.compile(r"（\s*\*{0,2}「?(?:誓言|长夜)」?\*{0,2}\s*）"),
+]
+for m in re.finditer(r"^\s*Codename\s*=\s*\"([^\"]+)\"", buildinfo, re.MULTILINE):
+    val = m.group(1).strip()
+    if val:
+        patterns.append(re.compile(re.escape(val)))
+for m in re.finditer(r"^\s*CodenameEN\s*=\s*\"([^\"]+)\"", buildinfo, re.MULTILINE):
+    val = m.group(1).strip()
+    if val:
+        patterns.append(re.compile(r"\b" + re.escape(val) + r"\b", re.IGNORECASE))
+for arg in sys.argv[1:]:
+    p = Path(arg)
+    if not p.is_file():
+        continue
+    lines = p.read_text(encoding="utf-8", errors="replace").splitlines()[:25]
+    for idx, line in enumerate(lines, 1):
+        for pat in patterns:
+            if pat.search(line):
+                print(f"{p.name}:L{idx}: {line.strip()[:120]}")
+                sys.exit(0)
+PY
+      )"
+      if [[ -n "${changelog_bad_hit}" ]]; then
+        {
+          echo "========================================================================"
+          echo "[PRE-PUSH BLOCKED][LAYER 2][LOCK 2.3] 官网非大版本首发（非 vX.0.0）更新日志草稿严禁携带世代代号!"
+          echo "  Tag   : ${vtag_name} (${tagged_sha:0:12})"
+          echo "  Hit   : ${changelog_bad_hit}"
+          echo "  Rule  : 世代代号仅限软件/官网页脚常驻与 v<MAJOR>.0.0 首发日志标注；请先清理官网 changelog 导语/frontmatter 代号。"
+          echo "  Policy: Lock 2.3 is NON-WAIVABLE."
+          echo "========================================================================"
+        } >&2
+        exit 1
+      fi
     fi
   fi
 
