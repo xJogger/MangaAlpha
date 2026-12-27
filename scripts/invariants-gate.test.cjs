@@ -5625,6 +5625,103 @@ test('runtime invariant: §6.7 web/reader/host/ReaderDiagRegistry.ts transpiles 
   assert.ok(symDesc && symDesc.enumerable === false, 'internal provider registry symbol must remain non-enumerable');
 });
 
+test('runtime invariant: web/reader/host/KomgaHostBridge.ts auto-webtoon page sampling helpers exclude covers/tiny/wide pages and trigger at >=2x(2.5) or >=1x(3.5)', () => {
+  const bridgeTs = fs.readFileSync(path.join(HOST_DIR, 'KomgaHostBridge.ts'), 'utf8');
+  const ts = loadTypeScriptAPI();
+  assert.ok(ts, 'TypeScript compiler API must be available via ui-bundle.cjs loadTypeScriptAPI()');
+  const out = ts.transpileModule(bridgeTs, {
+    fileName: 'KomgaHostBridge.ts',
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2020,
+      strict: true,
+    },
+  });
+  assert.deepEqual(out.diagnostics || [], [], 'KomgaHostBridge.ts must transpile cleanly without syntax diagnostics');
+
+  const exportsObj = {};
+  const moduleObj = { exports: exportsObj };
+  const sessionStore = createStorageMock();
+  const mockWin = {
+    location: { pathname: '/reader/b1', search: '', hash: '', href: 'http://127.0.0.1:25600/reader/b1', origin: 'http://127.0.0.1:25600' },
+    history: { state: null, replaceState() {}, back() {} },
+    document: { referrer: '', addEventListener() {} },
+    sessionStorage: sessionStore,
+    addEventListener() {},
+    setTimeout: () => 0,
+    clearTimeout() {},
+  };
+  const stubRequire = (spec) => {
+    if (spec === './ReaderProgressAndStorageSync.ts') {
+      return {
+        RawLocalStorage: createStorageMock(),
+        ReaderProgressAndStorageSync: class {
+          cleanupLegacySeriesMapStorage() {}
+          hasUnconfirmedProgress() { return false; }
+          flushAllProgress() {}
+          async flushAllProgressAndWait() { return false; }
+        },
+      };
+    }
+    if (spec === './ReaderPageUrlPolicy.ts') {
+      return {
+        ReaderPageUrlPolicy: class {
+          initLowBandwidth() {}
+          clearWarmPage() {}
+        },
+      };
+    }
+    if (spec === './KomgaGraphqlShim.ts') {
+      return { KomgaGraphqlShim: class {} };
+    }
+    throw new Error(`unexpected runtime import in KomgaHostBridge.ts: ${spec}`);
+  };
+  const ctx = vm.createContext({
+    exports: exportsObj,
+    module: moduleObj,
+    require: stubRequire,
+    window: mockWin,
+    document: mockWin.document,
+    sessionStorage: sessionStore,
+    URL,
+    Map,
+    Set,
+    Number,
+    String,
+    Boolean,
+    Object,
+    Array,
+    JSON,
+    Date,
+    encodeURIComponent,
+    setTimeout: mockWin.setTimeout,
+    clearTimeout: mockWin.clearTimeout,
+  });
+  vm.runInContext(out.outputText, ctx, { filename: 'KomgaHostBridge.js' });
+
+  const { shouldRecordAutoWebtoonSample, isAutoWebtoonRatioTriggered } = moduleObj.exports;
+  assert.equal(typeof shouldRecordAutoWebtoonSample, 'function');
+  assert.equal(typeof isAutoWebtoonRatioTriggered, 'function');
+
+  // Cover page (index 0) with totalPages >= 4 and ratio < 2.2 is skipped
+  assert.equal(shouldRecordAutoWebtoonSample({ pageIndex: 0, naturalWidth: 800, naturalHeight: 1400, totalPages: 20 }), null);
+  // Short gallery (<4 pages) allows index 0
+  assert.equal(shouldRecordAutoWebtoonSample({ pageIndex: 0, naturalWidth: 800, naturalHeight: 2100, totalPages: 3 }), 2.625);
+  // Cover with extreme strip ratio >= 2.2 still counts
+  assert.equal(shouldRecordAutoWebtoonSample({ pageIndex: 0, naturalWidth: 800, naturalHeight: 2800, totalPages: 20 }), 3.5);
+  // Tiny decoration < 200px wide, wide spread (ratio < 1), negative index, or pageIndex >= 5 are skipped
+  assert.equal(shouldRecordAutoWebtoonSample({ pageIndex: 1, naturalWidth: 150, naturalHeight: 900, totalPages: 20 }), null);
+  assert.equal(shouldRecordAutoWebtoonSample({ pageIndex: 1, naturalWidth: 1600, naturalHeight: 1100, totalPages: 20 }), null);
+  assert.equal(shouldRecordAutoWebtoonSample({ pageIndex: -1, naturalWidth: 800, naturalHeight: 3200, totalPages: 20 }), null);
+  assert.equal(shouldRecordAutoWebtoonSample({ pageIndex: 5, naturalWidth: 800, naturalHeight: 3200, totalPages: 20 }), null);
+
+  // Ratio trigger rules: >= 2 pages with ratio >= 2.5 OR >= 1 page with ratio >= 3.5
+  assert.equal(isAutoWebtoonRatioTriggered(new Map([[1, 2.7]])), false);
+  assert.equal(isAutoWebtoonRatioTriggered(new Map([[1, 2.49], [2, 2.8]])), false);
+  assert.equal(isAutoWebtoonRatioTriggered(new Map([[1, 2.5], [2, 2.6]])), true);
+  assert.equal(isAutoWebtoonRatioTriggered(new Map([[3, 3.5]])), true);
+});
+
 // ---------------------------------------------------------------------------
 // Pure Frontend UI Tests Anti-Backslide Gate (Full-SPA Runtime Harness)
 // ---------------------------------------------------------------------------

@@ -5,33 +5,12 @@ const assert = require('node:assert/strict');
 const {
   bootSpaHarness,
   createSpaHarness,
-  DomElement,
   DomEvent,
   MockFile,
   MockFormData,
   mockResponse,
   createDeferred,
 } = require('./lib/spa-test-harness.cjs');
-
-// Standard HTMLFormControlsCollection named access (`form.elements.<name>`) for
-// forms in 45-admin-settings-users.js and 50-account-collections-history-kobo.js.
-const origFormElementsDesc = Object.getOwnPropertyDescriptor(DomElement.prototype, 'elements');
-if (origFormElementsDesc && typeof origFormElementsDesc.get === 'function') {
-  Object.defineProperty(DomElement.prototype, 'elements', {
-    configurable: true,
-    enumerable: false,
-    get() {
-      const list = origFormElementsDesc.get.call(this);
-      if (Array.isArray(list)) {
-        for (const el of list) {
-          if (el.name && !(el.name in list)) list[el.name] = el;
-          if (el.id && !(el.id in list)) list[el.id] = el;
-        }
-      }
-      return list;
-    },
-  });
-}
 
 const BASE_CACHE = Object.freeze({
   entries: {},

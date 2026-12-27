@@ -10,25 +10,6 @@ const {
 } = require('./lib/spa-test-harness.cjs');
 
 /**
- * Mirrors standard browser `HTMLFormControlsCollection` named access on a specific
- * form instance (`form.elements[name]`) without modifying the shared test harness.
- */
-function attachNamedFormElements(form) {
-  Object.defineProperty(form, 'elements', {
-    configurable: true,
-    get() {
-      const list = form.querySelectorAll('input, select, textarea, button');
-      for (const el of list) {
-        if (el.name && !(el.name in list)) {
-          list[el.name] = el;
-        }
-      }
-      return list;
-    },
-  });
-}
-
-/**
  * Attaches HTML5 constraint validation helpers (`checkValidity`/`reportValidity`)
  * to form controls inside a modal root for modals that invoke native validity checks.
  */
@@ -347,7 +328,6 @@ test('/admin?tab=settings removes show_nsfw checkbox and omits show_nsfw from PU
   h.assertNodePresent('#sys-settings-form a[href="/admin?tab=users"]');
   h.assertNodePresent('#sys-settings-form a[href="/account"]');
 
-  attachNamedFormElements(form);
   h.clearLogs();
   await h.submit(form);
 

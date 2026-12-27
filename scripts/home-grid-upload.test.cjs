@@ -176,20 +176,23 @@ test('#12 home poster alignment fills full rows across cols 2,3,5,7,8 and N 8,12
         return undefined;
       },
     });
-    const urls = hFetch.requests.map((r) => `${r.pathname}${r.search}`);
-    assert.ok(
-      urls.includes(`/api/v1/series?sort=lastModifiedDate,desc&size=${fc.expectedUpdated}`),
-      `expected updated pre-fetch size=${fc.expectedUpdated}, got ${urls.join(', ')}`,
-    );
-    assert.ok(
-      urls.includes(`/api/v1/series?sort=createdDate,desc&size=${fc.expectedAdded}`),
-      `expected added pre-fetch size=${fc.expectedAdded}, got ${urls.join(', ')}`,
-    );
-    assert.ok(
-      urls.includes(`/admin/api/bookshelf/continue-reading?size=${fc.expectedContinue}&merge_bangumi=0`),
-      `expected continue pre-fetch size=${fc.expectedContinue}, got ${urls.join(', ')}`,
-    );
-    hFetch.dispose();
+    try {
+      const urls = hFetch.requests.map((r) => `${r.pathname}${r.search}`);
+      assert.ok(
+        urls.includes(`/api/v1/series?sort=lastModifiedDate,desc&size=${fc.expectedUpdated}`),
+        `expected updated pre-fetch size=${fc.expectedUpdated}, got ${urls.join(', ')}`,
+      );
+      assert.ok(
+        urls.includes(`/api/v1/series?sort=createdDate,desc&size=${fc.expectedAdded}`),
+        `expected added pre-fetch size=${fc.expectedAdded}, got ${urls.join(', ')}`,
+      );
+      assert.ok(
+        urls.includes(`/admin/api/bookshelf/continue-reading?size=${fc.expectedContinue}&merge_bangumi=0`),
+        `expected continue pre-fetch size=${fc.expectedContinue}, got ${urls.join(', ')}`,
+      );
+    } finally {
+      hFetch.dispose();
+    }
   }
 
   // Helper to mount a real poster-grid DOM node and run alignHomeGridElement
