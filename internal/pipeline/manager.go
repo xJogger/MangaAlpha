@@ -273,7 +273,7 @@ VALUES(?,?,?,'queued','queued',?)`, runID, libraryID, trigger, now); err != nil 
 	}
 	run, err := m.store.PipelineRunByID(ctx, runID)
 	if err != nil {
-		m.releaseQueued(libraryID)
+		m.abortUnqueuedRun(libraryID, runID, err)
 		return database.PipelineRun{}, err
 	}
 	select {

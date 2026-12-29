@@ -139,6 +139,8 @@ type ArchiveIndex struct {
 	biEncGen                 uint64
 	biEncCancel              context.CancelFunc
 	biEncDoneCh              chan struct{}
+	biEncDeferred            bool
+	biEncPendingSig          string
 	upgradeCancel            context.CancelFunc
 	upgradeDoneCh            chan struct{}
 	upgradeWg                sync.WaitGroup
@@ -158,6 +160,10 @@ type ArchiveIndex struct {
 }
 
 func NewArchiveIndex(dir string, logger *slog.Logger) (*ArchiveIndex, error) {
+	return newArchiveIndex(dir, logger, false)
+}
+
+func newArchiveIndex(dir string, logger *slog.Logger, deferBiEncoder bool) (*ArchiveIndex, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
@@ -166,12 +172,13 @@ func NewArchiveIndex(dir string, logger *slog.Logger) (*ArchiveIndex, error) {
 		return nil, err
 	}
 	idx := &ArchiveIndex{
-		dir:        dir,
-		dbPath:     filepath.Join(dir, "bangumi-archive.db"),
-		ftsPath:    filepath.Join(dir, ftsCompanionFilename),
-		metaURL:    DefaultArchiveMetaURL,
-		httpClient: client,
-		logger:     logger,
+		dir:           dir,
+		dbPath:        filepath.Join(dir, "bangumi-archive.db"),
+		ftsPath:       filepath.Join(dir, ftsCompanionFilename),
+		metaURL:       DefaultArchiveMetaURL,
+		httpClient:    client,
+		logger:        logger,
+		biEncDeferred: deferBiEncoder,
 	}
 	cleanupStaleFTSTempFiles(dir)
 	idx.mountAndScheduleUpgradeIfNeeded()
@@ -277,6 +284,7 @@ func (a *ArchiveIndex) Close() error {
 	a.ftsDB = nil
 	a.ftsSig = ""
 	a.biEncSig = ""
+	a.biEncPendingSig = ""
 	a.mu.Unlock()
 	a.ftsReadMu.Unlock()
 	a.clearBiEncoder()

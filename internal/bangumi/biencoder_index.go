@@ -131,6 +131,7 @@ func (a *ArchiveIndex) cancelAndWaitBiEncoder() {
 	a.mu.Lock()
 	cancel := a.biEncCancel
 	a.biEncCancel = nil
+	a.biEncPendingSig = ""
 	a.biEncGen++
 	a.mu.Unlock()
 	if cancel != nil {
@@ -139,20 +140,59 @@ func (a *ArchiveIndex) cancelAndWaitBiEncoder() {
 	a.biEncWg.Wait()
 }
 
+// EnableBackgroundBiEncoder lifts startup deferral (used by NewServiceDeferred /
+// StartBackgroundLoops once UpgradeMaintenanceGate opens) so heavy neural
+// bi-encoder indexing never competes with main_db_upgrade for CPU or RAM on
+// constrained 768 MiB devices, and triggers any deferred build.
+func (a *ArchiveIndex) EnableBackgroundBiEncoder() {
+	if a == nil {
+		return
+	}
+	a.biEncOpMu.Lock()
+	a.mu.Lock()
+	wasDeferred := a.biEncDeferred
+	a.biEncDeferred = false
+	pendingSig := a.biEncPendingSig
+	a.biEncPendingSig = ""
+	ready := !a.closed && a.status.Ready && a.db != nil
+	a.mu.Unlock()
+	a.biEncOpMu.Unlock()
+
+	if wasDeferred && ready && pendingSig != "" {
+		a.syncBiEncoderAsync(pendingSig)
+	}
+}
+
 // syncBiEncoderAsync launches a single-flight background goroutine tracked by
 // biEncWg to load or dynamically compute per-subject 64-bit/64d bi-encoder
 // fingerprints for the currently mounted bangumi-archive.db. Any previous
 // in-flight build is canceled and drained via biEncWg.Wait() outside locks
 // before overwriting biEncDoneCh and spawning a replacement worker.
 func (a *ArchiveIndex) syncBiEncoderAsync(dbFingerprint string) {
-	eng := DefaultMicroEngine()
-	if a == nil || eng == nil || !eng.HasBiEncoder() {
+	if a == nil {
 		return
 	}
-	modelCRC := eng.CRC32()
 
 	a.biEncOpMu.Lock()
 	defer a.biEncOpMu.Unlock()
+
+	a.mu.Lock()
+	if a.closed || !a.status.Ready || a.db == nil {
+		a.mu.Unlock()
+		return
+	}
+	if a.biEncDeferred {
+		a.biEncPendingSig = dbFingerprint
+		a.mu.Unlock()
+		return
+	}
+	a.mu.Unlock()
+
+	eng := DefaultMicroEngine()
+	if eng == nil || !eng.HasBiEncoder() {
+		return
+	}
+	modelCRC := eng.CRC32()
 
 	a.mu.Lock()
 	if a.closed || !a.status.Ready || a.db == nil {
@@ -533,11 +573,11 @@ func (a *ArchiveIndex) runBackgroundBiEncoderBuild(
 		aliasesJSON string
 	}
 
-	const chunkSQL = `SELECT id, coalesce(is_series, 0), name, name_cn, aliases_json FROM bgm_subjects WHERE id > ? ORDER BY id ASC LIMIT 4000`
+	const chunkSQL = `SELECT id, coalesce(is_series, 0), name, name_cn, aliases_json FROM bgm_subjects WHERE id > ? ORDER BY id ASC LIMIT 1000`
 
 	var (
 		lastID     int64
-		batch      = make([]rawSubj, 0, 4000)
+		batch      = make([]rawSubj, 0, 1000)
 		aliases    []database.AlternateTitle
 		titlesBuf  = make([]string, 0, 3)
 		sigs       []uint64

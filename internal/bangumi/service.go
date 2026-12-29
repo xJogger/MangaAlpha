@@ -98,7 +98,7 @@ func NewServiceDeferred(store *database.Store, dataDir string, logger *slog.Logg
 }
 
 func newService(store *database.Store, dataDir string, logger *slog.Logger, startBackground bool) (*Service, error) {
-	archiveIdx, err := NewArchiveIndex(dataDir, logger)
+	archiveIdx, err := newArchiveIndex(dataDir, logger, !startBackground)
 	if err != nil {
 		return nil, err
 	}
@@ -187,10 +187,10 @@ func (s *Service) StartBackgroundLoops() {
 	s.mu.Unlock()
 
 	go s.rankWorker(pending)
-	// Startup check: only runs full-field sync if a newly present archive has not been synced yet.
 	if enqueue != nil {
 		enqueue(false)
 	}
+	s.archive.EnableBackgroundBiEncoder()
 	go s.archiveScheduleLoop()
 }
 
