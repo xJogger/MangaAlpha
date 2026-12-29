@@ -264,6 +264,16 @@
         "docker"
       ]
     },
+    "internal/pagefavorites": {
+      "invariant_shards": [
+        "docs/invariants/01-shelf-http-and-auth.md",
+        "docs/invariants/02-sqlite-tx-and-multi-db-schemas.md"
+      ],
+      "gcp_stages": [
+        "soak",
+        "docker"
+      ]
+    },
     "internal/perfbench": {
       "invariant_shards": [
         "docs/invariants/02-sqlite-tx-and-multi-db-schemas.md"
