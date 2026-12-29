@@ -386,7 +386,7 @@ internal class ReaderPageStore private constructor(
                                 lowBw = false,
                                 offloadKey = req.canonicalKey(),
                             )
-                            desired.putIfAbsent(wKey, WindowPrefetchEntry(book, target.page, req))
+                            if (!desired.containsKey(wKey)) desired[wKey] = WindowPrefetchEntry(book, target.page, req)
                         }
                     } else {
                         val wKey = WindowPrefetchKey(
@@ -395,7 +395,7 @@ internal class ReaderPageStore private constructor(
                             lowBw = currentLowBw,
                             offloadKey = "",
                         )
-                        desired.putIfAbsent(wKey, WindowPrefetchEntry(book, target.page, null))
+                        if (!desired.containsKey(wKey)) desired[wKey] = WindowPrefetchEntry(book, target.page, null)
                     }
                 }
 
