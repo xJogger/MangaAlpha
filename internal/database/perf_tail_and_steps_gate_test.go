@@ -877,7 +877,7 @@ FROM series s CROSS JOIN v`); err != nil {
 	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	bgCtx, bgCancel := context.WithCancel(ctx)
 	var bgWG sync.WaitGroup
-	var scopedCycles, ftsCycles atomic.Int64
+	var scopedCycles, ftsCycles, bgErrCount atomic.Int64
 	var bgErrMu sync.Mutex
 	var bgErrors []string
 
@@ -885,6 +885,7 @@ FROM series s CROSS JOIN v`); err != nil {
 		if err == nil || bgCtx.Err() != nil {
 			return
 		}
+		bgErrCount.Add(1)
 		bgErrMu.Lock()
 		if len(bgErrors) < 10 {
 			bgErrors = append(bgErrors, fmt.Sprintf("%s: %v", op, err))
@@ -1068,6 +1069,13 @@ FROM series s CROSS JOIN v`); err != nil {
 	fgReadWG.Wait()
 	readsDone.Store(true)
 	fgWriteWG.Wait()
+	// Under -race on constrained CI runners, foreground reads/writes can finish before
+	// the first DrainSearchFTSDirty pass completes; wait (bounded) so bgCancel() does
+	// not abort that first FTS cycle mid-flight before contention is counted.
+	ftsDrainStart := time.Now()
+	for (scopedCycles.Load() == 0 || ftsCycles.Load() == 0) && bgErrCount.Load() == 0 && time.Since(ftsDrainStart) < 30*time.Second {
+		time.Sleep(10 * time.Millisecond)
+	}
 	bgCancel()
 	bgWG.Wait()
 
