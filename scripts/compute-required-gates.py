@@ -43,6 +43,7 @@ RE_RELEASE_ANY_TAG = gate_attestation.RE_RELEASE_ANY_TAG
 RE_RELEASE_ANDROID_TAG = gate_attestation.RE_RELEASE_ANDROID_TAG
 
 GATE_PATH_RULES: dict[str, tuple[str, ...]] = gate_attestation.GATE_PATH_RULES
+GATE_PATH_EXCLUDE_RULES: dict[str, tuple[str, ...]] = gate_attestation.GATE_PATH_EXCLUDE_RULES
 GCP_STAGE_PATH_RULES = gate_attestation.GCP_STAGE_PATH_RULES
 
 GATE_COMMANDS: dict[str, str] = {
@@ -64,6 +65,7 @@ compute_required_gcp_stages = gate_attestation.compute_required_gcp_stages
 recommended_gcp_skip_flags = gate_attestation.recommended_gcp_skip_flags
 resolve_prev_published_release_tag = gate_attestation.resolve_prev_published_release_tag
 COMPILED_GATE_RULES: dict[str, tuple[re.Pattern[str], ...]] = gate_attestation.COMPILED_GATE_RULES
+matches_gate_watch = gate_attestation.matches_gate_watch
 
 
 def match_glob(rel_path: str, pattern: str) -> bool:
@@ -106,8 +108,7 @@ def compute_required_gates(
     reasons: dict[str, list[str]] = {"fast_ci": ["always required"]}
 
     for gate in ("go_race", "cpp_fuzz_60s", "web_e2e_dual", "real_bubble_5a", "android_kvm_smoke"):
-        pats = COMPILED_GATE_RULES[gate]
-        hits = [f for f in norm_files if any(p.match(f) for p in pats)]
+        hits = [f for f in norm_files if matches_gate_watch(f, gate, include_runners=False)]
         if hits:
             reasons[gate] = hits
 

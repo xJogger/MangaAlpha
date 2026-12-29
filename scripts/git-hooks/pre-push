@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Dual-layer versioned Git pre-push guard (WP4 + Lock 0):
 #   Pass 0 / Lock 0 (remote refs/tags/v*): forbids deleting or overwriting existing remote v* tags
-#     unless explicitly unlocked via MA_ALLOW_TAG_REWRITE_APPROVED_BY_USER=1 + MA_ALLOW_TAG_REWRITE_REASON.
+#     unless either (1) human break-glass MA_ALLOW_TAG_REWRITE_APPROVED_BY_USER=1 + MA_ALLOW_TAG_REWRITE_REASON
+#     is set, or (2) pre-public retraction MA_ALLOW_UNPUBLISHED_TAG_RETRACT=1 + MA_UNPUBLISHED_TAG_RETRACT_REASON
+#     is set AND GitHub Release API explicitly confirms HTTP 404 (absent) or HTTP 200 draft=true (published
+#     draft=false releases and all API/network/parse errors Fail-Close unconditionally).
 #   Layer 1 (ALL branches & tags, ZERO waiver): full-history privacy/secret scan.
 #   Decisions check (non-delete pushes): verifies docs/DECISIONS.md constant bindings when present.
 #   Layer 2 (v* tags):
@@ -245,9 +248,392 @@ done
 # ---------------------------------------------------------------------------
 # Pass 0 / Lock 0: Remote v* release tag immutability lock (forbid delete / overwrite)
 # INVARIANT(§6.13): Deleting or overwriting any remote refs/tags/v* is blocked unconditionally
-# unless BOTH MA_ALLOW_TAG_REWRITE_APPROVED_BY_USER=1 AND non-empty MA_ALLOW_TAG_REWRITE_REASON
-# are explicitly set by the user (MA_GATE_WAIVER_* NEVER unlocks Lock 0).
+# unless either (1) MA_ALLOW_TAG_REWRITE_APPROVED_BY_USER=1 + non-empty MA_ALLOW_TAG_REWRITE_REASON
+# (human break-glass) OR (2) MA_ALLOW_UNPUBLISHED_TAG_RETRACT=1 + non-empty
+# MA_UNPUBLISHED_TAG_RETRACT_REASON with GitHub Release API confirming HTTP 404 (absent) or
+# HTTP 200 draft===true (published draft===false and any error Fail-Close; MA_GATE_WAIVER_* NEVER unlocks Lock 0).
 # ---------------------------------------------------------------------------
+PENDING_RETRACT_AUDIT_FILE="${TMP_DIR}/pending-retract-audit.jsonl"
+
+verify_and_stage_unpublished_tag_retract() {
+  local remote_ref="$1"
+  local action="$2"
+  local remote_oid="$3"
+  local local_oid="$4"
+  local reason="$5"
+  local vtag="${remote_ref#refs/tags/}"
+
+  if [[ ! "${vtag}" =~ ^v[0-9A-Za-z._-]+$ || "${vtag}" == *".."* ]]; then
+    {
+      echo "========================================================================"
+      echo "[PRE-PUSH BLOCKED][LOCK 0] Invalid v* tag name for unpublished retraction!"
+      echo "  Remote Ref : ${remote_ref}"
+      echo "  Tag        : ${vtag}"
+      echo "  Policy     : Lock 0 fail-closes on malformed or path-traversal tag names."
+      echo "========================================================================"
+    } >&2
+    return 1
+  fi
+
+  local effective_remote_url="${REMOTE_URL:-}"
+  if [[ -z "${effective_remote_url}" ]]; then
+    effective_remote_url="$(git -C "${REPO_ROOT}" remote get-url "${REMOTE_NAME}" 2>/dev/null || printf '%s' "${REMOTE_NAME}")"
+  fi
+  local receipts_dir="${MA_GATE_RECEIPTS_DIR:-${HOME}/.local/share/fake-komga-115/gate-receipts}"
+  local audit_file="${receipts_dir}/tag-retract-audit.jsonl"
+
+  python3 - \
+    "${vtag}" \
+    "${remote_ref}" \
+    "${action}" \
+    "${remote_oid}" \
+    "${local_oid}" \
+    "${reason}" \
+    "${audit_file}" \
+    "${REPO_ROOT}" \
+    "${REMOTE_LABEL}" \
+    "${effective_remote_url}" \
+    "${PENDING_RETRACT_AUDIT_FILE}" <<'PY'
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+
+(
+    vtag,
+    remote_ref,
+    action,
+    remote_oid,
+    local_oid,
+    reason,
+    audit_file_str,
+    repo_root_str,
+    remote_label,
+    effective_remote_url,
+    staging_file_str,
+) = sys.argv[1:12]
+
+
+def fail_closed(headline: str, detail: str) -> None:
+    print("========================================================================", file=sys.stderr)
+    print(f"[PRE-PUSH BLOCKED][LOCK 0] {headline}", file=sys.stderr)
+    print(f"  Tag        : {vtag}", file=sys.stderr)
+    print(f"  Remote Ref : {remote_ref}", file=sys.stderr)
+    print(f"  Action     : {action}", file=sys.stderr)
+    print(f"  Detail     : {detail}", file=sys.stderr)
+    print("  Policy     : Lock 0 allows automated retraction ONLY when GitHub Release API", file=sys.stderr)
+    print("               explicitly returns HTTP 404 (absent) or HTTP 200 with draft=true.", file=sys.stderr)
+    print("               Published releases (draft=false) and all errors Fail-Close.", file=sys.stderr)
+    print("========================================================================", file=sys.stderr)
+    sys.exit(1)
+
+
+def parse_http_response(raw_text: str) -> tuple[int | None, str]:
+    text = raw_text.lstrip("\r\n")
+    status_re = re.compile(r"^HTTP/[0-9.]+\s+([0-9]{3})\b")
+    while text:
+        m = status_re.match(text)
+        if not m:
+            return None, ""
+        code = int(m.group(1))
+        sep_match = re.search(r"\r?\n\r?\n", text)
+        if sep_match is None:
+            return code, ""
+        body = text[sep_match.end():]
+        # Skip interim 1xx or proxy CONNECT 200 header blocks when followed by another HTTP response.
+        if (100 <= code < 200 or (code == 200 and "connection established" in text[:sep_match.start()].splitlines()[0].lower())) and status_re.match(body.lstrip("\r\n")):
+            text = body.lstrip("\r\n")
+            continue
+        return code, body
+    return None, ""
+
+
+is_github_remote = bool(re.search(r"(?i)(?:^|[/@:])github\.com[:/]", effective_remote_url))
+m_gh_slug = re.search(
+    r"(?i)(?:^|[/@:])github\.com[:/]([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)(?:\.git)?/?$",
+    effective_remote_url.strip(),
+)
+injected_keys = [
+    k
+    for k in (
+        "MA_PREPUSH_GH_RELEASE_MOCK",
+        "MA_PREPUSH_GH_RELEASE_HTTP_CODE",
+        "MA_PREPUSH_GH_RELEASE_JSON",
+        "MA_PREPUSH_GH_RELEASE_STATUS",
+        "MA_PREPUSH_GH_REPO",
+    )
+    if k in os.environ
+]
+if is_github_remote and injected_keys:
+    fail_closed(
+        "Test-injection environment variables are forbidden on real GitHub remotes!",
+        f"cannot set {', '.join(injected_keys)} when pushing to GitHub remote '{remote_label}'",
+    )
+
+if is_github_remote:
+    if not m_gh_slug:
+        fail_closed(
+            "Unable to derive GitHub owner/repo from remote URL!",
+            f"remote '{remote_label}' matched github.com but has an unrecognized URL structure",
+        )
+    gh_repo = m_gh_slug.group(1)
+else:
+    gh_repo = os.environ.get("MA_PREPUSH_GH_REPO", "").strip() or "xJogger/MangaAlpha"
+
+if not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", gh_repo) or ".." in gh_repo.split("/"):
+    fail_closed("Invalid GitHub repo slug for release state check!", f"repo={gh_repo!r}")
+
+repo_root = Path(repo_root_str).resolve()
+audit_path = Path(audit_file_str).expanduser()
+receipts_dir_raw = audit_path.parent
+if receipts_dir_raw.is_symlink() or audit_path.is_symlink():
+    fail_closed("Audit log path or directory must not be a symlink!", f"audit_path={audit_path}")
+try:
+    receipts_dir_resolved = receipts_dir_raw.resolve()
+except OSError as exc:
+    fail_closed("Failed to resolve receipts directory!", f"{exc}")
+if receipts_dir_resolved == repo_root or repo_root in receipts_dir_resolved.parents:
+    fail_closed(
+        "MA_GATE_RECEIPTS_DIR must reside outside repository root!",
+        f"receipts_dir={receipts_dir_resolved} is inside {repo_root}",
+    )
+
+http_code: int | None = None
+body_text = ""
+release_state_source = "gh_api"
+gh_list_resolved_state: str | None = None
+
+if "MA_PREPUSH_GH_RELEASE_MOCK" in os.environ:
+    release_state_source = "test_injected"
+    raw_mock = os.environ.get("MA_PREPUSH_GH_RELEASE_MOCK", "")
+    if ":" not in raw_mock:
+        fail_closed("Invalid MA_PREPUSH_GH_RELEASE_MOCK format!", f"expected '<http_code>:<json_body>', got {raw_mock!r}")
+    code_part, body_text = raw_mock.split(":", 1)
+    code_part = code_part.strip()
+    if not re.fullmatch(r"[0-9]{3}", code_part):
+        fail_closed("Invalid HTTP status code in MA_PREPUSH_GH_RELEASE_MOCK!", f"got {code_part!r}")
+    http_code = int(code_part)
+elif "MA_PREPUSH_GH_RELEASE_HTTP_CODE" in os.environ or "MA_PREPUSH_GH_RELEASE_JSON" in os.environ:
+    release_state_source = "test_injected"
+    code_part = os.environ.get("MA_PREPUSH_GH_RELEASE_HTTP_CODE", "").strip()
+    if not re.fullmatch(r"[0-9]{3}", code_part):
+        fail_closed("Invalid MA_PREPUSH_GH_RELEASE_HTTP_CODE!", f"got {code_part!r}")
+    http_code = int(code_part)
+    body_text = os.environ.get("MA_PREPUSH_GH_RELEASE_JSON", "")
+elif "MA_PREPUSH_GH_RELEASE_STATUS" in os.environ:
+    release_state_source = "test_injected"
+    raw_status = os.environ.get("MA_PREPUSH_GH_RELEASE_STATUS", "").strip()
+    if ":" in raw_status:
+        code_part, body_text = raw_status.split(":", 1)
+        code_part = code_part.strip()
+        if not re.fullmatch(r"[0-9]{3}", code_part):
+            fail_closed("Invalid HTTP status code in MA_PREPUSH_GH_RELEASE_STATUS!", f"got {code_part!r}")
+        http_code = int(code_part)
+    elif raw_status in ("404", "absent"):
+        http_code = 404
+        body_text = '{"message":"Not Found"}'
+    elif raw_status == "draft":
+        http_code = 200
+        body_text = '{"draft":true}'
+    elif raw_status == "published":
+        http_code = 200
+        body_text = '{"draft":false}'
+    else:
+        fail_closed("Invalid MA_PREPUSH_GH_RELEASE_STATUS!", f"unrecognized value {raw_status!r}")
+else:
+    gh_bin = shutil.which("gh")
+    if not gh_bin:
+        fail_closed(
+            "GitHub CLI (gh) is required to verify release state!",
+            "Lock 0 fail-closes when gh CLI is unavailable; cannot confirm tag is unpublished",
+        )
+    try:
+        proc = subprocess.run(
+            [gh_bin, "api", "-i", f"repos/{gh_repo}/releases/tags/{vtag}"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        fail_closed(f"Failed to query GitHub Release API ({gh_repo})!", f"{exc}")
+
+    raw_err = (proc.stderr or "").strip()
+    err_hint = " ".join(raw_err.splitlines()[:3]) if raw_err else f"gh exit={proc.returncode}"
+    http_code, body_text = parse_http_response(proc.stdout or "")
+    if http_code is None:
+        fail_closed(
+            f"Failed to verify GitHub Release state via gh api ({gh_repo})!",
+            f"no parseable HTTP status header ({err_hint})",
+        )
+    if http_code == 200 and proc.returncode != 0:
+        fail_closed(
+            f"Inconsistent gh api exit code for HTTP 200 ({gh_repo})!",
+            f"gh exited {proc.returncode} on HTTP 200 ({err_hint})",
+        )
+    if http_code == 404:
+        if proc.returncode not in (0, 1):
+            fail_closed(
+                f"Abnormal gh api exit code on HTTP 404 ({gh_repo})!",
+                f"gh exited {proc.returncode} ({err_hint})",
+            )
+        # GitHub REST GET /releases/tags/{tag} returns 404 for absent tags, draft releases, AND
+        # missing/inaccessible repositories. Query /releases?per_page=100 to verify repo access
+        # (HTTP 200) and accurately distinguish draft vs absent while blocking any published match.
+        try:
+            list_proc = subprocess.run(
+                [gh_bin, "api", "-i", f"repos/{gh_repo}/releases?per_page=100"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            fail_closed(f"Failed to query releases list ({gh_repo}) after tag 404!", f"{exc}")
+        list_code, list_body = parse_http_response(list_proc.stdout or "")
+        if list_code != 200 or list_proc.returncode != 0:
+            fail_closed(
+                f"Unable to verify repository releases list ({gh_repo}) after tag 404!",
+                f"status={list_code} rc={list_proc.returncode} (cannot confirm repository exists and release is unpublished)",
+            )
+        try:
+            rel_list = json.loads(list_body)
+        except Exception as exc:
+            fail_closed(f"Invalid JSON in releases list ({gh_repo})!", f"{exc}")
+        if not isinstance(rel_list, list) or any(not isinstance(it, dict) for it in rel_list):
+            fail_closed(f"Unexpected releases list payload ({gh_repo})!", "expected JSON array of release objects")
+        matching = [it for it in rel_list if it.get("tag_name") == vtag]
+        for it in matching:
+            dval = it.get("draft")
+            if not isinstance(dval, bool):
+                fail_closed("Release list entry missing boolean 'draft' field!", f"got draft={dval!r}")
+            if dval is False:
+                fail_closed(
+                    f"Tag {vtag} is already a PUBLISHED GitHub Release (draft=false); automated retraction is strictly forbidden!",
+                    "published releases are immutable (use explicit human MA_ALLOW_TAG_REWRITE_APPROVED_BY_USER=1 break-glass only if truly intended)",
+                )
+        gh_list_resolved_state = "draft" if matching else "absent"
+
+release_state = ""
+if http_code == 404:
+    release_state = gh_list_resolved_state if release_state_source == "gh_api" and gh_list_resolved_state else "absent"
+elif http_code == 200:
+    try:
+        payload = json.loads(body_text)
+    except Exception as exc:
+        fail_closed("Invalid JSON in GitHub Release API HTTP 200 response!", f"{exc}")
+    if not isinstance(payload, dict):
+        fail_closed("Unexpected GitHub Release API payload type!", f"expected JSON object, got {type(payload).__name__}")
+    draft_val = payload.get("draft")
+    if not isinstance(draft_val, bool):
+        fail_closed(
+            "GitHub Release API response missing boolean 'draft' field!",
+            f"got draft={draft_val!r}",
+        )
+    if draft_val is False:
+        fail_closed(
+            f"Tag {vtag} is already a PUBLISHED GitHub Release (draft=false); automated retraction is strictly forbidden!",
+            "published releases are immutable (use explicit human MA_ALLOW_TAG_REWRITE_APPROVED_BY_USER=1 break-glass only if truly intended)",
+        )
+    release_state = "draft"
+else:
+    fail_closed(
+        f"GitHub Release API returned unexpected HTTP {http_code}!",
+        f"cannot confirm tag {vtag} is unpublished (only HTTP 404 or HTTP 200 draft=true permits retraction)",
+    )
+
+try:
+    receipts_dir_raw.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(receipts_dir_raw, 0o700)
+    if not os.access(receipts_dir_raw, os.W_OK | os.X_OK):
+        raise OSError(f"receipts directory '{receipts_dir_raw}' is not writable")
+    if audit_path.exists() and not stat.S_ISREG(os.lstat(audit_path).st_mode):
+        raise OSError(f"audit path '{audit_path}' is not a regular file")
+except OSError as exc:
+    fail_closed("Audit log pre-flight check failed!", f"{exc}")
+
+cst = timezone(timedelta(hours=8))
+record = {
+    "timestamp": datetime.now(cst).isoformat(timespec="seconds"),
+    "tag": vtag,
+    "action": action,
+    "repo_slug": gh_repo,
+    "remote_oid": remote_oid,
+    "local_oid": local_oid,
+    "release_state": release_state,
+    "release_state_source": release_state_source,
+    "reason": reason,
+}
+staged_envelope = {"audit_path": str(audit_path), "receipts_dir": str(receipts_dir_raw), "record": record}
+with open(staging_file_str, "a", encoding="utf-8") as sf:
+    sf.write(json.dumps(staged_envelope, ensure_ascii=False) + "\n")
+
+banner = [
+    "+======================================================================+",
+    "| [PRE-PUSH AUDIT][LOCK 0 PRE-PUBLIC TAG RETRACT]                      |",
+    f"| Tag           : {vtag}",
+    f"| Action        : {action}",
+    f"| Remote Ref    : {remote_ref}",
+    f"| Remote OID    : {remote_oid or '<unknown>'}",
+    f"| Local OID     : {local_oid or '<delete>'}",
+    f"| Release State : {release_state} ({release_state_source})",
+    f"| Reason        : {reason}",
+    f"| Audit Log     : {audit_path}",
+    "+======================================================================+",
+]
+print("\n".join(banner), file=sys.stderr)
+PY
+}
+
+commit_staged_unpublished_tag_retract_audits() {
+  [[ -s "${PENDING_RETRACT_AUDIT_FILE}" ]] || return 0
+  python3 - "${PENDING_RETRACT_AUDIT_FILE}" <<'PY'
+import fcntl
+import json
+import os
+from pathlib import Path
+import sys
+
+staging_path = Path(sys.argv[1])
+for raw in staging_path.read_text(encoding="utf-8").splitlines():
+    if not raw.strip():
+        continue
+    item = json.loads(raw)
+    receipts_dir = Path(item["receipts_dir"])
+    audit_path = Path(item["audit_path"])
+    record = item["record"]
+    try:
+        receipts_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(receipts_dir, 0o700)
+        open_flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(audit_path), open_flags, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+            view = memoryview(line)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("short write to tag-retract-audit.jsonl")
+                written += n
+            os.fsync(fd)
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
+    except OSError as exc:
+        print(f"[PRE-PUSH BLOCKED][LOCK 0] Failed to persist tag-retract-audit.jsonl: {exc}", file=sys.stderr)
+        sys.exit(1)
+PY
+}
+
 lock0_remote_target="${REMOTE_URL:-${REMOTE_NAME}}"
 for entry in "${PUSH_LINES[@]}"; do
   read -r local_ref local_oid remote_ref remote_oid <<< "${entry}"
@@ -310,6 +696,20 @@ for entry in "${PUSH_LINES[@]}"; do
     continue
   fi
 
+  raw_retract_reason="${MA_UNPUBLISHED_TAG_RETRACT_REASON:-}"
+  trimmed_retract_reason="$(python3 -c 'import sys; print(" ".join(sys.argv[1].split()))' "${raw_retract_reason}")"
+  if [[ "${MA_ALLOW_UNPUBLISHED_TAG_RETRACT:-}" == "1" && -n "${trimmed_retract_reason}" ]]; then
+    if verify_and_stage_unpublished_tag_retract \
+      "${remote_ref}" \
+      "${tag_rewrite_action}" \
+      "${existing_remote_oid:-}" \
+      "${local_oid:-}" \
+      "${trimmed_retract_reason}"; then
+      continue
+    fi
+    exit 1
+  fi
+
   {
     echo "========================================================================"
     echo "[PRE-PUSH BLOCKED][LOCK 0] Remote v* release tag ${tag_rewrite_action} is forbidden!"
@@ -317,6 +717,8 @@ for entry in "${PUSH_LINES[@]}"; do
     echo "  Remote OID : ${existing_remote_oid:-<remote>}"
     echo "  Local OID  : ${local_oid:-<delete>}"
     echo "  Policy     : Remote v* tags are immutable (MA_GATE_WAIVER_* cannot unlock Lock 0)."
+    echo "  Pre-Public Self-Healing Retract (ONLY when Release is 404 absent or draft=true):"
+    echo "    MA_ALLOW_UNPUBLISHED_TAG_RETRACT=1 MA_UNPUBLISHED_TAG_RETRACT_REASON=\"<reason>\" git push ..."
     echo "  Break-Glass (explicit user approval ONLY):"
     echo "    MA_ALLOW_TAG_REWRITE_APPROVED_BY_USER=1 MA_ALLOW_TAG_REWRITE_REASON=\"<reason>\" git push ..."
     echo "========================================================================"
@@ -1033,4 +1435,5 @@ PY
   exit 1
 done
 
+commit_staged_unpublished_tag_retract_audits
 exit 0

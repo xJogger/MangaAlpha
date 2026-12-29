@@ -114,6 +114,11 @@ jobs:
                         should_run_android="true"
                         ;;
                     esac
+                    case "${f}" in
+                      docs/release-notes/v*.md|internal/buildinfo/buildinfo.go)
+                        should_run_windows="true"
+                        ;;
+                    esac
                   done
                 fi
               fi

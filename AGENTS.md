@@ -73,7 +73,7 @@ CGO_ENABLED=0 go build -o /tmp/mangaalpha ./cmd/server
 CGO_ENABLED=0 go build -o /tmp/perfseed ./cmd/perfseed
 ```
 
-> `internal/httpserver/static/reader_dist/` 产物已由 `.gitignore` 忽略（保留 `placeholder.txt` 支持纯 Go 测试）；改动 `web/reader/` 或正式打包前须先运行 `bash scripts/build-reader.sh`。缺少本地工具链时可在个人 Fork 启用零 Secret 的 `CI`、`Android` 与 `Performance Benchmark` 工作流。
+> `internal/httpserver/static/reader_dist/` 产物已由 `.gitignore` 忽略（保留 `placeholder.txt` 支持纯 Go 测试）；改动 `web/reader/` 或正式打包前须先运行 `bash scripts/build-reader.sh`。缺少本地工具链时可在个人 Fork 启用零 Secret 的 `CI`、`Android` 与 `Performance Benchmark` 工作流。远端 `v*` 标签防篡改由本地 `pre-push Lock 0` 分态守卫（仅 `404`/`draft=true` 未公开预发态支持 `MA_ALLOW_UNPUBLISHED_TAG_RETRACT=1` + 原因审计自愈撤回，已公开正式版与异常一律 Fail-Closed），GitHub 服务端规则集 `protect-release-tags` 推荐配置为 `Active` + `Bypass list: Repository admin`。
 
 ## 目录索引
 
