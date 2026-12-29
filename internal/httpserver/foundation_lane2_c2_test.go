@@ -101,7 +101,8 @@ func readSSEFrames(r io.Reader) []parsedSSEFrame {
 			has = true
 		}
 	}
-	flush()
+	// Per W3C SSE spec, only frames terminated by a blank line are complete;
+	// discard any partial trailing frame truncated by context timeout/EOF before its `id:` line.
 	return out
 }
 
