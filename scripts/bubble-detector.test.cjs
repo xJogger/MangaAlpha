@@ -4356,6 +4356,7 @@ test('v4.4.1 detectClickCandidateSync computes and forwards full-page context ba
     globalThis.window = originalWindow;
     globalThis.getComputedStyle = originalGetComputedStyle;
     restoreHardware();
+    await new Promise((r) => setImmediate(r));
   }
 });
 
@@ -8377,6 +8378,7 @@ test('4A long-press / right-click blank pass-through: evaluateLongPressLocalCand
     globalThis.window = originalWindow;
     globalThis.getComputedStyle = originalGetComputedStyle;
     restoreHardware();
+    await new Promise((r) => setImmediate(r));
   }
   assert.equal(wasm.heapUsedBytes(), heapBefore, '4A probeLocalBubbleCandidateSync must leak 0 WASM heap bytes');
 
@@ -8525,13 +8527,9 @@ test('v4.5.2 4-P1-1: baked-invert page without unfiltered bitmap propagates inve
   const capturedWorkerStickerReqs = [];
   let forceWorkerStickerError = false;
 
-  const originalDocument = globalThis.document;
-  const originalWorker = globalThis.Worker;
-  const originalWindow = globalThis.window;
-
-  globalThis.window = {
-    location: { origin: 'https://reader.example', href: 'https://reader.example/reader/' },
-  };
+  const { document: originalDocument, Worker: originalWorker, window: originalWindow, fetch: originalFetch } = globalThis;
+  globalThis.window = { location: { origin: 'https://reader.example', href: 'https://reader.example/reader/' } };
+  globalThis.fetch = async () => ({ ok: false, status: 404 });
   globalThis.document = {
     createElement(tag) {
       assert.equal(tag, 'canvas');
@@ -8802,9 +8800,7 @@ test('v4.5.2 4-P1-1: baked-invert page without unfiltered bitmap propagates inve
     clearBubbleDetectionCache();
     resetBubbleSessionCircuitBreakerForTests();
     resetBubbleModelAssetLoaderForTests();
-    globalThis.document = originalDocument;
-    globalThis.Worker = originalWorker;
-    globalThis.window = originalWindow;
+    Object.assign(globalThis, { document: originalDocument, Worker: originalWorker, window: originalWindow, fetch: originalFetch });
     restoreHardware();
   }
 });
@@ -9850,6 +9846,7 @@ test('3A WASM post-processing regressions: c02 bold kanji no hollow holes, c41 c
     globalThis.window = originalWindow;
     globalThis.getComputedStyle = originalGetComputedStyle;
     restoreHardware();
+    await new Promise((r) => setImmediate(r));
   }
   assert.equal(wasm.heapUsedBytes(), heapBefore, '3A WASM post-processing regressions must leak 0 heap bytes');
 });
