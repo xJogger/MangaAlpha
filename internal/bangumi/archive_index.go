@@ -160,10 +160,24 @@ type ArchiveIndex struct {
 }
 
 func NewArchiveIndex(dir string, logger *slog.Logger) (*ArchiveIndex, error) {
-	return newArchiveIndex(dir, logger, false)
+	idx, err := newArchiveIndexUnmounted(dir, logger, false)
+	if err != nil {
+		return nil, err
+	}
+	idx.mountAndScheduleUpgradeIfNeeded()
+	return idx, nil
 }
 
 func newArchiveIndex(dir string, logger *slog.Logger, deferBiEncoder bool) (*ArchiveIndex, error) {
+	idx, err := newArchiveIndexUnmounted(dir, logger, deferBiEncoder)
+	if err != nil {
+		return nil, err
+	}
+	idx.mountAndScheduleUpgradeIfNeeded()
+	return idx, nil
+}
+
+func newArchiveIndexUnmounted(dir string, logger *slog.Logger, deferBiEncoder bool) (*ArchiveIndex, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
@@ -181,7 +195,6 @@ func newArchiveIndex(dir string, logger *slog.Logger, deferBiEncoder bool) (*Arc
 		biEncDeferred: deferBiEncoder,
 	}
 	cleanupStaleFTSTempFiles(dir)
-	idx.mountAndScheduleUpgradeIfNeeded()
 	return idx, nil
 }
 
