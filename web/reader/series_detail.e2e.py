@@ -7,10 +7,12 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import struct
 import sys
 import tempfile
 import time
 from urllib.parse import parse_qs, urlsplit
+from zipfile import ZIP_STORED, ZipFile
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -810,6 +812,7 @@ def verify(context, origin, root, sid, bid, browser_name="chromium"):
     verify_narrow_mobile_dual_theme_layout(page, sid)
     verify_bilingual_layout_and_no_word_break(page, origin, sid)
     verify_spa_route_event_listener_zero_slope(context, origin, sid, browser_name=browser_name)
+    verify_v412_dual_layer_covers_and_export(context, origin, root, page)
     assert not errors, errors
 
     headers = {"Origin": origin, "X-FK115-UI": "1"}
@@ -1042,6 +1045,530 @@ def verify_retired_eink_guide(context, origin):
     finally:
         guide_page.close()
     print("PASS Retired /eink static guidance page verified (200, 0 JS, 0 errors, /eink/assets/* 404, return link -> /)")
+
+
+def _image_format_and_size(data):
+    """Inspect PNG or JPEG dimensions using stdlib only (no Pillow dependency)."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) >= 24:
+        w, h = struct.unpack(">II", data[16:24])
+        return "png", w, h
+    if not data.startswith(b"\xff\xd8"):
+        raise AssertionError(f"unsupported image header: {data[:16]!r}")
+    pos = 2
+    n = len(data)
+    sof_markers = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+    while pos < n:
+        while pos < n and data[pos] == 0xFF:
+            pos += 1
+        if pos >= n:
+            break
+        marker = data[pos]
+        pos += 1
+        if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+            continue
+        if pos + 2 > n:
+            break
+        seg_len = struct.unpack(">H", data[pos:pos + 2])[0]
+        if marker in sof_markers and pos + 7 <= n:
+            h, w = struct.unpack(">HH", data[pos + 3:pos + 7])
+            return "jpeg", w, h
+        pos += seg_len
+    raise AssertionError("JPEG SOF marker not found")
+
+
+def _write_cbz(path, pages):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with ZipFile(path, "w", compression=ZIP_STORED) as zf:
+        for name, raw in pages:
+            zf.writestr(name, raw)
+
+
+def _wait_cover_job_success(call, library_id, expected_mode=None, prev_id=None, timeout=20.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        runs = call("GET", "/admin/api/cover-jobs?limit=20")
+        items = runs if isinstance(runs, list) else runs.get("runs") or runs.get("items") or []
+        for run in items:
+            if run.get("libraryId") != library_id:
+                continue
+            if prev_id and run.get("id") == prev_id:
+                continue
+            if expected_mode and run.get("mode") != expected_mode:
+                continue
+            status = run.get("status")
+            if status == "success":
+                return run
+            if status in ("failed", "canceled"):
+                raise AssertionError(f"cover job ended with {status}: {run}")
+        time.sleep(0.05)
+    raise AssertionError(f"timed out waiting for cover job on library {library_id}")
+
+
+def _wait_path_absent(path, timeout=8.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not path.exists():
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"expected stale path {path} to be removed asynchronously")
+
+
+def _open_main_db(root):
+    db = sqlite3.connect(root / "data" / "fake-komga-115.db", timeout=10.0)
+    db.execute("PRAGMA writable_schema=ON")
+    return db
+
+
+def _read_db_catalog_rev(root):
+    with closing(_open_main_db(root)) as db:
+        row = db.execute("SELECT catalog FROM shelf_revision WHERE id=1").fetchone()
+        assert row is not None
+        return int(row[0])
+
+
+def _read_series_thumb_row(root, public_series_id):
+    with closing(_open_main_db(root)) as db:
+        row = db.execute(
+            """SELECT s.id, st.path, st.media_type, st.width, st.height
+               FROM series s JOIN series_thumbnails st ON st.series_id = s.id
+               WHERE s.id = ? OR s.short_id = ?""",
+            (public_series_id, public_series_id),
+        ).fetchone()
+        assert row is not None, f"missing series_thumbnails row for {public_series_id}"
+        return {
+            "internal_id": row[0],
+            "path": row[1],
+            "media_type": row[2],
+            "width": int(row[3]),
+            "height": int(row[4]),
+        }
+
+
+def _open_library_cover_modal(page, lib_id):
+    page.goto("/admin?tab=libraries")
+    more_menu = page.locator(f'.action-menu:has(button[data-lib-cover="{lib_id}"])')
+    expect(more_menu).to_be_visible()
+    page.wait_for_load_state("networkidle")
+    more_menu.locator("button.action-menu-trigger").click()
+    cover_btn = page.locator(f'button[data-lib-cover="{lib_id}"]')
+    expect(cover_btn).to_be_visible()
+    cover_btn.click()
+    expect(page.locator("#modal-backdrop")).to_be_visible()
+    expect(page.locator("#cover-job-force")).to_be_visible()
+
+
+def _switch_cover_preset_via_admin(page, call, root, uid, preset):
+    page.goto("/admin?tab=settings")
+    preset_sel = page.locator("#set-cover-size-preset")
+    expect(preset_sel).to_be_visible()
+    page.wait_for_load_state("networkidle")
+    rev_db_before = _read_db_catalog_rev(root)
+    rev_api_before = int(call("GET", "/admin/api/auth/status")["catalogRevision"])
+    ver_before = int(page.evaluate("(k) => Number(localStorage.getItem(k) || '0')", f"fk115_cover_ver_{uid}"))
+    preset_sel.select_option(preset)
+    with page.expect_response(
+        lambda res: urlsplit(res.url).path == "/admin/api/settings" and res.request.method == "PUT"
+    ) as save_resp:
+        page.locator('#sys-settings-form button[type="submit"]').click()
+    assert save_resp.value.status == 200, save_resp.value.status
+    assert save_resp.value.json()["cover_size_preset"] == preset
+    expect(page.locator("#set-cover-size-preset")).to_have_value(preset)
+    page.wait_for_load_state("networkidle")
+    rev_db_after = _read_db_catalog_rev(root)
+    rev_api_after = int(call("GET", "/admin/api/auth/status")["catalogRevision"])
+    ver_after = int(page.evaluate("(k) => Number(localStorage.getItem(k) || '0')", f"fk115_cover_ver_{uid}"))
+    assert rev_db_after > rev_db_before, (rev_db_before, rev_db_after)
+    assert rev_api_after == rev_db_after and rev_api_after > rev_api_before, (rev_api_before, rev_api_after, rev_db_after)
+    assert ver_after > ver_before, (ver_before, ver_after)
+
+
+def _fetch_image_checked(context, path, want_fmt=None, want_size=None):
+    resp = context.request.get(path)
+    assert resp.status == 200, f"GET {path}: HTTP {resp.status}"
+    body = resp.body()
+    fmt, w, h = _image_format_and_size(body)
+    if want_fmt is not None:
+        assert fmt == want_fmt, f"GET {path}: got format {fmt!r}, want {want_fmt!r}"
+    if want_size is not None:
+        assert (w, h) == want_size, f"GET {path}: got {w}x{h}, want {want_size[0]}x{want_size[1]}"
+    return body, fmt, w, h
+
+
+def _wait_scan_series(call, lib_id, want_counts, timeout=15.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        res = call("GET", f"/api/v1/series?library_id={lib_id}&unpaged=true")
+        by_name = {it["name"]: it["id"] for it in res.get("content", [])}
+        if set(want_counts).issubset(by_name):
+            books_by_name = {}
+            ready = True
+            for name, count in want_counts.items():
+                books = call("GET", f"/api/v1/series/{by_name[name]}/books?unpaged=true")["content"]
+                if len(books) != count:
+                    ready = False
+                    break
+                books_by_name[name] = books
+            if ready:
+                return by_name, books_by_name
+        time.sleep(0.05)
+    raise AssertionError(f"scan for library {lib_id} did not index {want_counts}")
+
+
+def _seed_v412_cover_libraries(context, origin, root, call):
+    auth = call("GET", "/admin/api/auth/status")
+    uid = auth["userId"]
+
+    # Library A: 1000x1500 (exact 2:3 <= 1600px) PNG master -> 400x600 / 533x800 / 280x420 derived + 426x640 page favorite.
+    lib_a_root = root / "v412_preset_comics"
+    s1_cbz = lib_a_root / "V412 HiRes Series" / "Vol 01.cbz"
+    p1_1000 = png_page(11, width=1000, height=1500)
+    p2_1000 = png_page(12, width=1000, height=1500)
+    _write_cbz(s1_cbz, [("001.png", p1_1000), ("002.png", p2_1000)])
+    lib_a = call("POST", "/api/agent/v1/libraries", {
+        "name": "V412 Preset Fixture", "providerType": "local", "rootPath": str(lib_a_root),
+    })
+    call("POST", f"/api/agent/v1/libraries/{lib_a['id']}/scan")
+    a_series, a_books = _wait_scan_series(call, lib_a["id"], {"V412 HiRes Series": 1})
+    s1_id = a_series["V412 HiRes Series"]
+    s1_b1_id = a_books["V412 HiRes Series"][0]["id"]
+    call("PATCH", f"/api/v1/series/{s1_id}/metadata", {
+        "title": "V412 HiRes Export", "summary": "v4.12 dual-layer export fixture", "tags": ["V412双层封面"],
+    })
+    fav = call("POST", f"/api/v1/books/{s1_b1_id}/page-favorites", {"pageNumber": 2})
+
+    # Library B: 1200x1800 (> 1600px downscale -> 1066x1600 JPEG master) + protected custom book-covers/ & metadata binding.
+    lib_b_root = root / "v412_force_comics"
+    _write_cbz(
+        lib_b_root / "V412 Legacy Series" / "Vol 01.cbz",
+        [("001.png", png_page(13, width=1200, height=1800))],
+    )
+    _write_cbz(
+        lib_b_root / "V412 Legacy Series" / "Vol 02.cbz",
+        [("001.png", png_page(14, width=480, height=720))],
+    )
+    _write_cbz(
+        lib_b_root / "V412 Custom Vol1" / "Vol 01.cbz",
+        [("001.png", png_page(15, width=900, height=1350))],
+    )
+    lib_b = call("POST", "/api/agent/v1/libraries", {
+        "name": "V412 Force Fixture", "providerType": "local", "rootPath": str(lib_b_root),
+    })
+    call("POST", f"/api/agent/v1/libraries/{lib_b['id']}/scan")
+    b_series, b_books = _wait_scan_series(
+        call, lib_b["id"], {"V412 Legacy Series": 2, "V412 Custom Vol1": 1},
+    )
+    s2_id = b_series["V412 Legacy Series"]
+    s2_b2_id = b_books["V412 Legacy Series"][1]["id"]
+    s3_id = b_series["V412 Custom Vol1"]
+    s3_b1_id = b_books["V412 Custom Vol1"][0]["id"]
+    call("PATCH", f"/api/v1/series/{s2_id}/metadata", {
+        "title": "V412 Bound Title", "summary": "Protected manual binding", "tags": ["V412元数据保护"],
+    })
+    call("PATCH", f"/admin/api/series/{s3_id}/oneshot", {"oneShotOverride": True})
+    custom_png = png_page(17, width=360, height=540)
+    for target_book_id in (s2_b2_id, s3_b1_id):
+        up = context.request.post(
+            f"/admin/api/books/{target_book_id}/cover",
+            headers={"Origin": origin, "X-FK115-UI": "1"},
+            multipart={"file": {"name": "custom.png", "mimeType": "image/png", "buffer": custom_png}},
+        )
+        assert up.ok, f"upload custom cover for {target_book_id}: HTTP {up.status} {up.text()}"
+    book_covers_dir = root / "data" / "book-covers"
+    custom_files = sorted(p for p in book_covers_dir.iterdir() if p.is_file())
+    assert len(custom_files) >= 2, custom_files
+    return {
+        "uid": uid,
+        "lib_a_id": lib_a["id"],
+        "s1_id": s1_id,
+        "s1_cbz": s1_cbz,
+        "fav_id": fav["id"],
+        "fav_orig_sha": sha256(p2_1000).hexdigest(),
+        "lib_b_id": lib_b["id"],
+        "s2_id": s2_id,
+        "s2_b2_id": s2_b2_id,
+        "s3_id": s3_id,
+        "s3_b1_id": s3_b1_id,
+        "custom_hashes": {p: sha256(p.read_bytes()).hexdigest() for p in custom_files},
+    }
+
+
+def _verify_v412_preset_switching(context, page, call, root, fx):
+    uid = fx["uid"]
+    s1_id = fx["s1_id"]
+    fav_id = fx["fav_id"]
+    _open_library_cover_modal(page, fx["lib_a_id"])
+    with page.expect_response(
+        lambda res: urlsplit(res.url).path == "/admin/api/cover-jobs" and res.request.method == "POST"
+    ) as start_resp:
+        page.locator("#cover-start").click()
+    assert start_resp.value.status == 202, start_resp.value.status
+    expect(page.locator("#modal-backdrop")).to_have_count(0)
+    page.wait_for_load_state("networkidle")
+    _wait_cover_job_success(call, fx["lib_a_id"])
+
+    row = _read_series_thumb_row(root, s1_id)
+    master_path = root / "data" / "thumbnails" / "originals" / "series" / row["path"]
+    assert master_path.is_file(), f"missing series master on disk: {master_path}"
+    master_bytes = master_path.read_bytes()
+    m_fmt, m_w, m_h = _image_format_and_size(master_bytes)
+    assert m_fmt == "png" and max(m_w, m_h) > 600 and (m_w, m_h) == (1000, 1500), (m_fmt, m_w, m_h)
+    master_sha = sha256(master_bytes).hexdigest()
+
+    _fetch_image_checked(context, f"/api/v1/series/{s1_id}/thumbnail?u={uid}&v=e0hd", "jpeg", (400, 600))
+    derived_e0 = root / "data" / "thumbnails" / "derived" / "e0"
+    assert derived_e0.is_dir(), f"expected derived generation dir {derived_e0}"
+    fav_thumb_before, _, _, _ = _fetch_image_checked(
+        context, f"/api/v1/page-favorites/{fav_id}/thumbnail", "jpeg", (426, 640),
+    )
+
+    # Delete original archive to prove every preset switch derives purely from disk master (zero unpack).
+    fx["s1_cbz"].unlink()
+    assert not fx["s1_cbz"].exists()
+
+    # 1) hd (600) -> uhd (800)
+    _switch_cover_preset_via_admin(page, call, root, uid, "uhd")
+    _wait_path_absent(derived_e0)
+    _fetch_image_checked(context, f"/api/v1/series/{s1_id}/thumbnail?u={uid}&v=e1uhd", "jpeg", (533, 800))
+    assert sha256(master_path.read_bytes()).hexdigest() == master_sha
+    page.goto(f"/series/{s1_id}")
+    page.wait_for_function(
+        """() => {
+            const img = document.getElementById('series-cover-img');
+            return Boolean(img && img.complete && img.naturalWidth === 533 && img.naturalHeight === 800);
+        }""",
+        timeout=10000,
+    )
+
+    # 2) uhd (800) -> compact (420), while page-favorites thumbnail stays independently at 640px.
+    derived_e1 = root / "data" / "thumbnails" / "derived" / "e1"
+    _switch_cover_preset_via_admin(page, call, root, uid, "compact")
+    _wait_path_absent(derived_e1)
+    _fetch_image_checked(context, f"/api/v1/series/{s1_id}/thumbnail?u={uid}&v=e2compact", "jpeg", (280, 420))
+    fav_thumb_compact, _, fav_w, fav_h = _fetch_image_checked(
+        context, f"/api/v1/page-favorites/{fav_id}/thumbnail", "jpeg", (426, 640),
+    )
+    assert max(fav_w, fav_h) == 640 and fav_thumb_compact == fav_thumb_before
+
+    # 3) compact (420) -> hd (600) restore default
+    derived_e2 = root / "data" / "thumbnails" / "derived" / "e2"
+    _switch_cover_preset_via_admin(page, call, root, uid, "hd")
+    _wait_path_absent(derived_e2)
+    _fetch_image_checked(context, f"/api/v1/series/{s1_id}/thumbnail?u={uid}&v=e3hd", "jpeg", (400, 600))
+    assert sha256(master_path.read_bytes()).hexdigest() == master_sha
+    print("PASS v4.12 dual-layer master & cover_size_preset 600->800->420->600 zero-unpack switching verified")
+    return {"s1_master_path": master_path, "s1_master_sha": master_sha, "fav_thumb_sha": sha256(fav_thumb_before).hexdigest()}
+
+
+def _verify_v412_force_reextract_and_protection(context, page, call, root, fx):
+    uid = fx["uid"]
+    lib_b_id = fx["lib_b_id"]
+    s2_id = fx["s2_id"]
+
+    # Seed an initial valid series_thumbnails row, then swap disk + DB to a pre-v4.12 flat 200x300 legacy cache.
+    init_run = call("POST", "/admin/api/cover-jobs", {
+        "libraryId": lib_b_id, "missingUnbound": False, "includeMatched": True, "all": True, "limit": 0,
+    })
+    _wait_cover_job_success(call, lib_b_id)
+    row_before = _read_series_thumb_row(root, s2_id)
+    old_master = root / "data" / "thumbnails" / "originals" / "series" / row_before["path"]
+    if old_master.exists():
+        old_master.unlink()
+    legacy_png = png_page(19, width=200, height=300)
+    legacy_flat = root / "data" / "thumbnails" / "series" / "legacy_v412_300.png"
+    legacy_flat.parent.mkdir(parents=True, exist_ok=True)
+    legacy_flat.write_bytes(legacy_png)
+    with closing(_open_main_db(root)) as db:
+        db.execute(
+            """UPDATE series_thumbnails
+               SET path='legacy_v412_300.png', media_type='image/png', width=200, height=300, size=?
+               WHERE series_id=?""",
+            (len(legacy_png), row_before["internal_id"]),
+        )
+        db.commit()
+    _fetch_image_checked(context, f"/api/v1/series/{s2_id}/thumbnail?u={uid}&v=legacy300", "png", (200, 300))
+
+    # Open modal via real browser on /admin?tab=libraries and test #cover-job-force linkage.
+    _open_library_cover_modal(page, lib_b_id)
+    force_cb = page.locator("#cover-job-force")
+    unbound_cb = page.locator("#cover-unbound")
+    all_cb = page.locator("#cover-all")
+    limit_input = page.locator("#cover-limit")
+    expect(force_cb).not_to_be_checked()
+    expect(unbound_cb).to_be_checked()
+    expect(unbound_cb).to_be_enabled()
+    force_cb.check()
+    expect(unbound_cb).not_to_be_checked()
+    expect(unbound_cb).to_be_disabled()
+    expect(all_cb).to_be_checked()
+    expect(all_cb).to_be_disabled()
+    expect(limit_input).to_be_disabled()
+
+    with page.expect_response(
+        lambda res: urlsplit(res.url).path == "/admin/api/cover-jobs" and res.request.method == "POST"
+    ) as force_resp:
+        page.locator("#cover-start").click()
+    assert force_resp.value.status == 202, force_resp.value.status
+    sent = force_resp.value.request.post_data_json
+    assert sent["force"] is True and sent["missingUnbound"] is False and sent["all"] is True, sent
+    assert force_resp.value.json()["mode"] == "force_all"
+    expect(page.locator("#modal-backdrop")).to_have_count(0)
+    page.wait_for_load_state("networkidle")
+    _wait_cover_job_success(call, lib_b_id, expected_mode="force_all", prev_id=init_run["id"])
+
+    assert not legacy_flat.exists(), "legacy 300px flat cache file must be removed by force re-extract"
+    row_after = _read_series_thumb_row(root, s2_id)
+    s2_master = root / "data" / "thumbnails" / "originals" / "series" / row_after["path"]
+    assert s2_master.is_file(), f"missing upgraded master: {s2_master}"
+    m_fmt, m_w, m_h = _image_format_and_size(s2_master.read_bytes())
+    assert m_fmt == "jpeg" and (m_w, m_h) == (1066, 1600), (m_fmt, m_w, m_h)
+    _fetch_image_checked(context, f"/api/v1/series/{s2_id}/thumbnail?u={uid}&v=reextracted", "jpeg", (399, 600))
+
+    # Custom book-covers/ and series metadata binding must remain 100% intact.
+    for path, want_sha in fx["custom_hashes"].items():
+        assert path.is_file() and sha256(path.read_bytes()).hexdigest() == want_sha, f"custom cover altered: {path}"
+    _fetch_image_checked(context, f"/api/v1/books/{fx['s2_b2_id']}/thumbnail?u={uid}&v=custom2", "jpeg", (360, 540))
+    _fetch_image_checked(context, f"/api/v1/books/{fx['s3_b1_id']}/thumbnail?u={uid}&v=custom3b", "jpeg", (360, 540))
+    _fetch_image_checked(context, f"/api/v1/series/{fx['s3_id']}/thumbnail?u={uid}&v=custom3", "jpeg", (360, 540))
+    s2_detail = call("GET", f"/api/v1/series/{s2_id}")
+    meta = s2_detail.get("metadata", {})
+    assert meta.get("title") == "V412 Bound Title", meta
+    assert meta.get("summary") == "Protected manual binding", meta
+    assert "V412元数据保护" in (meta.get("tags") or []), meta
+    print("PASS v4.12 #cover-job-force UI linkage, 300px legacy upgrade, and custom-cover/metadata protection verified")
+    return {"s2_master_path": s2_master, "s2_master_sha": sha256(s2_master.read_bytes()).hexdigest()}
+
+
+def _verify_v412_cache_stats_and_derived_clear(context, page, call, root, fx, masters):
+    uid = fx["uid"]
+    fav_id = fx["fav_id"]
+    derived_root = root / "data" / "thumbnails" / "derived"
+    derived_before_files = list(derived_root.rglob("*.jpg"))
+    assert len(derived_before_files) >= 1, f"expected derived jpg files before clear under {derived_root}"
+    # Flush the 15s adminCacheUsageTTL snapshot cached right after Scenario 1's preset save
+    # (range cache is empty for local libraries and leaves thumbnails/masters untouched).
+    call("DELETE", "/admin/api/cache/range")
+
+    page.goto("/admin?tab=settings")
+    derived_btn = page.locator('button[data-clear-cache="thumbnail_derived"]')
+    expect(derived_btn).to_be_visible()
+    page.wait_for_load_state("networkidle")
+
+    cache_card = page.locator(".card", has=derived_btn)
+    for label in ("派生缩略图缓存", "本地归档封面母本", "Bangumi 封面缓存"):
+        expect(cache_card).to_contain_text(label)
+    derived_box = page.locator(".stat-box", has_text="派生缩略图缓存")
+    expect(derived_box).not_to_contain_text("· 0 张")
+    stats_before = call("GET", "/admin/api/cache")
+    assert stats_before["derivedThumbnails"]["files"] >= 1, stats_before
+    assert stats_before["seriesThumbnails"]["files"] >= 2, stats_before
+
+    with page.expect_response(
+        lambda res: urlsplit(res.url).path == "/admin/api/cache/thumbnail_derived"
+        and res.request.method == "DELETE"
+    ) as clear_resp:
+        derived_btn.click()
+    assert clear_resp.value.status == 204, clear_resp.value.status
+    expect(derived_box).to_contain_text("0 张")
+    page.wait_for_load_state("networkidle")
+
+    stats_after = call("GET", "/admin/api/cache")
+    assert stats_after["derivedThumbnails"]["files"] == 0 and stats_after["derivedThumbnails"]["bytes"] == 0, stats_after
+    assert stats_after["seriesThumbnails"]["files"] >= 2, stats_after
+    assert list(derived_root.rglob("*.jpg")) == [], f"derived files remained after clear: {list(derived_root.rglob('*.jpg'))}"
+
+    # Masters, custom book-covers/, and page-favorites (original + thumbnail + SPA page) stay 100% intact.
+    assert sha256(masters["s1_master_path"].read_bytes()).hexdigest() == masters["s1_master_sha"]
+    assert sha256(masters["s2_master_path"].read_bytes()).hexdigest() == masters["s2_master_sha"]
+    for path, want_sha in fx["custom_hashes"].items():
+        assert path.is_file() and sha256(path.read_bytes()).hexdigest() == want_sha
+    fav_orig, _, _, _ = _fetch_image_checked(context, f"/api/v1/page-favorites/{fav_id}/image", "png", (1000, 1500))
+    assert sha256(fav_orig).hexdigest() == fx["fav_orig_sha"]
+    fav_thumb, _, _, _ = _fetch_image_checked(context, f"/api/v1/page-favorites/{fav_id}/thumbnail", "jpeg", (426, 640))
+    assert sha256(fav_thumb).hexdigest() == masters["fav_thumb_sha"]
+
+    page.goto("/page-favorites")
+    expect(page.locator("#page-favorites-section")).to_be_visible()
+    page.wait_for_function(
+        "() => [...document.querySelectorAll('#page-favorites-section img')].some(i => i.complete && i.naturalWidth > 0)",
+        timeout=10000,
+    )
+    # Re-requesting Series 1 cover re-derives cleanly from preserved master with deleted CBZ.
+    _fetch_image_checked(context, f"/api/v1/series/{fx['s1_id']}/thumbnail?u={uid}&v=postclear", "jpeg", (400, 600))
+    print("PASS v4.12 split cache stats card and thumbnail_derived clear asset protection verified")
+
+
+def _inspect_exported_sqlite(out_path, label, want_quality, want_fmt, want_size):
+    raw = out_path.read_bytes()
+    assert raw.startswith(b"SQLite format 3\x00"), f"{label}: invalid SQLite header len={len(raw)}"
+    with closing(sqlite3.connect(out_path)) as db:
+        q_row = db.execute("SELECT value FROM meta WHERE key='cover_quality'").fetchone()
+        assert q_row is not None and q_row[0] == want_quality, (label, q_row)
+        e_row = db.execute("SELECT cover_blob FROM entries WHERE title='V412 HiRes Export'").fetchone()
+        assert e_row is not None and e_row[0], f"{label}: missing cover_blob for V412 HiRes Export"
+        fmt, w, h = _image_format_and_size(bytes(e_row[0]))
+        assert fmt == want_fmt and (w, h) == want_size, (label, fmt, w, h, want_fmt, want_size)
+        return w, h
+
+
+def _export_sqlite_via_ui(page, quality_sel, dl_btn, export_dir, quality):
+    quality_sel.select_option(quality)
+    with page.expect_download() as dl_info, page.expect_response(
+        lambda res: urlsplit(res.url).path == "/admin/api/metadata/export-library-source"
+        and res.request.method == "POST"
+    ) as resp_info:
+        dl_btn.click()
+    assert resp_info.value.status == 200, resp_info.value.status
+    assert resp_info.value.request.post_data_json["coverQuality"] == quality
+    out_path = export_dir / f"export-{quality}.sqlite"
+    dl_info.value.save_as(out_path)
+    return out_path
+
+
+def _verify_v412_sqlite_export_cover_quality(page, root, fx):
+    page.goto("/admin?tab=bangumi")
+    card = page.locator("#extmeta-lib-export-card")
+    expect(card).to_be_visible()
+    page.wait_for_load_state("networkidle")
+
+    lib_cb = card.locator(f'input[data-extmeta-libexp-lib="{fx["lib_a_id"]}"]')
+    expect(lib_cb).to_be_visible()
+    lib_cb.check()
+
+    mode_sel = page.locator("#extmeta-libexp-cover-mode")
+    quality_sel = page.locator("#ext-lib-export-cover-quality")
+    mode_sel.select_option("none")
+    expect(quality_sel).to_be_disabled()
+    mode_sel.select_option("all_covers")
+    expect(quality_sel).to_be_enabled()
+
+    dl_btn = page.locator("#extmeta-libexp-download-btn")
+    export_dir = root / "v412_exports"
+    export_dir.mkdir(exist_ok=True)
+
+    der_path = _export_sqlite_via_ui(page, quality_sel, dl_btn, export_dir, "derived")
+    der_w, der_h = _inspect_exported_sqlite(der_path, "derived", "derived", "jpeg", (400, 600))
+
+    orig_path = _export_sqlite_via_ui(page, quality_sel, dl_btn, export_dir, "original")
+    orig_w, orig_h = _inspect_exported_sqlite(orig_path, "original", "original", "png", (1000, 1500))
+    assert orig_w > der_w and orig_h > der_h, ((orig_w, orig_h), (der_w, der_h))
+    page.wait_for_load_state("networkidle")
+    print("PASS v4.12 offline .sqlite export coverQuality UI gating and derived/original BLOB dimensions verified")
+
+
+def verify_v412_dual_layer_covers_and_export(context, origin, root, page):
+    """Verify v4.12 dual-layer cover presets, force re-extract, split cache clear, and SQLite export quality."""
+    headers = {"Origin": origin, "X-FK115-UI": "1"}
+
+    def call(method, path, data=None):
+        result = context.request.fetch(path, method=method, headers=headers, data=data)
+        assert result.ok, f"{method} {path}: HTTP {result.status} {result.text()}"
+        return result.json() if result.status != 204 else None
+
+    fx = _seed_v412_cover_libraries(context, origin, root, call)
+    masters = _verify_v412_preset_switching(context, page, call, root, fx)
+    masters.update(_verify_v412_force_reextract_and_protection(context, page, call, root, fx))
+    _verify_v412_cache_stats_and_derived_clear(context, page, call, root, fx, masters)
+    _verify_v412_sqlite_export_cover_quality(page, root, fx)
 
 
 def main():
