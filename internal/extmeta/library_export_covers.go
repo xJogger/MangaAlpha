@@ -1,0 +1,322 @@
+// Dual-layer disk-only cover reader for offline SQLite library export (originals first, legacy fallback).
+// INVARIANT(§2.7)
+
+package extmeta
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/importedcover"
+)
+
+var (
+	exportBangumiOrigTiers = []string{database.BangumiCoverTierLarge, database.BangumiCoverTierCommon}
+	exportBangumiOrigExts  = []string{".jpg", ".png", ".webp", ".gif"}
+	exportBangumiFlatExts  = []string{".jpg", ".webp", ".png", ".gif"}
+)
+
+type exportCoverCandidate struct {
+	SourceID  string
+	EntryID   string
+	CoverKind string
+	CoverRef  string
+}
+
+// readExportSeriesCover strictly reads pre-cached covers on disk in 3-tier priority:
+//  1. Custom / imported covers
+//  2. Scraped / Bangumi / extmeta disk-cached covers (zero network fetches)
+//  3. Local thumbnail cache directory already-extracted covers (originals first, legacy fallback; zero archive unpacking)
+func (m *Manager) readExportSeriesCover(ctx context.Context, s exportSeriesRow, sm exportSeriesMeta, books []exportBookRow) []byte {
+	candidates := m.loadSeriesCoverCandidates(ctx, s.ID)
+	if raw := m.readExportSeriesTier1Cover(s, books, candidates); len(raw) > 0 {
+		return raw
+	}
+	if raw := m.readExportSeriesTier2Cover(sm, candidates); len(raw) > 0 {
+		return raw
+	}
+	return m.readExportSeriesTier3Cover(ctx, s.ID, books)
+}
+
+func (m *Manager) readExportSeriesTier1Cover(s exportSeriesRow, books []exportBookRow, candidates []exportCoverCandidate) []byte {
+	if raw := m.readExportImportedCandidate(candidates); len(raw) > 0 {
+		return raw
+	}
+	if (s.OneShot || len(books) == 1) && len(books) > 0 && strings.TrimSpace(books[0].CustomCoverPath) != "" {
+		return readValidatedLocalCover(filepath.Join(m.opts.BookCoversDir, filepath.Base(books[0].CustomCoverPath)))
+	}
+	return nil
+}
+
+func (m *Manager) readExportSeriesTier2Cover(sm exportSeriesMeta, candidates []exportCoverCandidate) []byte {
+	if raw := m.readExportScrapedCandidate(candidates); len(raw) > 0 {
+		return raw
+	}
+	if sm.BgmSubjectID > 0 {
+		if raw := m.readBangumiDiskCover(sm.BgmSubjectID); len(raw) > 0 {
+			return raw
+		}
+	}
+	if sm.ExtCoverURL != "" && sm.ExtSourceID != "" && sm.ExtEntryID != "" {
+		return m.readExportCachedExtCover(sm.ExtSourceID, sm.ExtEntryID, sm.ExtCoverURL)
+	}
+	return nil
+}
+
+func (m *Manager) readExportSeriesTier3Cover(ctx context.Context, seriesID string, books []exportBookRow) []byte {
+	var thumbPath string
+	if err := m.store.DB().QueryRowContext(ctx, `SELECT COALESCE(path,'') FROM series_thumbnails WHERE series_id=?`, seriesID).Scan(&thumbPath); err == nil && strings.TrimSpace(thumbPath) != "" {
+		if raw := m.readLocalSeriesThumbCover(thumbPath); len(raw) > 0 {
+			return raw
+		}
+	}
+	if len(books) > 0 {
+		return m.readExportBookTier3Cover(ctx, books[0].ID)
+	}
+	return nil
+}
+
+// readExportBookCover strictly reads pre-cached single-volume covers on disk in 3-tier priority.
+func (m *Manager) readExportBookCover(ctx context.Context, b exportBookRow) []byte {
+	candidates := m.loadBookCoverCandidates(ctx, b.ID)
+	if raw := m.readExportBookTier1Cover(b, candidates); len(raw) > 0 {
+		return raw
+	}
+	if raw := m.readExportBookTier2Cover(b, candidates); len(raw) > 0 {
+		return raw
+	}
+	return m.readExportBookTier3Cover(ctx, b.ID)
+}
+
+func (m *Manager) readExportBookTier1Cover(b exportBookRow, candidates []exportCoverCandidate) []byte {
+	if strings.TrimSpace(b.CustomCoverPath) != "" {
+		if raw := readValidatedLocalCover(filepath.Join(m.opts.BookCoversDir, filepath.Base(b.CustomCoverPath))); len(raw) > 0 {
+			return raw
+		}
+	}
+	return m.readExportImportedCandidate(candidates)
+}
+
+func (m *Manager) readExportBookTier2Cover(b exportBookRow, candidates []exportCoverCandidate) []byte {
+	if raw := m.readExportScrapedCandidate(candidates); len(raw) > 0 {
+		return raw
+	}
+	if b.BgmSubjectID > 0 {
+		if raw := m.readBangumiDiskCover(b.BgmSubjectID); len(raw) > 0 {
+			return raw
+		}
+	}
+	if b.ExtCoverURL != "" {
+		srcID := firstNonEmpty(b.ExtSourceID, "book-custom")
+		entryID := firstNonEmpty(b.ExtEntryID, b.ID)
+		return m.readExportCachedExtCover(srcID, entryID, b.ExtCoverURL)
+	}
+	return nil
+}
+
+func (m *Manager) readExportBookTier3Cover(ctx context.Context, bookID string) []byte {
+	var thumbPath string
+	if err := m.store.DB().QueryRowContext(ctx, `SELECT COALESCE(path,'') FROM book_thumbnails WHERE book_id=?`, bookID).Scan(&thumbPath); err == nil && strings.TrimSpace(thumbPath) != "" {
+		return m.readLocalBookThumbCover(thumbPath)
+	}
+	return nil
+}
+
+func (m *Manager) readExportImportedCandidate(candidates []exportCoverCandidate) []byte {
+	for _, c := range candidates {
+		if c.CoverKind != database.CoverKindImportedFile {
+			continue
+		}
+		if raw := m.readImportedCoverBytes(c.CoverRef); len(raw) > 0 {
+			return raw
+		}
+	}
+	return nil
+}
+
+func (m *Manager) readExportScrapedCandidate(candidates []exportCoverCandidate) []byte {
+	for _, c := range candidates {
+		switch c.CoverKind {
+		case database.CoverKindBangumi:
+			id, err := strconv.ParseInt(strings.TrimSpace(c.EntryID), 10, 64)
+			if err != nil || id <= 0 {
+				continue
+			}
+			if raw := m.readBangumiDiskCover(id); len(raw) > 0 {
+				return raw
+			}
+		case database.CoverKindHTTPURL:
+			if raw := m.readExportCachedExtCover(c.SourceID, c.EntryID, c.CoverRef); len(raw) > 0 {
+				return raw
+			}
+		}
+	}
+	return nil
+}
+
+func (m *Manager) readExportCachedExtCover(sourceID, entryID, coverRef string) []byte {
+	if m.covers == nil {
+		return nil
+	}
+	data, ok := m.covers.ReadCachedFromDisk(sourceID, entryID, coverRef)
+	if !ok || len(data.Bytes) == 0 || int64(len(data.Bytes)) > maxSQLiteBlobCoverBytes {
+		return nil
+	}
+	return data.Bytes
+}
+
+func (m *Manager) loadSeriesCoverCandidates(ctx context.Context, seriesID string) []exportCoverCandidate {
+	return m.loadExportCoverCandidates(ctx, `
+SELECT source_id, entry_id, cover_kind, cover_ref
+FROM series_cover_candidates
+WHERE series_id = ?
+ORDER BY (source_id = 'manual') DESC, rank_order ASC, source_id ASC`, seriesID)
+}
+
+func (m *Manager) loadBookCoverCandidates(ctx context.Context, bookID string) []exportCoverCandidate {
+	return m.loadExportCoverCandidates(ctx, `
+SELECT source_id, entry_id, cover_kind, cover_ref
+FROM book_cover_candidates
+WHERE book_id = ?
+ORDER BY (source_id = 'manual') DESC, rank_order ASC, source_id ASC`, bookID)
+}
+
+func (m *Manager) loadExportCoverCandidates(ctx context.Context, query, entityID string) []exportCoverCandidate {
+	rows, err := m.store.DB().QueryContext(ctx, query, entityID)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []exportCoverCandidate
+	for rows.Next() {
+		var c exportCoverCandidate
+		if err := rows.Scan(&c.SourceID, &c.EntryID, &c.CoverKind, &c.CoverRef); err == nil {
+			out = append(out, c)
+		}
+	}
+	_ = rows.Err()
+	return out
+}
+
+func (m *Manager) readImportedCoverBytes(ref string) []byte {
+	if strings.TrimSpace(ref) == "" || m.importedCovers == "" {
+		return nil
+	}
+	raw, _, err := importedcover.Read(m.importedCovers, ref)
+	if err != nil || len(raw) == 0 || int64(len(raw)) > maxSQLiteBlobCoverBytes {
+		return nil
+	}
+	if _, _, ok := DetectImageFormat(raw); !ok {
+		return nil
+	}
+	return raw
+}
+
+func (m *Manager) readLocalSeriesThumbCover(thumbPath string) []byte {
+	base := filepath.Base(strings.TrimSpace(thumbPath))
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		return nil
+	}
+	origDir := m.opts.OrigSeriesThumbsDir
+	if origDir == "" && m.opts.SeriesThumbsDir != "" {
+		origDir = filepath.Join(filepath.Dir(m.opts.SeriesThumbsDir), "originals", "series")
+	}
+	if origDir != "" {
+		if raw := readValidatedLocalCover(filepath.Join(origDir, base)); len(raw) > 0 {
+			return raw
+		}
+	}
+	if m.opts.SeriesThumbsDir != "" {
+		return readValidatedLocalCover(filepath.Join(m.opts.SeriesThumbsDir, base))
+	}
+	return nil
+}
+
+func (m *Manager) readLocalBookThumbCover(thumbPath string) []byte {
+	base := filepath.Base(strings.TrimSpace(thumbPath))
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		return nil
+	}
+	origDir := m.opts.OrigBookThumbsDir
+	if origDir == "" && m.opts.SeriesThumbsDir != "" {
+		origDir = filepath.Join(filepath.Dir(m.opts.SeriesThumbsDir), "originals", "books")
+	}
+	if origDir != "" {
+		if raw := readValidatedLocalCover(filepath.Join(origDir, base)); len(raw) > 0 {
+			return raw
+		}
+	}
+	if m.opts.BookThumbsDir != "" {
+		return readValidatedLocalCover(filepath.Join(m.opts.BookThumbsDir, base))
+	}
+	return nil
+}
+
+func (m *Manager) readBangumiDiskCover(subjectID int64) []byte {
+	if subjectID <= 0 {
+		return nil
+	}
+	if raw := m.readBangumiOriginalCover(subjectID); len(raw) > 0 {
+		return raw
+	}
+	return m.readBangumiLegacyFlatCover(subjectID)
+}
+
+func (m *Manager) readBangumiOriginalCover(subjectID int64) []byte {
+	origDir := strings.TrimSpace(m.opts.BangumiOrigCoversDir)
+	if origDir == "" && strings.TrimSpace(m.opts.BangumiCoversDir) != "" {
+		origDir = filepath.Join(m.opts.BangumiCoversDir, "originals")
+	}
+	if origDir == "" {
+		return nil
+	}
+	for _, tier := range exportBangumiOrigTiers {
+		prefix := fmt.Sprintf("bgm_%d.%s", subjectID, tier)
+		for _, ext := range exportBangumiOrigExts {
+			if raw := readValidatedLocalCover(filepath.Join(origDir, prefix+ext)); len(raw) > 0 {
+				return raw
+			}
+		}
+	}
+	return nil
+}
+
+func (m *Manager) readBangumiLegacyFlatCover(subjectID int64) []byte {
+	baseName := fmt.Sprintf("bgm_%d", subjectID)
+	dirs := []string{m.opts.BangumiCoversDir, m.opts.LegacyBgmCoversDir}
+	for _, dir := range dirs {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		for _, ext := range exportBangumiFlatExts {
+			if raw := readValidatedLocalCover(filepath.Join(dir, baseName+ext)); len(raw) > 0 {
+				return raw
+			}
+		}
+	}
+	return nil
+}
+
+func readValidatedLocalCover(filePath string) []byte {
+	filePath = strings.TrimSpace(filePath)
+	if filePath == "" {
+		return nil
+	}
+	fi, err := os.Stat(filePath)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() <= 0 || fi.Size() > maxSQLiteBlobCoverBytes {
+		return nil
+	}
+	raw, err := os.ReadFile(filePath)
+	if err != nil || len(raw) == 0 || int64(len(raw)) > maxSQLiteBlobCoverBytes {
+		return nil
+	}
+	if _, _, ok := DetectImageFormat(raw); !ok {
+		return nil
+	}
+	return raw
+}

@@ -113,53 +113,7 @@ func NewBatchManager(
 	logger *slog.Logger,
 ) *BatchManager {
 	ensureFn := func(ctx context.Context, seriesID string, force bool) (bool, error) {
-		if !force {
-			valid, err := service.HasValid(ctx, seriesID)
-			if err != nil || valid {
-				return false, err
-			}
-		}
-		book, err := store.FirstBookInSeries(ctx, seriesID)
-		if err != nil {
-			return false, err
-		}
-		started := time.Now()
-		var coverData []byte
-		physCtx := archive.WithPhysicalArchiveOnly(ctx)
-		page, err := archiveService.ReadPage(archive.WithoutComicInfoCaching(physCtx), book, 1)
-		if err != nil {
-			if errors.Is(err, archive.ErrEPUBReflowUnsupported) {
-				coverData, err = archiveService.ReadEPUBCover(physCtx, book)
-				if errors.Is(err, sql.ErrNoRows) || errors.Is(err, archive.ErrEPUBDRMUnsupported) ||
-					errors.Is(err, archive.ErrLocalReplicaUnavailable) || errors.Is(err, archive.ErrVirtualRemoteBook) {
-					return false, nil
-				}
-				if err != nil {
-					return false, err
-				}
-			} else if errors.Is(err, archive.ErrSolidRAR) || errors.Is(err, archive.ErrUnsupportedArchive) ||
-				errors.Is(err, archive.ErrArchivePasswordRequired) || errors.Is(err, archive.ErrArchivePasswordInvalid) ||
-				errors.Is(err, archive.ErrEncryptedPDF) || errors.Is(err, archive.ErrEPUBDRMUnsupported) ||
-				errors.Is(err, archive.ErrLocalReplicaUnavailable) || errors.Is(err, archive.ErrVirtualRemoteBook) ||
-				errors.Is(err, sql.ErrNoRows) {
-				// Skip locked/unsupported/solid/unavailable-local/virtual archives silently during background cover generation.
-				return false, nil
-			} else {
-				return false, err
-			}
-		} else {
-			coverData = page.Data
-		}
-		if err := service.GenerateWithOptions(ctx, book, coverData, force); err != nil {
-			return false, err
-		}
-		if err := service.GenerateBookThumbnailWithOptions(ctx, book, coverData, force); err != nil && !errors.Is(err, context.Canceled) && logger != nil {
-			logger.Warn("generate first-volume book thumbnail during series cover batch", "book_id", book.ID, "series_id", seriesID, "error", err)
-		}
-		if err := service.SetGenerationDuration(ctx, seriesID, time.Since(started)); err != nil {
-			return false, err
-		}
-		return true, nil
+		return ensureSeriesCover(ctx, store, archiveService, service, logger, seriesID, force)
 	}
 	mgr := newBatchManager(store, func(ctx context.Context, seriesID string) (bool, error) {
 		return ensureFn(ctx, seriesID, false)
@@ -167,6 +121,78 @@ func NewBatchManager(
 	mgr.ensureWithForce = ensureFn
 	mgr.hasValid = service.HasValid
 	return mgr
+}
+
+func isSkippableBatchCoverError(err error) bool {
+	return errors.Is(err, archive.ErrSolidRAR) ||
+		errors.Is(err, archive.ErrUnsupportedArchive) ||
+		errors.Is(err, archive.ErrArchivePasswordRequired) ||
+		errors.Is(err, archive.ErrArchivePasswordInvalid) ||
+		errors.Is(err, archive.ErrEncryptedPDF) ||
+		errors.Is(err, archive.ErrEPUBDRMUnsupported) ||
+		errors.Is(err, archive.ErrLocalReplicaUnavailable) ||
+		errors.Is(err, archive.ErrVirtualRemoteBook) ||
+		errors.Is(err, sql.ErrNoRows)
+}
+
+func readFirstBookCoverBytes(ctx context.Context, archiveService *archive.Service, book database.Book) ([]byte, bool, error) {
+	physCtx := archive.WithPhysicalArchiveOnly(ctx)
+	page, err := archiveService.ReadPage(archive.WithoutComicInfoCaching(physCtx), book, 1)
+	if err == nil {
+		return page.Data, true, nil
+	}
+	if errors.Is(err, archive.ErrEPUBReflowUnsupported) {
+		coverData, epubErr := archiveService.ReadEPUBCover(physCtx, book)
+		if epubErr == nil {
+			return coverData, true, nil
+		}
+		if errors.Is(epubErr, sql.ErrNoRows) || errors.Is(epubErr, archive.ErrEPUBDRMUnsupported) ||
+			errors.Is(epubErr, archive.ErrLocalReplicaUnavailable) || errors.Is(epubErr, archive.ErrVirtualRemoteBook) {
+			return nil, false, nil
+		}
+		return nil, false, epubErr
+	}
+	if isSkippableBatchCoverError(err) {
+		// Skip locked/unsupported/solid/unavailable-local/virtual archives silently during background cover generation.
+		return nil, false, nil
+	}
+	return nil, false, err
+}
+
+func ensureSeriesCover(
+	ctx context.Context,
+	store *database.Store,
+	archiveService *archive.Service,
+	service *Service,
+	logger *slog.Logger,
+	seriesID string,
+	force bool,
+) (bool, error) {
+	if !force {
+		valid, err := service.HasValid(ctx, seriesID)
+		if err != nil || valid {
+			return false, err
+		}
+	}
+	book, err := store.FirstBookInSeries(ctx, seriesID)
+	if err != nil {
+		return false, err
+	}
+	started := time.Now()
+	coverData, ok, err := readFirstBookCoverBytes(ctx, archiveService, book)
+	if err != nil || !ok {
+		return false, err
+	}
+	if err := service.GenerateWithOptions(ctx, book, coverData, force); err != nil {
+		return false, err
+	}
+	if err := service.GenerateBookThumbnailWithOptions(ctx, book, coverData, force); err != nil && !errors.Is(err, context.Canceled) && logger != nil {
+		logger.Warn("generate first-volume book thumbnail during series cover batch", "book_id", book.ID, "series_id", seriesID, "error", err)
+	}
+	if err := service.SetGenerationDuration(ctx, seriesID, time.Since(started)); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func newBatchManager(
@@ -317,6 +343,34 @@ INSERT INTO thumbnail_runs(
 	}
 }
 
+func normalizeBatchStartParams(lib database.Library, all bool, limit int, missingUnbound, force bool) (bool, int, bool, string, error) {
+	if force {
+		return true, 0, false, "force_all", nil
+	}
+	if !all && limit <= 0 {
+		if missingUnbound && lib.Caps().SupportsLocalDirectFD {
+			all = true
+		} else if missingUnbound {
+			limit = 5
+		} else {
+			limit = defaultBatchLimit
+		}
+	}
+	if all {
+		limit = 0
+	} else if limit > maxBatchLimit {
+		return false, 0, false, "", fmt.Errorf("thumbnail limit cannot exceed %d", maxBatchLimit)
+	}
+	mode := "latest"
+	if all {
+		mode = "all"
+	}
+	if missingUnbound {
+		mode = "unbound_" + mode
+	}
+	return all, limit, missingUnbound, mode, nil
+}
+
 func (m *BatchManager) startWithForce(ctx context.Context, libraryID string, all bool, limit int, missingUnbound, force bool) (BatchRun, error) {
 	lib, err := m.store.LibraryBasic(ctx, libraryID)
 	if err != nil {
@@ -325,28 +379,9 @@ func (m *BatchManager) startWithForce(ctx context.Context, libraryID string, all
 	if !lib.Enabled || lib.UnionParentID != "" {
 		return BatchRun{}, ErrLibraryHidden
 	}
-	if force {
-		all = true
-		limit = 0
-		missingUnbound = false
-	}
-	if all {
-		limit = 0
-	} else {
-		if limit <= 0 {
-			limit = defaultBatchLimit
-			if missingUnbound {
-				if lib.Caps().SupportsLocalDirectFD {
-					all = true
-					limit = 0
-				} else {
-					limit = 5
-				}
-			}
-		}
-		if limit > maxBatchLimit {
-			return BatchRun{}, fmt.Errorf("thumbnail limit cannot exceed %d", maxBatchLimit)
-		}
+	all, limit, missingUnbound, mode, err := normalizeBatchStartParams(lib, all, limit, missingUnbound, force)
+	if err != nil {
+		return BatchRun{}, err
 	}
 
 	m.mu.Lock()
@@ -365,15 +400,6 @@ func (m *BatchManager) startWithForce(ctx context.Context, libraryID string, all
 	if err != nil {
 		m.releaseQueued(libraryID)
 		return BatchRun{}, err
-	}
-	mode := "latest"
-	if force {
-		mode = "force_all"
-	} else if all {
-		mode = "all"
-	}
-	if missingUnbound {
-		mode = "unbound_" + mode
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	_, err = m.store.DB().ExecContext(ctx, `

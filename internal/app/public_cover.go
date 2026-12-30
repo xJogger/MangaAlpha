@@ -168,65 +168,81 @@ func (f *publicBangumiCoverFetcher) fetchCandidate(ctx context.Context, client *
 	if waitFn == nil {
 		waitFn = waitPublicCoverRetry
 	}
-	const maxCoverBytes = 16 << 20
 	var lastErr error
 	for attempt := 0; ; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, coverURL, nil)
-		if err != nil {
+		raw, retry, err := f.fetchCandidateAttempt(ctx, client, coverURL)
+		if err == nil {
+			return raw, nil
+		}
+		if !retry || attempt >= len(waits) {
 			return nil, err
 		}
-		req.Header.Set("User-Agent", "MangaAlpha")
-		resp, err := client.Do(req)
-		if err != nil {
-			if resp != nil && resp.Body != nil {
-				_ = resp.Body.Close()
-			}
-			if errors.Is(err, bangumi.ErrCoverUnavailable) {
-				return nil, bangumi.ErrCoverUnavailable
-			}
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			if errors.Is(err, extmeta.ErrInvalidProxyURL) || errors.Is(err, extmeta.ErrInvalidURL) || errors.Is(err, bangumi.ErrInvalidProxyURL) {
-				return nil, err
-			}
-			lastErr = err
-		} else {
-			status := resp.StatusCode
-			switch {
-			case bangumi.IsPermanentCoverHTTPStatus(status):
-				_ = resp.Body.Close()
-				return nil, bangumi.ErrCoverUnavailable
-			case status == http.StatusOK:
-				if resp.Request != nil && strings.HasPrefix(path.Base(resp.Request.URL.Path), "no_icon_subject") {
-					_ = resp.Body.Close()
-					return nil, bangumi.ErrCoverUnavailable
-				}
-				raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxCoverBytes+1))
-				_ = resp.Body.Close()
-				if readErr != nil {
-					if ctx.Err() != nil {
-						return nil, ctx.Err()
-					}
-					lastErr = readErr
-				} else if len(raw) == 0 || len(raw) > maxCoverBytes {
-					return nil, bangumi.ErrCoverUnavailable
-				} else {
-					return raw, nil
-				}
-			case bangumi.IsTransientCoverHTTPStatus(status):
-				_ = resp.Body.Close()
-				lastErr = fmt.Errorf("Bangumi cover download returned HTTP %d", status)
-			default:
-				_ = resp.Body.Close()
-				return nil, fmt.Errorf("Bangumi cover download returned HTTP %d", status)
-			}
-		}
-		if attempt >= len(waits) {
-			return nil, lastErr
-		}
+		lastErr = err
 		if wErr := waitFn(ctx, waits[attempt]); wErr != nil {
 			return nil, wErr
 		}
+		if lastErr == nil {
+			return nil, bangumi.ErrCoverUnavailable
+		}
+	}
+}
+
+func (f *publicBangumiCoverFetcher) fetchCandidateAttempt(ctx context.Context, client *http.Client, coverURL string) ([]byte, bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, coverURL, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	req.Header.Set("User-Agent", "MangaAlpha")
+	resp, err := client.Do(req)
+	if err != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		retry, mappedErr := classifyPublicCoverTransportError(ctx, err)
+		return nil, retry, mappedErr
+	}
+	return readPublicCoverResponse(ctx, resp)
+}
+
+func classifyPublicCoverTransportError(ctx context.Context, err error) (bool, error) {
+	if errors.Is(err, bangumi.ErrCoverUnavailable) {
+		return false, bangumi.ErrCoverUnavailable
+	}
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	if errors.Is(err, extmeta.ErrInvalidProxyURL) || errors.Is(err, extmeta.ErrInvalidURL) || errors.Is(err, bangumi.ErrInvalidProxyURL) {
+		return false, err
+	}
+	return true, err
+}
+
+func readPublicCoverResponse(ctx context.Context, resp *http.Response) ([]byte, bool, error) {
+	const maxCoverBytes = 16 << 20
+	defer resp.Body.Close()
+
+	status := resp.StatusCode
+	switch {
+	case bangumi.IsPermanentCoverHTTPStatus(status):
+		return nil, false, bangumi.ErrCoverUnavailable
+	case status == http.StatusOK:
+		if resp.Request != nil && strings.HasPrefix(path.Base(resp.Request.URL.Path), "no_icon_subject") {
+			return nil, false, bangumi.ErrCoverUnavailable
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxCoverBytes+1))
+		if readErr != nil {
+			if ctx.Err() != nil {
+				return nil, false, ctx.Err()
+			}
+			return nil, true, readErr
+		}
+		if len(raw) == 0 || len(raw) > maxCoverBytes {
+			return nil, false, bangumi.ErrCoverUnavailable
+		}
+		return raw, false, nil
+	case bangumi.IsTransientCoverHTTPStatus(status):
+		return nil, true, fmt.Errorf("Bangumi cover download returned HTTP %d", status)
+	default:
+		return nil, false, fmt.Errorf("Bangumi cover download returned HTTP %d", status)
 	}
 }

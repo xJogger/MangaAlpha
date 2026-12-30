@@ -615,3 +615,179 @@ VALUES('ser-a','book-a',?,?,'image/jpeg',200,300,?,1,?,?)`, ver, legacyName, len
 		t.Fatalf("force re-extract mutated series_metadata: bgm=%d origin=%q err=%v", bgmID, matchOrigin, err)
 	}
 }
+
+func TestBangumiPrivateLargeDoesNotBlockDowngradedPublicCommonCache(t *testing.T) {
+	ctx := t.Context()
+	store, first, _ := thumbnailTestStore(t)
+	dataDir := t.TempDir()
+	svc, err := NewWithDataDir(store, filepath.Join(dataDir, "thumbnails", "series"), dataDir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	// nsfw_lock=1 makes knownPublic=false so admin (ShowNSFW=true) downloads a private large master
+	// without .public, while public readers (ShowNSFW=false) require publicOnly=true (.public verified).
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series_metadata(series_id,bgm_subject_id,is_nsfw,nsfw_lock,cover_source,updated_at)
+VALUES(?,779,0,1,'bangumi',CURRENT_TIMESTAMP)`, first.SeriesID); err != nil {
+		t.Fatal(err)
+	}
+
+	privateLarge := makeSolidJPEG(t, 900, 1200, 92, color.RGBA{R: 220, G: 30, B: 30, A: 255})
+	publicCommon := makeSolidJPEG(t, 400, 570, 85, color.RGBA{R: 30, G: 190, B: 70, A: 255})
+
+	var fetchCalls atomic.Int32
+	fetcher := func(fctx context.Context, _ string, _ int64) ([]byte, error) {
+		fetchCalls.Add(1)
+		if database.BangumiCoverTierFromContext(fctx) == database.BangumiCoverTierLarge {
+			return privateLarge, nil
+		}
+		return publicCommon, nil
+	}
+	svc.SetBangumiCoverFetcher(fetcher)
+	svc.SetPublicBangumiCoverFetcher(fetcher)
+
+	adminCtx := database.WithUserScope(ctx, database.UserScope{
+		UserID: database.PrimaryAdminUserID, IsAdmin: true, AllowNSFW: true, ShowNSFW: true,
+	})
+	pubCtx := database.WithUserScope(ctx, database.UserScope{
+		UserID: "reader", AllowedLibraryIDs: []string{first.LibraryID}, AllowNSFW: false, ShowNSFW: false,
+	})
+
+	// 1. Admin in UHD (epoch=1) fetches private large master (no .public sidecar).
+	svc.ApplyCoverPreset(database.CoverSizePresetUHD, 1)
+	gotAdminUHD, ok, err := svc.Get(adminCtx, first.SeriesID)
+	if err != nil || !ok || gotAdminUHD.Height != 800 || fetchCalls.Load() != 1 {
+		t.Fatalf("admin uhd fetch: ok=%v dim=%dx%d calls=%d err=%v", ok, gotAdminUHD.Width, gotAdminUHD.Height, fetchCalls.Load(), err)
+	}
+	largeMaster := filepath.Join(svc.bgmOrigDir, "bgm_779.large.jpg")
+	if _, err := os.Stat(largeMaster); err != nil {
+		t.Fatalf("expected private large master on disk: %v", err)
+	}
+	if _, err := os.Stat(largeMaster + ".public"); !os.IsNotExist(err) {
+		t.Fatalf("admin private large master must NOT have .public sidecar: err=%v", err)
+	}
+
+	// 2. Downgrade preset to HD (epoch=2).
+	svc.ApplyCoverPreset(database.CoverSizePresetHD, 2)
+
+	// 3. Public reader first access: private large must NOT be returned; fetches public common (+ .public).
+	gotPub1, ok, err := svc.Get(pubCtx, first.SeriesID)
+	if err != nil || !ok || fetchCalls.Load() != 2 {
+		t.Fatalf("public reader first hd fetch: ok=%v calls=%d err=%v", ok, fetchCalls.Load(), err)
+	}
+	if !bytes.Equal(gotPub1.Bytes, publicCommon) || bytes.Equal(gotPub1.Bytes, privateLarge) {
+		t.Fatalf("public reader got unexpected bytes (len=%d, want publicCommon=%d)", len(gotPub1.Bytes), len(publicCommon))
+	}
+	commonMaster := filepath.Join(svc.bgmOrigDir, "bgm_779.common.jpg")
+	if _, err := os.Stat(commonMaster + ".public"); err != nil {
+		t.Fatalf("expected public common .public sidecar: %v", err)
+	}
+
+	// 4. Subsequent public reader accesses MUST hit cached public common with ZERO network calls
+	//    and NEVER return private large bytes!
+	for i := range 3 {
+		gotPubN, ok, err := svc.Get(pubCtx, first.SeriesID)
+		if err != nil || !ok || fetchCalls.Load() != 2 {
+			t.Fatalf("public reader repeat #%d: ok=%v calls=%d (want 2) err=%v", i+1, ok, fetchCalls.Load(), err)
+		}
+		if !bytes.Equal(gotPubN.Bytes, publicCommon) {
+			t.Fatalf("public reader repeat #%d did not receive public common cover", i+1)
+		}
+	}
+
+	// 5. Admin in HD still reuses large master locally with ZERO network calls!
+	gotAdminHD, ok, err := svc.Get(adminCtx, first.SeriesID)
+	if err != nil || !ok || fetchCalls.Load() != 2 || gotAdminHD.Width != 450 || gotAdminHD.Height != 600 {
+		t.Fatalf("admin hd reuse of large master: ok=%v dim=%dx%d calls=%d err=%v", ok, gotAdminHD.Width, gotAdminHD.Height, fetchCalls.Load(), err)
+	}
+}
+
+func TestForceGeneratePreservesExistingMasterOnFailureAndRefreshesDerivedOnSuccess(t *testing.T) {
+	ctx := t.Context()
+	store, first, _ := thumbnailTestStore(t)
+	dataDir := t.TempDir()
+	svc, err := NewWithDataDir(store, filepath.Join(dataDir, "thumbnails", "series"), dataDir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	origRed := makeSolidJPEG(t, 1200, 1600, 92, color.RGBA{R: 210, G: 20, B: 20, A: 255})
+	if err := svc.Generate(ctx, first, origRed); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.GenerateBookThumbnail(ctx, first, origRed); err != nil {
+		t.Fatal(err)
+	}
+
+	// Canceled context during force re-extract must NOT destroy existing series or book masters.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := svc.GenerateWithOptions(canceledCtx, first, origRed, true); err == nil {
+		t.Fatal("expected error with canceled context on series force generate")
+	}
+	if err := svc.GenerateBookThumbnailWithOptions(canceledCtx, first, origRed, true); err == nil {
+		t.Fatal("expected error with canceled context on book force generate")
+	}
+	if gotS, ok, err := svc.Get(ctx, first.SeriesID); err != nil || !ok || len(gotS.Bytes) == 0 {
+		t.Fatalf("existing series cover lost after failed force generate: ok=%v err=%v", ok, err)
+	}
+	if gotB, ok, err := svc.GetBookCover(ctx, first.ID); err != nil || !ok || len(gotB.Bytes) == 0 {
+		t.Fatalf("existing book cover lost after failed force generate: ok=%v err=%v", ok, err)
+	}
+
+	// Successful force re-extract with SAME extension (.jpg) & SAME book version MUST refresh derived cache!
+	freshGreen := makeSolidJPEG(t, 1200, 1600, 92, color.RGBA{R: 20, G: 210, B: 40, A: 255})
+	if err := svc.GenerateWithOptions(ctx, first, freshGreen, true); err != nil {
+		t.Fatalf("series force generate: %v", err)
+	}
+	if err := svc.GenerateBookThumbnailWithOptions(ctx, first, freshGreen, true); err != nil {
+		t.Fatalf("book force generate: %v", err)
+	}
+	for label, loader := range map[string]func() (Data, bool, error){
+		"series": func() (Data, bool, error) { return svc.Get(ctx, first.SeriesID) },
+		"book":   func() (Data, bool, error) { return svc.GetBookCover(ctx, first.ID) },
+	} {
+		got, ok, err := loader()
+		if err != nil || !ok {
+			t.Fatalf("%s cover after force re-extract: ok=%v err=%v", label, ok, err)
+		}
+		img, _, err := image.Decode(bytes.NewReader(got.Bytes))
+		if err != nil {
+			t.Fatalf("decode %s cover: %v", label, err)
+		}
+		r, g, b, _ := img.At(100, 100).RGBA()
+		if g <= r || g <= b {
+			t.Fatalf("%s cover still stale after same-ext force re-extract: RGB=(%d,%d,%d)", label, r>>8, g>>8, b>>8)
+		}
+	}
+}
+
+func TestDerivedPersistSkipsStaleGenerationAndCleansResurrectedFile(t *testing.T) {
+	ctx := t.Context()
+	store, _, _ := thumbnailTestStore(t)
+	dataDir := t.TempDir()
+	svc, err := NewWithDataDir(store, filepath.Join(dataDir, "thumbnails", "series"), dataDir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	// Advance active generation from e0 -> e1.
+	svc.ApplyCoverPreset(database.CoverSizePresetUHD, 1)
+	if err := svc.WaitInflight(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Attempt to persist into stale generation e0: must not write or resurrect e0 dir, and stats stay 0.
+	staleDst := svc.derivedFilePath("e0", "series", "stale-key")
+	svc.persistDerivedIfActive("e0", staleDst, makeSolidJPEG(t, 120, 160, 80, color.RGBA{R: 10, G: 20, B: 30, A: 255}))
+	if _, err := os.Stat(staleDst); !os.IsNotExist(err) {
+		t.Fatalf("stale generation file unexpectedly persisted: %v", err)
+	}
+	if st := svc.DerivedStats(); st.Files != 0 || st.Bytes != 0 {
+		t.Fatalf("DerivedStats polluted by stale generation write: %+v", st)
+	}
+}

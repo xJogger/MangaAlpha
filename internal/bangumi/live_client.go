@@ -658,69 +658,75 @@ func (c *LiveClient) fetchSingleCoverCandidate(ctx context.Context, target strin
 	if waitFn == nil {
 		waitFn = waitCoverRetry
 	}
-	const maxCoverBytes = 16 << 20
-	var lastErr error
 	for attempt := 0; ; attempt++ {
-		if c.coverLimiter != nil {
-			if err := c.coverLimiter.Wait(ctx); err != nil {
-				return nil, err
-			}
+		data, retry, err := c.fetchSingleCoverAttempt(ctx, target, sendBearer)
+		if err == nil {
+			return data, nil
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
-		if err != nil {
+		if !retry || attempt >= len(waits) {
 			return nil, err
-		}
-		req.Header.Set("User-Agent", archiveUserAgent)
-		token := ""
-		if sendBearer {
-			token = c.bearer(ctx, req.URL)
-		}
-		resp, err := c.doRead(req, token, true)
-		if err != nil {
-			if resp != nil && resp.Body != nil {
-				_ = resp.Body.Close()
-			}
-			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return nil, err
-			}
-			lastErr = err
-		} else {
-			status := resp.StatusCode
-			switch {
-			case IsPermanentCoverHTTPStatus(status):
-				_ = resp.Body.Close()
-				return nil, ErrCoverUnavailable
-			case status == http.StatusOK:
-				if resp.Request != nil && strings.HasPrefix(path.Base(resp.Request.URL.Path), "no_icon_subject") {
-					_ = resp.Body.Close()
-					return nil, ErrCoverUnavailable
-				}
-				data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxCoverBytes+1))
-				_ = resp.Body.Close()
-				if readErr != nil {
-					if ctx.Err() != nil {
-						return nil, ctx.Err()
-					}
-					lastErr = readErr
-				} else if len(data) == 0 || len(data) > maxCoverBytes {
-					return nil, ErrCoverUnavailable
-				} else {
-					return data, nil
-				}
-			case IsTransientCoverHTTPStatus(status):
-				_ = resp.Body.Close()
-				lastErr = fmt.Errorf("Bangumi cover download returned HTTP %d", status)
-			default:
-				_ = resp.Body.Close()
-				return nil, fmt.Errorf("Bangumi cover download returned HTTP %d", status)
-			}
-		}
-		if attempt >= len(waits) {
-			return nil, lastErr
 		}
 		if wErr := waitFn(ctx, waits[attempt]); wErr != nil {
 			return nil, wErr
 		}
+	}
+}
+
+func (c *LiveClient) fetchSingleCoverAttempt(ctx context.Context, target string, sendBearer bool) ([]byte, bool, error) {
+	if c.coverLimiter != nil {
+		if err := c.coverLimiter.Wait(ctx); err != nil {
+			return nil, false, err
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	req.Header.Set("User-Agent", archiveUserAgent)
+	token := ""
+	if sendBearer {
+		token = c.bearer(ctx, req.URL)
+	}
+	resp, err := c.doRead(req, token, true)
+	if err != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, false, err
+		}
+		return nil, true, err
+	}
+	return readLiveCoverResponse(ctx, resp)
+}
+
+func readLiveCoverResponse(ctx context.Context, resp *http.Response) ([]byte, bool, error) {
+	const maxCoverBytes = 16 << 20
+	defer resp.Body.Close()
+
+	status := resp.StatusCode
+	switch {
+	case IsPermanentCoverHTTPStatus(status):
+		return nil, false, ErrCoverUnavailable
+	case status == http.StatusOK:
+		if resp.Request != nil && strings.HasPrefix(path.Base(resp.Request.URL.Path), "no_icon_subject") {
+			return nil, false, ErrCoverUnavailable
+		}
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxCoverBytes+1))
+		if readErr != nil {
+			if ctx.Err() != nil {
+				return nil, false, ctx.Err()
+			}
+			return nil, true, readErr
+		}
+		if len(data) == 0 || len(data) > maxCoverBytes {
+			return nil, false, ErrCoverUnavailable
+		}
+		return data, false, nil
+	case IsTransientCoverHTTPStatus(status):
+		return nil, true, fmt.Errorf("Bangumi cover download returned HTTP %d", status)
+	default:
+		return nil, false, fmt.Errorf("Bangumi cover download returned HTTP %d", status)
 	}
 }
 

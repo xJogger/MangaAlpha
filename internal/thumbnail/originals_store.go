@@ -21,6 +21,9 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
+	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/einkimg"
 )
@@ -112,6 +115,124 @@ func (s *Service) origBookPath(name string) string {
 	return filepath.Join(s.origBooksDir, filepath.Base(name))
 }
 
+type ownSeriesCoverRead struct {
+	direct       Data
+	hasDirect    bool
+	derivedKey   string
+	masterBytes  []byte
+	fallbackBook *database.Book
+}
+
+// readOwnSeriesCoverLocked resolves DB metadata and reads master bytes under operationMu.RLock
+// so callers can run heavy image decoding/derivation completely outside the mutex.
+func (s *Service) readOwnSeriesCoverLocked(ctx context.Context, seriesID string, includeHidden bool) (ownSeriesCoverRead, error) {
+	s.operationMu.RLock()
+	defer s.operationMu.RUnlock()
+
+	first, err := s.firstBookForSeriesCover(ctx, seriesID, includeHidden)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ownSeriesCoverRead{}, nil
+	}
+	if err != nil {
+		return ownSeriesCoverRead{}, err
+	}
+	item, ok, err := s.metadata(ctx, seriesID)
+	if err != nil {
+		return ownSeriesCoverRead{}, err
+	}
+	if !ok {
+		return ownSeriesCoverRead{fallbackBook: &first}, nil
+	}
+	if item.SourceBookID != first.ID || item.SourceVersion != archive.BookVersion(first) {
+		s.delete(ctx, seriesID, item)
+		return ownSeriesCoverRead{fallbackBook: &first}, nil
+	}
+	diskPath, isOriginal, exists, statErr := s.findSeriesThumbOnDisk(item.Path)
+	if statErr != nil {
+		return ownSeriesCoverRead{}, statErr
+	}
+	if !exists {
+		s.delete(ctx, seriesID, item)
+		return ownSeriesCoverRead{fallbackBook: &first}, nil
+	}
+	if !isOriginal {
+		return s.readLegacySeriesCoverLocked(ctx, seriesID, first, item, diskPath)
+	}
+	derivedKey := hashDerivedKey(seriesID, item.SourceVersion, item.Path)
+	if derived, hit := s.getDerivedCachedOnly("series", derivedKey); hit {
+		return ownSeriesCoverRead{direct: derived, hasDirect: true}, nil
+	}
+	masterBytes, rErr := os.ReadFile(diskPath)
+	if errors.Is(rErr, fs.ErrNotExist) {
+		s.delete(ctx, seriesID, item)
+		return ownSeriesCoverRead{fallbackBook: &first}, nil
+	}
+	if rErr != nil {
+		return ownSeriesCoverRead{}, rErr
+	}
+	return ownSeriesCoverRead{derivedKey: derivedKey, masterBytes: masterBytes}, nil
+}
+
+func (s *Service) firstBookForSeriesCover(ctx context.Context, seriesID string, includeHidden bool) (database.Book, error) {
+	if includeHidden {
+		return s.store.FirstBookInSeriesAny(ctx, seriesID)
+	}
+	return s.store.FirstBookInSeries(ctx, seriesID)
+}
+
+func (s *Service) readLegacySeriesCoverLocked(ctx context.Context, seriesID string, first database.Book, item metadata, diskPath string) (ownSeriesCoverRead, error) {
+	// Legacy flat thumbnail (e.g. pre-v4.12 300px or canary fossil): serve raw bytes verbatim.
+	data, rErr := os.ReadFile(diskPath)
+	if errors.Is(rErr, fs.ErrNotExist) {
+		s.delete(ctx, seriesID, item)
+		return ownSeriesCoverRead{fallbackBook: &first}, nil
+	}
+	if rErr != nil {
+		return ownSeriesCoverRead{}, rErr
+	}
+	return ownSeriesCoverRead{
+		direct:    Data{Bytes: data, MediaType: item.MediaType, Width: item.Width, Height: item.Height},
+		hasDirect: true,
+	}, nil
+}
+
+func (s *Service) fetchExternalDerivedCover(ctx context.Context, fetch ExternalCoverFetcher, sourceID, entryID, ref string) Data {
+	if fetch == nil || sourceID == "" || entryID == "" || ref == "" {
+		return Data{}
+	}
+	raw, _, err := fetch(ctx, sourceID, entryID, ref)
+	if err != nil || len(raw) == 0 {
+		return Data{}
+	}
+	derived, dErr := s.deriveCover(ctx, "extmeta", hashDerivedKeyWithBytes("ext:"+sourceID+":"+entryID, raw), raw)
+	if dErr != nil {
+		return Data{}
+	}
+	return derived
+}
+
+func isPreferredSeriesCoverKind(mode, coverKind string) bool {
+	switch mode {
+	case database.CoverSourceBangumi:
+		return coverKind == database.CoverKindBangumi
+	case "external", "ext":
+		return coverKind != database.CoverKindBangumi
+	default:
+		return true
+	}
+}
+
+func (s *Service) firstSeriesCandidateCover(list []database.SeriesCoverCandidate, match func(database.SeriesCoverCandidate) bool, fetch func(database.SeriesCoverCandidate) Data) Data {
+	for _, candidate := range list {
+		if match(candidate) {
+			if data := fetch(candidate); len(data.Bytes) > 0 {
+				return data
+			}
+		}
+	}
+	return Data{}
+}
+
 func (s *Service) findSeriesThumbOnDisk(name string) (diskPath string, isOriginal bool, exists bool, err error) {
 	if s.origSeriesDir != "" {
 		p := s.origSeriesPath(name)
@@ -171,13 +292,12 @@ func (s *Service) readBangumiMasterLocked(subjectID int64, tier string, publicOn
 //   - uhd (800): only originals/bgm_<id>.large.<ext> is eligible (skips legacy 420 and common).
 //   - compact/hd: prefers originals/bgm_<id>.large.<ext> (zero-network downgrade reuse),
 //     then originals/bgm_<id>.common.<ext>, then legacy bgm_<id>.jpg ONLY when epoch == 0.
+//     If a private large master (no .public sidecar) exists on disk while a publicOnly caller
+//     reads under compact/hd, fall through to independently .public-verified common / legacy
+//     files so downgraded public readers never loop on network fetches or leak private large bytes.
 func (s *Service) resolveBangumiDiskCacheLocked(subjectID int64, preset CoverPresetSpec, epoch uint64, publicOnly bool) (raw []byte, tier string, isLegacy bool, found bool) {
-	if data, _, exists := s.readBangumiMasterLocked(subjectID, database.BangumiCoverTierLarge, publicOnly); exists {
-		if len(data) > 0 {
-			return data, database.BangumiCoverTierLarge, false, true
-		}
-		// Private large master exists on disk; never fall back to lower/legacy public files.
-		return nil, "", false, false
+	if data, _, exists := s.readBangumiMasterLocked(subjectID, database.BangumiCoverTierLarge, publicOnly); exists && len(data) > 0 {
+		return data, database.BangumiCoverTierLarge, false, true
 	}
 	if preset.Name == database.CoverSizePresetUHD {
 		return nil, "", false, false
@@ -255,6 +375,47 @@ func (s *Service) cleanupLegacyBangumiFlatLocked(subjectID int64) {
 	}
 }
 
+type fetchedBangumiMaster struct {
+	raw      []byte
+	tier     string
+	isLegacy bool
+}
+
+type bangumiMasterFetchReq struct {
+	subjectID   int64
+	coverURL    string
+	nsfwSeries  bool
+	knownPublic bool
+	publicOnly  bool
+	scope       database.UserScope
+	preset      CoverPresetSpec
+	epoch       uint64
+	targetTier  string
+	flightKey   string
+}
+
+func (s *Service) bangumiFlightKey(subjectID int64, userID, targetTier string, publicOnly bool) string {
+	legacyDiskPath := filepath.Join(s.bgmDir, fmt.Sprintf("bgm_%d.jpg", subjectID))
+	if publicOnly {
+		if targetTier == database.BangumiCoverTierLarge {
+			return "pub:large:" + legacyDiskPath
+		}
+		return "pub:" + legacyDiskPath
+	}
+	if targetTier == database.BangumiCoverTierLarge {
+		return fmt.Sprintf("%s:false:large:%s", userID, legacyDiskPath)
+	}
+	return fmt.Sprintf("%s:false:%s", userID, legacyDiskPath)
+}
+
+func (s *Service) deriveBangumiMaster(ctx context.Context, subjectID int64, m fetchedBangumiMaster) (Data, error) {
+	if m.isLegacy {
+		return Data{Bytes: m.raw, MediaType: "image/jpeg"}, nil
+	}
+	key := hashDerivedKeyWithBytes(fmt.Sprintf("bgm:%d:%s", subjectID, m.tier), m.raw)
+	return s.deriveCover(ctx, "bangumi", key, m.raw)
+}
+
 func (s *Service) fetchCanonicalBangumiCover(ctx context.Context, subjectID int64, coverURL string, nsfwSeries, knownPublic bool) (Data, error) {
 	if subjectID <= 0 {
 		return Data{}, errors.New("invalid Bangumi subject ID")
@@ -268,13 +429,8 @@ func (s *Service) fetchCanonicalBangumiCover(ctx context.Context, subjectID int6
 	cachedRaw, cachedTier, isLegacy, hit := s.resolveBangumiDiskCacheLocked(subjectID, preset, epoch, publicOnly)
 	s.bgmMu.RUnlock()
 	if hit {
-		if isLegacy {
-			return Data{Bytes: cachedRaw, MediaType: "image/jpeg"}, nil
-		}
-		key := hashDerivedKeyWithBytes(fmt.Sprintf("bgm:%d:%s", subjectID, cachedTier), cachedRaw)
-		return s.deriveCover(ctx, "bangumi", key, cachedRaw)
+		return s.deriveBangumiMaster(ctx, subjectID, fetchedBangumiMaster{raw: cachedRaw, tier: cachedTier, isLegacy: isLegacy})
 	}
-
 	if nsfwSeries && s.bangumiNSFWCoolingDown(scope.UserID) {
 		return Data{}, errBangumiCoverUnavailable
 	}
@@ -286,170 +442,190 @@ func (s *Service) fetchCanonicalBangumiCover(ctx context.Context, subjectID int6
 	if preset.Name == database.CoverSizePresetUHD {
 		targetTier = database.BangumiCoverTierLarge
 	}
-	legacyDiskPath := filepath.Join(s.bgmDir, fmt.Sprintf("bgm_%d.jpg", subjectID))
-	flightKey := "pub:" + legacyDiskPath
-	if targetTier == database.BangumiCoverTierLarge {
-		flightKey = "pub:large:" + legacyDiskPath
-	}
-	if !publicOnly {
-		if targetTier == database.BangumiCoverTierLarge {
-			flightKey = fmt.Sprintf("%s:false:large:%s", scope.UserID, legacyDiskPath)
-		} else {
-			flightKey = fmt.Sprintf("%s:false:%s", scope.UserID, legacyDiskPath)
-		}
+	req := bangumiMasterFetchReq{
+		subjectID:   subjectID,
+		coverURL:    coverURL,
+		nsfwSeries:  nsfwSeries,
+		knownPublic: knownPublic,
+		publicOnly:  publicOnly,
+		scope:       scope,
+		preset:      preset,
+		epoch:       epoch,
+		targetTier:  targetTier,
+		flightKey:   s.bangumiFlightKey(subjectID, scope.UserID, targetTier, publicOnly),
 	}
 
 	probe := coverWarmProbeFromContext(ctx)
-	s.bgmSlots.enter(flightKey, probe)
+	s.bgmSlots.enter(req.flightKey, probe)
 	var leaveOnce sync.Once
 	leave := func() {
-		leaveOnce.Do(func() {
-			s.bgmSlots.leave(flightKey)
-		})
+		leaveOnce.Do(func() { s.bgmSlots.leave(req.flightKey) })
 	}
 	defer leave()
-	unregisterAbort := probe.setOnAbort(leave)
-	defer unregisterAbort()
+	defer probe.setOnAbort(leave)()
 
-	type fetchedMaster struct {
-		raw      []byte
-		tier     string
-		isLegacy bool
-	}
-
-	result := s.bgmFlight.DoChan(flightKey, func() (any, error) {
-		if !s.tryTrackBackground() {
-			return nil, context.Canceled
-		}
-		defer s.finishBackground()
-		s.bgmMu.RLock()
-		failureUntil, bgmEpoch, userEpoch, clearEpoch := s.bgmFailures[flightKey], s.bgmEpoch, s.bgmUserEpoch[scope.UserID], s.bgmClearEpoch
-		rawHit, tierHit, legacyHit, okHit := s.resolveBangumiDiskCacheLocked(subjectID, preset, epoch, publicOnly)
-		s.bgmMu.RUnlock()
-		if okHit {
-			return fetchedMaster{raw: rawHit, tier: tierHit, isLegacy: legacyHit}, nil
-		}
-		if time.Now().Before(failureUntil) {
-			return nil, errBangumiCoverUnavailable
-		}
-		queueCtx, queueCleanup := s.detachWithServiceLifecycle(ctx, 20*time.Second)
-		releaseSlot, err := s.bgmSlots.acquire(queueCtx, flightKey)
-		queueCleanup()
-		if err != nil {
-			return nil, err
-		}
-		defer releaseSlot()
-
-		dlCtx, dlCleanup := s.detachWithServiceLifecycle(ctx, 20*time.Second)
-		defer dlCleanup()
-		s.bgmMu.RLock()
-		rawHit, tierHit, legacyHit, okHit = s.resolveBangumiDiskCacheLocked(subjectID, preset, epoch, publicOnly)
-		s.bgmMu.RUnlock()
-		if okHit {
-			return fetchedMaster{raw: rawHit, tier: tierHit, isLegacy: legacyHit}, nil
-		}
-		if nsfwSeries && s.bangumiNSFWCoolingDown(scope.UserID) {
-			return nil, errBangumiCoverUnavailable
-		}
-
-		tierCtx := database.WithBangumiCoverTier(dlCtx, targetTier)
-		fetched, err := s.fetchBangumiCoverRaw(tierCtx, scope, coverURL, subjectID, knownPublic)
-		if err != nil {
-			if nsfwSeries {
-				s.recordBangumiNSFWResult(scope.UserID, bgmEpoch, userEpoch, err)
-			}
-			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-				ttl := bgmTransientFailureTTL
-				if isPermanentBangumiCoverError(err) {
-					ttl = bgmFailureTTL
-				}
-				s.cacheBangumiCoverFailure(flightKey, scope.UserID, publicOnly, bgmEpoch, userEpoch, ttl)
-			}
-			return nil, err
-		}
-		_, ext, _, _, vErr := validateRawCoverOriginal(fetched)
-		if nsfwSeries {
-			s.recordBangumiNSFWResult(scope.UserID, bgmEpoch, userEpoch, vErr)
-		}
-		if vErr != nil {
-			s.cacheBangumiCoverFailure(flightKey, scope.UserID, publicOnly, bgmEpoch, userEpoch, bgmFailureTTL)
-			return nil, vErr
-		}
-
-		// Write temp files outside s.bgmMu so concurrent hot cover reads are never blocked by disk I/O.
-		tmpCover, err := writeTempCacheFile(s.bgmOrigDir, ".bgm-orig-*", fetched)
-		if err != nil {
-			return nil, err
-		}
-		defer os.Remove(tmpCover)
-		var tmpPub string
-		if publicOnly {
-			tmpPub, err = writeTempCacheFile(s.bgmOrigDir, ".bgm-pub-*", nil)
-			if err != nil {
-				return nil, err
-			}
-			defer os.Remove(tmpPub)
-		}
-
-		targetPath := s.bgmMasterFilePath(subjectID, targetTier, ext)
-
-		s.bgmMu.Lock()
-		defer s.bgmMu.Unlock()
-		if s.bgmClearEpoch != clearEpoch {
-			return fetchedMaster{raw: fetched, tier: targetTier}, nil
-		}
-		if existing, _, exists := s.readBangumiMasterLocked(subjectID, targetTier, publicOnly); exists && len(existing) > 0 {
-			return fetchedMaster{raw: existing, tier: targetTier}, nil
-		}
-		// Clean any older extension for this same tier before installing the new master.
-		s.cleanupBangumiTierFilesLocked(subjectID, targetTier, ext)
-		if !publicOnly {
-			if err := os.Remove(targetPath + ".public"); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return nil, err
-			}
-		}
-		if err := os.Rename(tmpCover, targetPath); err != nil {
-			return nil, err
-		}
-		if s.bgmStatsLoaded {
-			s.recordBangumiCoverStatLocked("originals/"+filepath.Base(targetPath), int64(len(fetched)))
-		}
-		if publicOnly {
-			if err := os.Rename(tmpPub, targetPath+".public"); err != nil {
-				return nil, err
-			}
-		}
-		if targetTier == database.BangumiCoverTierLarge {
-			// P2-4: Upgrading to UHD large cleans old common master AND its .public sidecar, plus legacy flat file.
-			s.cleanupBangumiTierFilesLocked(subjectID, database.BangumiCoverTierCommon, "")
-			s.cleanupLegacyBangumiFlatLocked(subjectID)
-		} else if epoch > 0 {
-			s.cleanupLegacyBangumiFlatLocked(subjectID)
-		}
-		delete(s.bgmFailures, flightKey)
-		return fetchedMaster{raw: fetched, tier: targetTier}, nil
+	result := s.bgmFlight.DoChan(req.flightKey, func() (any, error) {
+		return s.loadOrFetchBangumiMaster(ctx, req)
 	})
+	master, err := awaitBangumiMasterFlight(ctx, probe, leave, result)
+	if err != nil {
+		return Data{}, err
+	}
+	return s.deriveBangumiMaster(ctx, subjectID, master)
+}
 
+func awaitBangumiMasterFlight(ctx context.Context, probe *coverWarmProbe, leave func(), result <-chan singleflight.Result) (fetchedBangumiMaster, error) {
 	abortedCh := probe.abortedChan()
 	for {
 		select {
 		case <-ctx.Done():
 			leave()
-			return Data{}, ctx.Err()
+			return fetchedBangumiMaster{}, ctx.Err()
 		case <-abortedCh:
 			abortedCh = nil
 			leave()
 		case fetched := <-result:
 			if fetched.Err != nil {
-				return Data{}, fetched.Err
+				return fetchedBangumiMaster{}, fetched.Err
 			}
-			m := fetched.Val.(fetchedMaster)
-			if m.isLegacy {
-				return Data{Bytes: m.raw, MediaType: "image/jpeg"}, nil
-			}
-			key := hashDerivedKeyWithBytes(fmt.Sprintf("bgm:%d:%s", subjectID, m.tier), m.raw)
-			return s.deriveCover(ctx, "bangumi", key, m.raw)
+			return fetched.Val.(fetchedBangumiMaster), nil
 		}
+	}
+}
+
+func (s *Service) loadOrFetchBangumiMaster(ctx context.Context, req bangumiMasterFetchReq) (fetchedBangumiMaster, error) {
+	if !s.tryTrackBackground() {
+		return fetchedBangumiMaster{}, context.Canceled
+	}
+	defer s.finishBackground()
+
+	s.bgmMu.RLock()
+	failureUntil, bgmEpoch, userEpoch, clearEpoch := s.bgmFailures[req.flightKey], s.bgmEpoch, s.bgmUserEpoch[req.scope.UserID], s.bgmClearEpoch
+	rawHit, tierHit, legacyHit, okHit := s.resolveBangumiDiskCacheLocked(req.subjectID, req.preset, req.epoch, req.publicOnly)
+	s.bgmMu.RUnlock()
+	if okHit {
+		return fetchedBangumiMaster{raw: rawHit, tier: tierHit, isLegacy: legacyHit}, nil
+	}
+	if time.Now().Before(failureUntil) {
+		return fetchedBangumiMaster{}, errBangumiCoverUnavailable
+	}
+
+	queueCtx, queueCleanup := s.detachWithServiceLifecycle(ctx, 20*time.Second)
+	releaseSlot, err := s.bgmSlots.acquire(queueCtx, req.flightKey)
+	queueCleanup()
+	if err != nil {
+		return fetchedBangumiMaster{}, err
+	}
+	defer releaseSlot()
+
+	dlCtx, dlCleanup := s.detachWithServiceLifecycle(ctx, 20*time.Second)
+	defer dlCleanup()
+	s.bgmMu.RLock()
+	rawHit, tierHit, legacyHit, okHit = s.resolveBangumiDiskCacheLocked(req.subjectID, req.preset, req.epoch, req.publicOnly)
+	s.bgmMu.RUnlock()
+	if okHit {
+		return fetchedBangumiMaster{raw: rawHit, tier: tierHit, isLegacy: legacyHit}, nil
+	}
+	if req.nsfwSeries && s.bangumiNSFWCoolingDown(req.scope.UserID) {
+		return fetchedBangumiMaster{}, errBangumiCoverUnavailable
+	}
+
+	fetched, ext, err := s.fetchAndValidateBangumiRaw(dlCtx, req, bgmEpoch, userEpoch)
+	if err != nil {
+		return fetchedBangumiMaster{}, err
+	}
+	return s.installBangumiMaster(req, clearEpoch, fetched, ext)
+}
+
+func (s *Service) fetchAndValidateBangumiRaw(dlCtx context.Context, req bangumiMasterFetchReq, bgmEpoch, userEpoch uint64) ([]byte, string, error) {
+	tierCtx := database.WithBangumiCoverTier(dlCtx, req.targetTier)
+	fetched, err := s.fetchBangumiCoverRaw(tierCtx, req.scope, req.coverURL, req.subjectID, req.knownPublic)
+	if err != nil {
+		s.recordBangumiFetchFailure(req, bgmEpoch, userEpoch, err)
+		return nil, "", err
+	}
+	_, ext, _, _, vErr := validateRawCoverOriginal(fetched)
+	if req.nsfwSeries {
+		s.recordBangumiNSFWResult(req.scope.UserID, bgmEpoch, userEpoch, vErr)
+	}
+	if vErr != nil {
+		s.cacheBangumiCoverFailure(req.flightKey, req.scope.UserID, req.publicOnly, bgmEpoch, userEpoch, bgmFailureTTL)
+		return nil, "", vErr
+	}
+	return fetched, ext, nil
+}
+
+func (s *Service) recordBangumiFetchFailure(req bangumiMasterFetchReq, bgmEpoch, userEpoch uint64, err error) {
+	if req.nsfwSeries {
+		s.recordBangumiNSFWResult(req.scope.UserID, bgmEpoch, userEpoch, err)
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return
+	}
+	ttl := bgmTransientFailureTTL
+	if isPermanentBangumiCoverError(err) {
+		ttl = bgmFailureTTL
+	}
+	s.cacheBangumiCoverFailure(req.flightKey, req.scope.UserID, req.publicOnly, bgmEpoch, userEpoch, ttl)
+}
+
+func (s *Service) installBangumiMaster(req bangumiMasterFetchReq, clearEpoch uint64, fetched []byte, ext string) (fetchedBangumiMaster, error) {
+	// Write temp files outside s.bgmMu so concurrent hot cover reads are never blocked by disk I/O.
+	tmpCover, err := writeTempCacheFile(s.bgmOrigDir, ".bgm-orig-*", fetched)
+	if err != nil {
+		return fetchedBangumiMaster{}, err
+	}
+	defer os.Remove(tmpCover)
+
+	var tmpPub string
+	if req.publicOnly {
+		tmpPub, err = writeTempCacheFile(s.bgmOrigDir, ".bgm-pub-*", nil)
+		if err != nil {
+			return fetchedBangumiMaster{}, err
+		}
+		defer os.Remove(tmpPub)
+	}
+
+	targetPath := s.bgmMasterFilePath(req.subjectID, req.targetTier, ext)
+
+	s.bgmMu.Lock()
+	defer s.bgmMu.Unlock()
+	if s.bgmClearEpoch != clearEpoch {
+		return fetchedBangumiMaster{raw: fetched, tier: req.targetTier}, nil
+	}
+	if existing, _, exists := s.readBangumiMasterLocked(req.subjectID, req.targetTier, req.publicOnly); exists && len(existing) > 0 {
+		return fetchedBangumiMaster{raw: existing, tier: req.targetTier}, nil
+	}
+	// Clean any older extension for this same tier before installing the new master.
+	s.cleanupBangumiTierFilesLocked(req.subjectID, req.targetTier, ext)
+	if !req.publicOnly {
+		if err := os.Remove(targetPath + ".public"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fetchedBangumiMaster{}, err
+		}
+	}
+	if err := os.Rename(tmpCover, targetPath); err != nil {
+		return fetchedBangumiMaster{}, err
+	}
+	if s.bgmStatsLoaded {
+		s.recordBangumiCoverStatLocked("originals/"+filepath.Base(targetPath), int64(len(fetched)))
+	}
+	if req.publicOnly {
+		if err := os.Rename(tmpPub, targetPath+".public"); err != nil {
+			return fetchedBangumiMaster{}, err
+		}
+	}
+	s.cleanupSupersededBangumiFilesLocked(req.subjectID, req.targetTier, req.epoch)
+	delete(s.bgmFailures, req.flightKey)
+	return fetchedBangumiMaster{raw: fetched, tier: req.targetTier}, nil
+}
+
+func (s *Service) cleanupSupersededBangumiFilesLocked(subjectID int64, targetTier string, epoch uint64) {
+	if targetTier == database.BangumiCoverTierLarge {
+		// Upgrading to UHD large cleans old common master AND its .public sidecar, plus legacy flat file.
+		s.cleanupBangumiTierFilesLocked(subjectID, database.BangumiCoverTierCommon, "")
+		s.cleanupLegacyBangumiFlatLocked(subjectID)
+	} else if epoch > 0 {
+		s.cleanupLegacyBangumiFlatLocked(subjectID)
 	}
 }
 
@@ -479,13 +655,45 @@ func (s *Service) recordBangumiCoverLocked(name string, size int64) {
 	s.recordBangumiCoverStatLocked(name, size)
 }
 
+func scanBangumiStatsDir(dir, keyPrefix string, requireLegacyPattern bool, sizes map[string]int64) (int64, error) {
+	if dir == "" {
+		return 0, nil
+	}
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	var added int64
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || strings.HasPrefix(name, ".") || !isBangumiImageExt(name) {
+			continue
+		}
+		if requireLegacyPattern && !isBangumiCoverFile(name) {
+			continue
+		}
+		key := keyPrefix + name
+		if _, dup := sizes[key]; dup {
+			continue
+		}
+		info, iErr := entry.Info()
+		if iErr != nil {
+			continue
+		}
+		sz := max(int64(0), info.Size())
+		sizes[key] = sz
+		added += sz
+	}
+	return added, nil
+}
+
 func (s *Service) BangumiStats(ctx context.Context) (Stats, error) {
 	s.bgmMu.RLock()
 	if s.bgmStatsLoaded {
-		st := Stats{
-			Files: int64(len(s.bgmStatsSizes)),
-			Bytes: s.bgmStatsTotalBytes,
-		}
+		st := Stats{Files: int64(len(s.bgmStatsSizes)), Bytes: s.bgmStatsTotalBytes}
 		s.bgmMu.RUnlock()
 		return st, nil
 	}
@@ -494,67 +702,36 @@ func (s *Service) BangumiStats(ctx context.Context) (Stats, error) {
 	s.bgmMu.Lock()
 	defer s.bgmMu.Unlock()
 	if s.bgmStatsLoaded {
-		return Stats{
-			Files: int64(len(s.bgmStatsSizes)),
-			Bytes: s.bgmStatsTotalBytes,
-		}, nil
+		return Stats{Files: int64(len(s.bgmStatsSizes)), Bytes: s.bgmStatsTotalBytes}, nil
 	}
 	sizes := make(map[string]int64)
 	var totalBytes int64
-
-	scanDir := func(dir, keyPrefix string, requireLegacyPattern bool) error {
-		if dir == "" {
-			return nil
-		}
-		entries, err := os.ReadDir(dir)
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		for _, entry := range entries {
-			name := entry.Name()
-			if entry.IsDir() || strings.HasPrefix(name, ".") || !isBangumiImageExt(name) {
-				continue
-			}
-			if requireLegacyPattern && !isBangumiCoverFile(name) {
-				continue
-			}
-			key := keyPrefix + name
-			if _, dup := sizes[key]; dup {
-				continue
-			}
-			if info, err := entry.Info(); err == nil {
-				sz := info.Size()
-				if sz < 0 {
-					sz = 0
-				}
-				sizes[key] = sz
-				totalBytes += sz
-			}
-		}
-		return nil
-	}
-
-	if err := scanDir(s.bgmOrigDir, "originals/", false); err != nil {
-		return Stats{}, err
-	}
-	if err := scanDir(s.bgmDir, "", false); err != nil {
-		return Stats{}, err
+	dirs := []struct {
+		dir        string
+		keyPrefix  string
+		requirePat bool
+	}{
+		{s.bgmOrigDir, "originals/", false},
+		{s.bgmDir, "", false},
 	}
 	if s.legacyBgmDir != "" && filepath.Clean(s.legacyBgmDir) != filepath.Clean(s.bgmDir) {
-		if err := scanDir(s.legacyBgmDir, "", true); err != nil {
+		dirs = append(dirs, struct {
+			dir        string
+			keyPrefix  string
+			requirePat bool
+		}{s.legacyBgmDir, "", true})
+	}
+	for _, spec := range dirs {
+		added, err := scanBangumiStatsDir(spec.dir, spec.keyPrefix, spec.requirePat, sizes)
+		if err != nil {
 			return Stats{}, err
 		}
+		totalBytes += added
 	}
 	s.bgmStatsSizes = sizes
 	s.bgmStatsTotalBytes = totalBytes
 	s.bgmStatsLoaded = true
-	return Stats{
-		Files: int64(len(sizes)),
-		Bytes: totalBytes,
-	}, nil
+	return Stats{Files: int64(len(sizes)), Bytes: totalBytes}, nil
 }
 
 func (s *Service) ClearBangumiCovers(ctx context.Context) error {

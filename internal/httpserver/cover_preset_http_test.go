@@ -107,7 +107,7 @@ func TestCoverSizePresetSettingsCacheStatsClearAndForceCoverJobHTTP(t *testing.T
 		t.Fatalf("live ActiveCoverPreset = %+v, want compact 420/78", spec)
 	}
 
-	// Verify /api/v1/books/{id}/pages/{n}/thumbnail follows active preset (compact 420px).
+	// Verify /api/v1/books/{id}/pages/{n}/thumbnail stays independent at 300px/Q75 regardless of active cover preset.
 	f.library(t, "lib-preset", "LibPreset", true)
 	f.book(t, "lib-preset", "ser-preset", "book-preset", false)
 	book, err := f.store.BookByID(ctx, "book-preset")
@@ -130,8 +130,8 @@ func TestCoverSizePresetSettingsCacheStatsClearAndForceCoverJobHTTP(t *testing.T
 	}
 	pRec := f.request(t, "owner", http.MethodGet, "/api/v1/books/book-preset/pages/2/thumbnail", "", http.StatusOK)
 	pCfg, pFmt, err := image.DecodeConfig(bytes.NewReader(pRec.Body.Bytes()))
-	if err != nil || pFmt != "jpeg" || pCfg.Width != 350 || pCfg.Height != 420 {
-		t.Fatalf("page thumbnail under compact preset = %s %dx%d err=%v, want jpeg 350x420", pFmt, pCfg.Width, pCfg.Height, err)
+	if err != nil || pFmt != "jpeg" || pCfg.Width != 250 || pCfg.Height != 300 {
+		t.Fatalf("page thumbnail under compact preset = %s %dx%d err=%v, want independent jpeg 250x300", pFmt, pCfg.Width, pCfg.Height, err)
 	}
 
 	// 6. Seed covers + protected book-covers/ and page-favorites/, then verify GET /admin/api/cache & DELETE /admin/api/cache/{type}.

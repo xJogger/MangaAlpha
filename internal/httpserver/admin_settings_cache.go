@@ -934,75 +934,63 @@ func (s *Server) writeCacheClearError(w http.ResponseWriter, r *http.Request, er
 
 func (s *Server) clearCache(w http.ResponseWriter, r *http.Request) {
 	cacheType := chi.URLParam(r, "cacheType")
-	if cacheType == "kobo" || (cacheType == "all" && s.kobo != nil) {
+	switch cacheType {
+	case "kobo":
 		if s.kobo == nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 		defer s.InvalidateAdminCacheUsage()
-		if err := s.kobo.Cache.Clear(); err != nil {
-			s.writeCacheClearError(w, r, err)
-			return
-		}
-		if cacheType == "kobo" {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-	}
-	if cacheType == "archive" || cacheType == "zip" {
+		s.finishCacheClear(w, r, s.kobo.Cache.Clear())
+	case "archive", "zip":
 		defer s.InvalidateAdminCacheUsage()
-		err := s.store.ClearArchiveIndexes(r.Context())
-		if err != nil {
+		if err := s.store.ClearArchiveIndexes(r.Context()); err != nil {
 			s.writeDBError(w, r, err)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if cacheType == "thumbnail_derived" {
+	case "thumbnail_derived":
 		defer s.InvalidateAdminCacheUsage()
-		if err := s.thumbs.ClearDerived(r.Context()); err != nil {
-			s.writeCacheClearError(w, r, err)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if cacheType == "thumbnail" {
+		s.finishCacheClear(w, r, s.thumbs.ClearDerived(r.Context()))
+	case "thumbnail":
 		defer s.InvalidateAdminCacheUsage()
-		if err := s.thumbs.Clear(r.Context()); err != nil {
-			s.writeCacheClearError(w, r, err)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if cacheType == "bangumi" {
+		s.finishCacheClear(w, r, s.thumbs.Clear(r.Context()))
+	case "bangumi":
 		defer s.InvalidateAdminCacheUsage()
-		if err := s.thumbs.ClearBangumiCovers(r.Context()); err != nil {
-			s.writeCacheClearError(w, r, err)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if cacheType != cache.TypeRange && cacheType != cache.TypePage && cacheType != "all" {
+		s.finishCacheClear(w, r, s.thumbs.ClearBangumiCovers(r.Context()))
+	case cache.TypeRange, cache.TypePage:
+		defer s.InvalidateAdminCacheUsage()
+		s.finishCacheClear(w, r, s.cache.Clear(r.Context(), cacheType))
+	case "all":
+		defer s.InvalidateAdminCacheUsage()
+		s.finishCacheClear(w, r, s.clearAllCaches(r.Context()))
+	default:
 		writeError(w, 400, "INVALID_CACHE_TYPE", "Use range, page, archive, thumbnail, thumbnail_derived, bangumi, or all.")
-		return
 	}
-	defer s.InvalidateAdminCacheUsage()
-	if err := s.cache.Clear(r.Context(), cacheType); err != nil {
+}
+
+func (s *Server) finishCacheClear(w http.ResponseWriter, r *http.Request, err error) {
+	if err != nil {
 		s.writeCacheClearError(w, r, err)
 		return
 	}
-	if cacheType == "all" {
-		_ = s.store.ClearArchiveIndexes(r.Context())
-		_, _ = s.store.DB().ExecContext(r.Context(), `DELETE FROM downurl_cache`)
-		if err := s.thumbs.Clear(r.Context()); err != nil {
-			s.writeCacheClearError(w, r, err)
-			return
-		}
-		_ = s.thumbs.ClearBangumiCovers(r.Context())
-	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) clearAllCaches(ctx context.Context) error {
+	if s.kobo != nil {
+		if err := s.kobo.Cache.Clear(); err != nil {
+			return err
+		}
+	}
+	if err := s.cache.Clear(ctx, "all"); err != nil {
+		return err
+	}
+	_ = s.store.ClearArchiveIndexes(ctx)
+	_, _ = s.store.DB().ExecContext(ctx, `DELETE FROM downurl_cache`)
+	if err := s.thumbs.Clear(ctx); err != nil {
+		return err
+	}
+	_ = s.thumbs.ClearBangumiCovers(ctx)
+	return nil
 }

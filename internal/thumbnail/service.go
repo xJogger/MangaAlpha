@@ -417,49 +417,55 @@ func (s *Service) GenerateWithOptions(
 	page []byte,
 	force bool,
 ) error {
+	derivedKey, master, width, height, err := s.writeSeriesThumbnailMaster(ctx, book, page, force)
+	if err != nil || len(master) == 0 {
+		return err
+	}
+	s.warmDerivedFromBytes(ctx, "series", derivedKey, master)
+	if s.logger != nil {
+		s.logger.Info("series thumbnail generated", "series", book.SeriesID, "book", book.ID, "width", width, "height", height)
+	}
+	return nil
+}
+
+func (s *Service) writeSeriesThumbnailMaster(
+	ctx context.Context,
+	book database.Book,
+	page []byte,
+	force bool,
+) (string, []byte, int, int, error) {
 	s.operationMu.Lock()
 	defer s.operationMu.Unlock()
 	started := time.Now()
 
 	first, err := s.store.FirstBookInSeries(ctx, book.SeriesID)
 	if err != nil {
-		return err
+		return "", nil, 0, 0, err
 	}
 	if !calibratedBookMatches(book, first) {
-		return nil
+		return "", nil, 0, 0, nil
 	}
 	version := archive.BookVersion(first)
 	current, ok, err := s.metadata(ctx, book.SeriesID)
 	if err != nil {
-		return err
+		return "", nil, 0, 0, err
 	}
 	if !force && ok && current.SourceBookID == first.ID && current.SourceVersion == version {
 		if _, _, exists, sErr := s.findSeriesThumbOnDisk(current.Path); sErr == nil && exists {
-			return nil
+			return "", nil, 0, 0, nil
 		}
 	}
 
 	master, mediaType, ext, width, height, err := prepareLocalArchiveMaster(page)
 	if err != nil {
-		return err
+		return "", nil, 0, 0, err
 	}
 	name := masterFileName(book.SeriesID, ext)
 	target := s.origSeriesPath(name)
 	derivedKey := hashDerivedKey(book.SeriesID, version, name)
 
-	if force {
-		if ok && current.Path != "" {
-			_ = os.Remove(s.origSeriesPath(current.Path))
-			_ = os.Remove(s.path(current.Path))
-			s.removeDerivedFile("series", hashDerivedKey(book.SeriesID, current.SourceVersion, current.Path))
-		}
-		_ = os.Remove(target)
-		_ = os.Remove(s.path(name))
-		s.removeDerivedFile("series", derivedKey)
-	}
-
 	if err := writeAtomic(target, master); err != nil {
-		return err
+		return "", nil, 0, 0, err
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339Nano)
@@ -476,21 +482,22 @@ ON CONFLICT(series_id) DO UPDATE SET
 		book.SeriesID, first.ID, version, name, mediaType, width, height,
 		len(master), time.Since(started).Nanoseconds(), now, now)
 	if err != nil {
-		_ = os.Remove(target)
-		return err
+		if !ok || current.Path != name {
+			_ = os.Remove(target)
+		}
+		return "", nil, 0, 0, err
 	}
 	if ok && current.Path != "" && current.Path != name {
 		_ = os.Remove(s.origSeriesPath(current.Path))
 		_ = os.Remove(s.path(current.Path))
 		s.removeDerivedFile("series", hashDerivedKey(book.SeriesID, current.SourceVersion, current.Path))
 	}
-	_ = os.Remove(s.path(name))
-	s.warmDerivedFromBytes(ctx, "series", derivedKey, master)
-	s.store.InvalidateGlobalPerformance()
-	if s.logger != nil {
-		s.logger.Info("series thumbnail generated", "series", book.SeriesID, "book", book.ID, "width", width, "height", height)
+	if force {
+		s.removeDerivedFile("series", derivedKey)
 	}
-	return nil
+	_ = os.Remove(s.path(name))
+	s.store.InvalidateGlobalPerformance()
+	return derivedKey, master, width, height, nil
 }
 
 func (s *Service) SetGenerationDuration(
@@ -724,9 +731,6 @@ func (s *Service) Get(ctx context.Context, seriesID string) (Data, bool, error) 
 }
 
 func (s *Service) getBookCover(ctx context.Context, seriesID string) (Data, bool, error) {
-	s.operationMu.RLock()
-	defer s.operationMu.RUnlock()
-
 	if data, ok, err := s.getOwnBookCover(ctx, seriesID, false); err != nil || ok {
 		return data, ok, err
 	}
@@ -742,67 +746,20 @@ func (s *Service) getBookCover(ctx context.Context, seriesID string) (Data, bool
 }
 
 func (s *Service) getOwnBookCover(ctx context.Context, seriesID string, includeHidden bool) (Data, bool, error) {
-	var (
-		first database.Book
-		err   error
-	)
-	if includeHidden {
-		first, err = s.store.FirstBookInSeriesAny(ctx, seriesID)
-	} else {
-		first, err = s.store.FirstBookInSeries(ctx, seriesID)
+	res, err := s.readOwnSeriesCoverLocked(ctx, seriesID, includeHidden)
+	if err != nil {
+		return Data{}, false, err
 	}
-	if errors.Is(err, sql.ErrNoRows) {
+	if res.hasDirect {
+		return res.direct, true, nil
+	}
+	if res.fallbackBook != nil {
+		return s.readBookThumbnail(ctx, *res.fallbackBook)
+	}
+	if len(res.masterBytes) == 0 {
 		return Data{}, false, nil
 	}
-	if err != nil {
-		return Data{}, false, err
-	}
-	item, ok, err := s.metadata(ctx, seriesID)
-	if err != nil {
-		return Data{}, false, err
-	}
-	if !ok {
-		return s.readBookThumbnail(ctx, first)
-	}
-	if item.SourceBookID != first.ID || item.SourceVersion != archive.BookVersion(first) {
-		s.delete(ctx, seriesID, item)
-		return s.readBookThumbnail(ctx, first)
-	}
-	diskPath, isOriginal, exists, statErr := s.findSeriesThumbOnDisk(item.Path)
-	if statErr != nil {
-		return Data{}, false, statErr
-	}
-	if !exists {
-		s.delete(ctx, seriesID, item)
-		return s.readBookThumbnail(ctx, first)
-	}
-	if !isOriginal {
-		// Legacy flat thumbnail (e.g. pre-v4.12 300px or canary fossil): serve raw bytes verbatim.
-		data, err := os.ReadFile(diskPath)
-		if errors.Is(err, fs.ErrNotExist) {
-			s.delete(ctx, seriesID, item)
-			return s.readBookThumbnail(ctx, first)
-		}
-		if err != nil {
-			return Data{}, false, err
-		}
-		return Data{
-			Bytes: data, MediaType: item.MediaType, Width: item.Width, Height: item.Height,
-		}, true, nil
-	}
-	derivedKey := hashDerivedKey(seriesID, item.SourceVersion, item.Path)
-	if derived, hit := s.getDerivedCachedOnly("series", derivedKey); hit {
-		return derived, true, nil
-	}
-	masterBytes, err := os.ReadFile(diskPath)
-	if errors.Is(err, fs.ErrNotExist) {
-		s.delete(ctx, seriesID, item)
-		return s.readBookThumbnail(ctx, first)
-	}
-	if err != nil {
-		return Data{}, false, err
-	}
-	derived, err := s.deriveCover(ctx, "series", derivedKey, masterBytes)
+	derived, err := s.deriveCover(ctx, "series", res.derivedKey, res.masterBytes)
 	if err != nil {
 		return Data{}, false, err
 	}
@@ -1290,20 +1247,6 @@ FROM series_metadata WHERE series_id=?`, seriesID).Scan(&bgmID, &mode, &sourceID
 	fallback := s.nsfwFallbackFetcher
 	s.externalMu.RUnlock()
 
-	fetchExternal := func(sourceID, entryID, ref string) Data {
-		if fetch == nil || sourceID == "" || entryID == "" || ref == "" {
-			return Data{}
-		}
-		raw, _, err := fetch(ctx, sourceID, entryID, ref)
-		if err != nil || len(raw) == 0 {
-			return Data{}
-		}
-		derived, dErr := s.deriveCover(ctx, "extmeta", hashDerivedKeyWithBytes("ext:"+sourceID+":"+entryID, raw), raw)
-		if dErr != nil {
-			return Data{}
-		}
-		return derived
-	}
 	fetchBangumi := func(subjectID int64, isNSFW, knownPublic bool) Data {
 		data, _ := s.getOrFetchBangumiCoverWithPublic(ctx, subjectID, "", isNSFW && s.store.ShowNSFW(ctx), knownPublic)
 		return data
@@ -1319,24 +1262,17 @@ FROM series_metadata WHERE series_id=?`, seriesID).Scan(&bgmID, &mode, &sourceID
 			id, _ := strconv.ParseInt(c.EntryID, 10, 64)
 			return fetchBangumi(id, c.IsNSFW, c.NSFWKnown && !c.IsNSFW)
 		case database.CoverKindHTTPURL:
-			return fetchExternal(c.SourceID, c.EntryID, c.CoverRef)
+			return s.fetchExternalDerivedCover(ctx, fetch, c.SourceID, c.EntryID, c.CoverRef)
 		}
 		return Data{}
 	}
-	for _, candidate := range candidates {
-		if candidate.SourceID == database.CoverCandidateSourceManual {
-			if data := fetchCandidate(candidate); len(data.Bytes) > 0 {
-				return data, false, false, nil
-			}
-		}
+	isManual := func(c database.SeriesCoverCandidate) bool { return c.SourceID == database.CoverCandidateSourceManual }
+	if data := s.firstSeriesCandidateCover(candidates, isManual, fetchCandidate); len(data.Bytes) > 0 {
+		return data, false, false, nil
 	}
 	if len(candidates) == 0 {
-		for _, candidate := range loadMemberCandidates() {
-			if candidate.SourceID == database.CoverCandidateSourceManual {
-				if data := fetchCandidate(candidate); len(data.Bytes) > 0 {
-					return data, false, false, nil
-				}
-			}
+		if data := s.firstSeriesCandidateCover(loadMemberCandidates(), isManual, fetchCandidate); len(data.Bytes) > 0 {
+			return data, false, false, nil
 		}
 	}
 	oneShotCustomChecked := false
@@ -1363,33 +1299,25 @@ FROM series_metadata WHERE series_id=?`, seriesID).Scan(&bgmID, &mode, &sourceID
 			}
 		}
 	}
-	preferred := func(c database.SeriesCoverCandidate) bool {
-		switch mode {
-		case database.CoverSourceBangumi:
-			return c.CoverKind == database.CoverKindBangumi
-		case "external", "ext":
-			return c.CoverKind != database.CoverKindBangumi
-		default:
-			return true
-		}
-	}
+	preferred := func(c database.SeriesCoverCandidate) bool { return isPreferredSeriesCoverKind(mode, c.CoverKind) }
+	nonManualPreferred := func(c database.SeriesCoverCandidate) bool { return !isManual(c) && preferred(c) }
+	nonManualOther := func(c database.SeriesCoverCandidate) bool { return !isManual(c) && !preferred(c) }
 	hasOwnImported := slices.ContainsFunc(candidates, func(c database.SeriesCoverCandidate) bool {
 		return c.CoverKind == database.CoverKindImportedFile
 	})
 	for _, candidate := range candidates {
-		if candidate.SourceID != database.CoverCandidateSourceManual && preferred(candidate) {
-			if !hasOwnImported && mode != database.CoverSourceBangumi && candidate.RankOrder > 0 {
-				for _, mc := range loadMemberCandidates() {
-					if mc.RankOrder < candidate.RankOrder && preferred(mc) {
-						if data := fetchCandidate(mc); len(data.Bytes) > 0 {
-							return data, oneShotCustomChecked, localChecked, nil
-						}
-					}
-				}
-			}
-			if data := fetchCandidate(candidate); len(data.Bytes) > 0 {
+		if !nonManualPreferred(candidate) {
+			continue
+		}
+		if !hasOwnImported && mode != database.CoverSourceBangumi && candidate.RankOrder > 0 {
+			if data := s.firstSeriesCandidateCover(loadMemberCandidates(), func(mc database.SeriesCoverCandidate) bool {
+				return mc.RankOrder < candidate.RankOrder && preferred(mc)
+			}, fetchCandidate); len(data.Bytes) > 0 {
 				return data, oneShotCustomChecked, localChecked, nil
 			}
+		}
+		if data := fetchCandidate(candidate); len(data.Bytes) > 0 {
+			return data, oneShotCustomChecked, localChecked, nil
 		}
 	}
 	// An explicit legacy Bangumi choice still applies when a series gains its first external candidate.
@@ -1399,23 +1327,15 @@ FROM series_metadata WHERE series_id=?`, seriesID).Scan(&bgmID, &mode, &sourceID
 			return data, oneShotCustomChecked, localChecked, nil
 		}
 	}
-	for _, candidate := range candidates {
-		if candidate.SourceID != database.CoverCandidateSourceManual && !preferred(candidate) {
-			if data := fetchCandidate(candidate); len(data.Bytes) > 0 {
-				return data, oneShotCustomChecked, localChecked, nil
-			}
-		}
+	if data := s.firstSeriesCandidateCover(candidates, nonManualOther, fetchCandidate); len(data.Bytes) > 0 {
+		return data, oneShotCustomChecked, localChecked, nil
 	}
 	if len(candidates) == 0 {
-		for _, candidate := range loadMemberCandidates() {
-			if candidate.SourceID != database.CoverCandidateSourceManual && preferred(candidate) {
-				if data := fetchCandidate(candidate); len(data.Bytes) > 0 {
-					return data, oneShotCustomChecked, localChecked, nil
-				}
-			}
+		if data := s.firstSeriesCandidateCover(loadMemberCandidates(), nonManualPreferred, fetchCandidate); len(data.Bytes) > 0 {
+			return data, oneShotCustomChecked, localChecked, nil
 		}
 		if mode != database.CoverSourceBangumi {
-			if data := fetchExternal(sourceID, entryID, coverURL); len(data.Bytes) > 0 {
+			if data := s.fetchExternalDerivedCover(ctx, fetch, sourceID, entryID, coverURL); len(data.Bytes) > 0 {
 				return data, oneShotCustomChecked, localChecked, nil
 			}
 			if bgmID.Int64 > 0 {
@@ -1424,37 +1344,24 @@ FROM series_metadata WHERE series_id=?`, seriesID).Scan(&bgmID, &mode, &sourceID
 				}
 			}
 		} else if coverURL != "" {
-			if data := fetchExternal(sourceID, entryID, coverURL); len(data.Bytes) > 0 {
+			if data := s.fetchExternalDerivedCover(ctx, fetch, sourceID, entryID, coverURL); len(data.Bytes) > 0 {
 				return data, oneShotCustomChecked, localChecked, nil
 			}
 		}
-		for _, candidate := range loadMemberCandidates() {
-			if candidate.SourceID != database.CoverCandidateSourceManual && !preferred(candidate) {
-				if data := fetchCandidate(candidate); len(data.Bytes) > 0 {
-					return data, oneShotCustomChecked, localChecked, nil
-				}
-			}
+		if data := s.firstSeriesCandidateCover(loadMemberCandidates(), nonManualOther, fetchCandidate); len(data.Bytes) > 0 {
+			return data, oneShotCustomChecked, localChecked, nil
 		}
 	} else {
-		for _, candidate := range loadMemberCandidates() {
-			if preferred(candidate) {
-				if data := fetchCandidate(candidate); len(data.Bytes) > 0 {
-					return data, oneShotCustomChecked, localChecked, nil
-				}
-			}
+		if data := s.firstSeriesCandidateCover(loadMemberCandidates(), preferred, fetchCandidate); len(data.Bytes) > 0 {
+			return data, oneShotCustomChecked, localChecked, nil
 		}
-		for _, candidate := range loadMemberCandidates() {
-			if !preferred(candidate) {
-				if data := fetchCandidate(candidate); len(data.Bytes) > 0 {
-					return data, oneShotCustomChecked, localChecked, nil
-				}
-			}
+		if data := s.firstSeriesCandidateCover(loadMemberCandidates(), func(c database.SeriesCoverCandidate) bool { return !preferred(c) }, fetchCandidate); len(data.Bytes) > 0 {
+			return data, oneShotCustomChecked, localChecked, nil
 		}
 	}
 	if nsfw && bgmID.Int64 > 0 && s.store.ShowNSFW(ctx) && fallback != nil {
-		raw, mediaType, err := fallback(ctx, seriesID)
-		if err == nil {
-			if _, _, err := image.DecodeConfig(bytes.NewReader(raw)); err == nil {
+		if raw, mediaType, fErr := fallback(ctx, seriesID); fErr == nil {
+			if _, _, decErr := image.DecodeConfig(bytes.NewReader(raw)); decErr == nil {
 				return Data{Bytes: raw, MediaType: mediaType}, oneShotCustomChecked, localChecked, nil
 			}
 		}

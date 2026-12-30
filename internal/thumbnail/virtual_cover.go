@@ -372,65 +372,7 @@ func (s *Service) fetchAndCacheVirtualCover(
 	fetcher VirtualCoverFetcher,
 ) (Data, error) {
 	ch := s.remoteCoverFlight.DoChan(diskName, func() (any, error) {
-		if !s.tryTrackBackground() {
-			return Data{}, context.Canceled
-		}
-		defer s.finishBackground()
-		if cached, hit := s.readCachedVirtualCover(ctx, base, legacyPath, false); hit {
-			return cached, nil
-		}
-		if s.isVirtualCoverCoolingDown(diskName) {
-			return Data{}, nil
-		}
-		s.remoteCoverMu.RLock()
-		clearEpoch := s.remoteCoverClearEpoch
-		s.remoteCoverMu.RUnlock()
-
-		// Preserve request context values (e.g., X-MA-Mount-Chain) while detaching
-		// from caller cancellation and binding lifetime to service shutdown.
-		dlCtx, dlCleanup := s.detachWithServiceLifecycle(ctx, 20*time.Second)
-		defer dlCleanup()
-
-		select {
-		case s.remoteCoverSem <- struct{}{}:
-			defer func() { <-s.remoteCoverSem }()
-		case <-dlCtx.Done():
-			return Data{}, dlCtx.Err()
-		}
-		if cached, hit := s.readCachedVirtualCover(dlCtx, base, legacyPath, false); hit {
-			return cached, nil
-		}
-
-		res, err := fetcher.FetchVirtualCover(dlCtx, lib, seriesOrBook, remoteID, "")
-		if err != nil {
-			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-				s.recordVirtualCoverFailure(diskName)
-			}
-			return Data{}, err
-		}
-		if res.NotModified || len(res.Data) == 0 {
-			return Data{}, nil
-		}
-		_, ext, _, _, vErr := validateRawCoverOriginal(res.Data)
-		if vErr != nil {
-			s.recordVirtualCoverFailure(diskName)
-			return Data{}, vErr
-		}
-
-		origDir := s.remoteOrigDir
-		if origDir == "" {
-			origDir = filepath.Join(s.remoteCoverDir, "originals")
-		}
-		tmpPath, err := writeTempCacheFile(origDir, ".rcover-*", res.Data)
-		if err != nil {
-			return Data{}, err
-		}
-		defer os.Remove(tmpPath)
-
-		if err := s.commitVirtualCoverFile(base, ext, diskName, legacyPath, tmpPath, clearEpoch); err != nil {
-			return Data{}, err
-		}
-		return s.deriveCover(dlCtx, "remote", hashDerivedKeyWithBytes("remote:"+base, res.Data), res.Data)
+		return s.loadOrFetchVirtualCover(ctx, lib, seriesOrBook, remoteID, base, diskName, legacyPath, fetcher)
 	})
 
 	select {
@@ -443,4 +385,79 @@ func (s *Service) fetchAndCacheVirtualCover(
 		data, _ := res.Val.(Data)
 		return data, nil
 	}
+}
+
+func (s *Service) loadOrFetchVirtualCover(
+	ctx context.Context,
+	lib database.Library,
+	seriesOrBook, remoteID, base, diskName, legacyPath string,
+	fetcher VirtualCoverFetcher,
+) (Data, error) {
+	if !s.tryTrackBackground() {
+		return Data{}, context.Canceled
+	}
+	defer s.finishBackground()
+	if cached, hit := s.readCachedVirtualCover(ctx, base, legacyPath, false); hit {
+		return cached, nil
+	}
+	if s.isVirtualCoverCoolingDown(diskName) {
+		return Data{}, nil
+	}
+	s.remoteCoverMu.RLock()
+	clearEpoch := s.remoteCoverClearEpoch
+	s.remoteCoverMu.RUnlock()
+
+	// Preserve request context values (e.g., X-MA-Mount-Chain) while detaching
+	// from caller cancellation and binding lifetime to service shutdown.
+	dlCtx, dlCleanup := s.detachWithServiceLifecycle(ctx, 20*time.Second)
+	defer dlCleanup()
+
+	select {
+	case s.remoteCoverSem <- struct{}{}:
+		defer func() { <-s.remoteCoverSem }()
+	case <-dlCtx.Done():
+		return Data{}, dlCtx.Err()
+	}
+	if cached, hit := s.readCachedVirtualCover(dlCtx, base, legacyPath, false); hit {
+		return cached, nil
+	}
+
+	res, err := fetcher.FetchVirtualCover(dlCtx, lib, seriesOrBook, remoteID, "")
+	if err != nil {
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			s.recordVirtualCoverFailure(diskName)
+		}
+		return Data{}, err
+	}
+	if res.NotModified || len(res.Data) == 0 {
+		return Data{}, nil
+	}
+	return s.persistAndDeriveVirtualCover(dlCtx, base, diskName, legacyPath, clearEpoch, res.Data)
+}
+
+func (s *Service) persistAndDeriveVirtualCover(
+	dlCtx context.Context,
+	base, diskName, legacyPath string,
+	clearEpoch uint64,
+	raw []byte,
+) (Data, error) {
+	_, ext, _, _, vErr := validateRawCoverOriginal(raw)
+	if vErr != nil {
+		s.recordVirtualCoverFailure(diskName)
+		return Data{}, vErr
+	}
+	origDir := s.remoteOrigDir
+	if origDir == "" {
+		origDir = filepath.Join(s.remoteCoverDir, "originals")
+	}
+	tmpPath, err := writeTempCacheFile(origDir, ".rcover-*", raw)
+	if err != nil {
+		return Data{}, err
+	}
+	defer os.Remove(tmpPath)
+
+	if err := s.commitVirtualCoverFile(base, ext, diskName, legacyPath, tmpPath, clearEpoch); err != nil {
+		return Data{}, err
+	}
+	return s.deriveCover(dlCtx, "remote", hashDerivedKeyWithBytes("remote:"+base, raw), raw)
 }

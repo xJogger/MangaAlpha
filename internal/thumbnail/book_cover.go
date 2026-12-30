@@ -902,56 +902,55 @@ func (s *Service) SaveEPUBCover(ctx context.Context, book database.Book, data []
 }
 
 func (s *Service) GenerateBookThumbnailWithOptions(ctx context.Context, book database.Book, page []byte, force bool) error {
+	derivedKey, master, err := s.writeBookThumbnailMaster(ctx, book, page, force)
+	if err != nil || len(master) == 0 {
+		return err
+	}
+	s.warmDerivedFromBytes(ctx, "books", derivedKey, master)
+	return nil
+}
+
+func (s *Service) writeBookThumbnailMaster(ctx context.Context, book database.Book, page []byte, force bool) (string, []byte, error) {
 	started := time.Now()
 	s.bookThumbnailMu.Lock()
 	defer s.bookThumbnailMu.Unlock()
+
 	current, err := s.store.BookByIDAny(ctx, book.ID)
 	if err != nil {
-		return err
+		return "", nil, err
 	}
 	if !calibratedBookMatches(book, current) {
-		return nil
+		return "", nil, nil
 	}
 	book = current
 	version := archive.BookVersion(current)
-	if item, ok, err := s.bookThumbnail(ctx, book); err != nil {
-		return err
-	} else if ok && !force {
-		if _, _, exists, sErr := s.findBookThumbOnDisk(item.Path); sErr == nil && exists {
-			return nil
+	if !force {
+		if item, ok, err := s.bookThumbnail(ctx, book); err != nil {
+			return "", nil, err
+		} else if ok {
+			if _, _, exists, sErr := s.findBookThumbOnDisk(item.Path); sErr == nil && exists {
+				return "", nil, nil
+			}
 		}
 	}
 	master, mediaType, ext, width, height, err := prepareLocalArchiveMaster(page)
 	if err != nil {
-		return err
+		return "", nil, err
 	}
 	name := masterFileName(book.ID+"\x00"+version, ext)
 	target := s.origBookPath(name)
 	derivedKey := hashDerivedKey(book.ID, version, name)
+
 	var previous, prevVersion string
 	if err := s.store.DB().QueryRowContext(ctx, `SELECT path,source_version FROM book_thumbnails WHERE book_id=?`, book.ID).
 		Scan(&previous, &prevVersion); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
+		return "", nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if force {
-		if previous != "" {
-			_ = os.Remove(s.origBookPath(previous))
-			if s.bookThumbnailDir != "" {
-				_ = os.Remove(filepath.Join(s.bookThumbnailDir, filepath.Base(previous)))
-			}
-			s.removeDerivedFile("books", hashDerivedKey(book.ID, prevVersion, previous))
-		}
-		_ = os.Remove(target)
-		if s.bookThumbnailDir != "" {
-			_ = os.Remove(filepath.Join(s.bookThumbnailDir, filepath.Base(name)))
-		}
-		s.removeDerivedFile("books", derivedKey)
+		return "", nil, err
 	}
 	if err := writeAtomic(target, master); err != nil {
-		return err
+		return "", nil, err
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	_, err = s.store.DB().ExecContext(ctx, `
@@ -961,24 +960,30 @@ ON CONFLICT(book_id) DO UPDATE SET source_version=excluded.source_version,path=e
 media_type=excluded.media_type,width=excluded.width,height=excluded.height,size=excluded.size,
 generation_duration_ns=excluded.generation_duration_ns,updated_at=excluded.updated_at`,
 		book.ID, version, name, mediaType, width, height, len(master), time.Since(started).Nanoseconds(), now, now)
-	if err != nil && previous != name {
-		_ = os.Remove(target)
-		return err
-	}
-	if err == nil {
-		if previous != "" && previous != name {
-			_ = os.Remove(s.origBookPath(previous))
-			if s.bookThumbnailDir != "" {
-				_ = os.Remove(filepath.Join(s.bookThumbnailDir, filepath.Base(previous)))
-			}
-			s.removeDerivedFile("books", hashDerivedKey(book.ID, prevVersion, previous))
+	if err != nil {
+		if previous != name {
+			_ = os.Remove(target)
 		}
+		return "", nil, err
+	}
+	s.cleanupReplacedBookThumbFiles(book.ID, previous, prevVersion, name, derivedKey, force)
+	return derivedKey, master, nil
+}
+
+func (s *Service) cleanupReplacedBookThumbFiles(bookID, previous, prevVersion, newName, derivedKey string, force bool) {
+	if previous != "" && previous != newName {
+		_ = os.Remove(s.origBookPath(previous))
 		if s.bookThumbnailDir != "" {
-			_ = os.Remove(filepath.Join(s.bookThumbnailDir, filepath.Base(name)))
+			_ = os.Remove(filepath.Join(s.bookThumbnailDir, filepath.Base(previous)))
 		}
-		s.warmDerivedFromBytes(ctx, "books", derivedKey, master)
+		s.removeDerivedFile("books", hashDerivedKey(bookID, prevVersion, previous))
 	}
-	return err
+	if force {
+		s.removeDerivedFile("books", derivedKey)
+	}
+	if s.bookThumbnailDir != "" {
+		_ = os.Remove(filepath.Join(s.bookThumbnailDir, filepath.Base(newName)))
+	}
 }
 
 func (s *Service) SaveBookCustomCover(ctx context.Context, bookID string, raw []byte) (string, error) {

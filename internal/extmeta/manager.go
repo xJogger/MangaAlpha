@@ -32,13 +32,16 @@ var (
 )
 
 type ManagerOptions struct {
-	ProxyURLProvider   func(context.Context) string
-	ImportedCoversDir  string
-	SeriesThumbsDir    string
-	BookThumbsDir      string
-	BookCoversDir      string
-	BangumiCoversDir   string
-	LegacyBgmCoversDir string
+	ProxyURLProvider     func(context.Context) string
+	ImportedCoversDir    string
+	SeriesThumbsDir      string
+	OrigSeriesThumbsDir  string
+	BookThumbsDir        string
+	OrigBookThumbsDir    string
+	BookCoversDir        string
+	BangumiCoversDir     string
+	BangumiOrigCoversDir string
+	LegacyBgmCoversDir   string
 	// HTTPClient, when supplied, replaces the default SSRF-protected client.
 	HTTPClient *http.Client
 }
@@ -108,14 +111,24 @@ func NewManager(store *database.Store, bgm *bangumi.Service, covers *CoverServic
 	if opts.SeriesThumbsDir == "" {
 		opts.SeriesThumbsDir = filepath.Join(dataDir, "thumbnails", "series")
 	}
+	thumbBase := filepath.Dir(opts.SeriesThumbsDir)
+	if opts.OrigSeriesThumbsDir == "" {
+		opts.OrigSeriesThumbsDir = filepath.Join(thumbBase, "originals", "series")
+	}
 	if opts.BookThumbsDir == "" {
 		opts.BookThumbsDir = filepath.Join(dataDir, "book-thumbnails")
+	}
+	if opts.OrigBookThumbsDir == "" {
+		opts.OrigBookThumbsDir = filepath.Join(thumbBase, "originals", "books")
 	}
 	if opts.BookCoversDir == "" {
 		opts.BookCoversDir = filepath.Join(dataDir, "book-covers")
 	}
 	if opts.BangumiCoversDir == "" {
-		opts.BangumiCoversDir = filepath.Join(filepath.Dir(opts.SeriesThumbsDir), "bangumi")
+		opts.BangumiCoversDir = filepath.Join(thumbBase, "bangumi")
+	}
+	if opts.BangumiOrigCoversDir == "" {
+		opts.BangumiOrigCoversDir = filepath.Join(opts.BangumiCoversDir, "originals")
 	}
 	if opts.LegacyBgmCoversDir == "" {
 		opts.LegacyBgmCoversDir = filepath.Join(dataDir, "bangumi")

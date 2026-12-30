@@ -31,7 +31,9 @@ import (
 )
 
 const (
-	pdfRenderCacheVersion = "pdfium-jpeg-v1"
+	pageThumbnailMaxEdge     = 300
+	pageThumbnailJPEGQuality = 75
+	pdfRenderCacheVersion    = "pdfium-jpeg-v1"
 )
 
 var transparentPlaceholder1x1PNG = makeTransparent1x1PNG()
@@ -273,7 +275,7 @@ func (s *Server) komgaBookPageThumbnail(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if hit && len(rawPage) > 0 {
-		if thumbBytes := s.resampleCachedPageThumbnail(r.Context(), rawPage); len(thumbBytes) > 0 {
+		if thumbBytes := resampleCachedPageThumbnail(r.Context(), rawPage); len(thumbBytes) > 0 {
 			s.writeKomgaCover(w, r, thumbnail.Data{Bytes: thumbBytes, MediaType: "image/jpeg"})
 			return
 		}
@@ -456,26 +458,7 @@ func (s *Server) lookupCachedBookPage(ctx context.Context, book database.Book, p
 	return nil, false
 }
 
-func (s *Server) resampleCachedPageThumbnail(ctx context.Context, original []byte) []byte {
-	spec := thumbnail.DefaultCoverPreset()
-	if s != nil && s.thumbs != nil {
-		spec = s.thumbs.ActiveCoverPreset()
-	}
-	return resampleCachedPageThumbnailWithSpec(ctx, original, spec.MaxEdge, spec.Quality)
-}
-
 func resampleCachedPageThumbnail(ctx context.Context, original []byte) []byte {
-	spec := thumbnail.DefaultCoverPreset()
-	return resampleCachedPageThumbnailWithSpec(ctx, original, spec.MaxEdge, spec.Quality)
-}
-
-func resampleCachedPageThumbnailWithSpec(ctx context.Context, original []byte, maxEdge, jpegQuality int) []byte {
-	if maxEdge <= 0 {
-		maxEdge = thumbnail.DefaultCoverPreset().MaxEdge
-	}
-	if jpegQuality <= 0 || jpegQuality > 100 {
-		jpegQuality = thumbnail.DefaultCoverPreset().Quality
-	}
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(original))
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 ||
 		cfg.Width > 65535 || cfg.Height > 65535 ||
@@ -501,12 +484,12 @@ func resampleCachedPageThumbnailWithSpec(ctx context.Context, original []byte, m
 		return nil
 	}
 	width, height := cfg.Width, cfg.Height
-	if longEdge := max(width, height); longEdge > maxEdge {
+	if maxEdge := max(width, height); maxEdge > pageThumbnailMaxEdge {
 		if width >= height {
-			width = maxEdge
+			width = pageThumbnailMaxEdge
 			height = max(1, int(int64(cfg.Height)*int64(width)/int64(cfg.Width)))
 		} else {
-			height = maxEdge
+			height = pageThumbnailMaxEdge
 			width = max(1, int(int64(cfg.Width)*int64(height)/int64(cfg.Height)))
 		}
 	}
@@ -536,7 +519,7 @@ func resampleCachedPageThumbnailWithSpec(ctx context.Context, original []byte, m
 		stddraw.Draw(dst, dst.Bounds(), img, img.Bounds().Min, stddraw.Over)
 	}
 	var out bytes.Buffer
-	if err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: jpegQuality}); err != nil {
+	if err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: pageThumbnailJPEGQuality}); err != nil {
 		return nil
 	}
 	return out.Bytes()

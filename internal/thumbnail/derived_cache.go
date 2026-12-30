@@ -17,6 +17,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"golang.org/x/sync/singleflight"
+
 	"github.com/xJogger/fake-komga-115/internal/einkimg"
 )
 
@@ -138,6 +140,30 @@ func (s *Service) getDerivedCachedOnly(bucket, key string) (Data, bool) {
 	return Data{Bytes: cached, MediaType: "image/jpeg", Width: width, Height: height}, true
 }
 
+func encodeDerivedInMemory(raw []byte, spec CoverPresetSpec) (Data, error) {
+	jpg, w, h, err := encodeCoverJPEG(raw, spec.MaxEdge, spec.Quality)
+	if err != nil {
+		return Data{}, err
+	}
+	return Data{Bytes: jpg, MediaType: "image/jpeg", Width: w, Height: h}, nil
+}
+
+func readCachedDerivedFile(dst string, origW, origH, maxEdge int) (Data, bool) {
+	cached, err := os.ReadFile(dst)
+	if err != nil || len(cached) == 0 {
+		return Data{}, false
+	}
+	w, h := scaledSize(origW, origH, maxEdge)
+	if dCfg, _, dErr := image.DecodeConfig(bytes.NewReader(cached)); dErr == nil {
+		w, h = dCfg.Width, dCfg.Height
+	}
+	return Data{Bytes: cached, MediaType: "image/jpeg", Width: w, Height: h}, true
+}
+
+func (s *Service) serviceClosing() bool {
+	return s != nil && s.bgCtx != nil && s.bgCtx.Err() != nil
+}
+
 // deriveCover serves a cover derived from master bytes according to the active preset:
 //   - Only image/jpeg with max(w,h) <= maxEdge and len(raw) <= 256 KiB passes through zero-reencode.
 //   - All other formats (png/webp/gif) or larger JPEGs are never upscaled and are encoded as
@@ -158,73 +184,67 @@ func (s *Service) deriveCover(ctx context.Context, bucket, key string, raw []byt
 		return Data{Bytes: raw, MediaType: "image/jpeg", Width: cfg.Width, Height: cfg.Height}, nil
 	}
 	if s == nil || s.derivedDir == "" {
-		jpg, w, h, encErr := encodeCoverJPEG(raw, spec.MaxEdge, spec.Quality)
-		if encErr != nil {
-			return Data{}, encErr
-		}
-		return Data{Bytes: jpg, MediaType: "image/jpeg", Width: w, Height: h}, nil
+		return encodeDerivedInMemory(raw, spec)
 	}
-
 	dst := s.derivedFilePath(dirName, bucket, key)
-	if cached, rErr := os.ReadFile(dst); rErr == nil && len(cached) > 0 {
-		w, h := scaledSize(cfg.Width, cfg.Height, spec.MaxEdge)
-		if dCfg, _, dErr := image.DecodeConfig(bytes.NewReader(cached)); dErr == nil {
-			w, h = dCfg.Width, dCfg.Height
-		}
-		return Data{Bytes: cached, MediaType: "image/jpeg", Width: w, Height: h}, nil
+	if data, hit := readCachedDerivedFile(dst, cfg.Width, cfg.Height, spec.MaxEdge); hit {
+		return data, nil
 	}
-
 	coverWarmProbeFromContext(ctx).markLocalDisk()
 	flightKey := dirName + "/" + bucket + "/" + key
+	return s.runDerivedFlight(ctx, flightKey, dirName, dst, raw, cfg.Width, cfg.Height, spec)
+}
+
+func (s *Service) runDerivedFlight(ctx context.Context, flightKey, dirName, dst string, raw []byte, origW, origH int, spec CoverPresetSpec) (Data, error) {
 	for ctx.Err() == nil {
-		if s.bgCtx != nil && s.bgCtx.Err() != nil {
+		if s.serviceClosing() {
 			// Service is closing/closed: derive purely in memory without spawning
 			// untracked goroutines or writing to disk after Close().
-			jpg, w, h, encErr := encodeCoverJPEG(raw, spec.MaxEdge, spec.Quality)
-			if encErr != nil {
-				return Data{}, encErr
-			}
-			return Data{Bytes: jpg, MediaType: "image/jpeg", Width: w, Height: h}, nil
+			return encodeDerivedInMemory(raw, spec)
 		}
 		ch := s.derivedFlight.DoChan(flightKey, func() (any, error) {
-			if !s.tryTrackBackground() {
-				return Data{}, context.Canceled
-			}
-			defer s.finishBackground()
-			if cached, rErr := os.ReadFile(dst); rErr == nil && len(cached) > 0 {
-				w, h := scaledSize(cfg.Width, cfg.Height, spec.MaxEdge)
-				if dCfg, _, dErr := image.DecodeConfig(bytes.NewReader(cached)); dErr == nil {
-					w, h = dCfg.Width, dCfg.Height
-				}
-				return Data{Bytes: cached, MediaType: "image/jpeg", Width: w, Height: h}, nil
-			}
-			return s.encodeAndCacheDerived(ctx, dirName, dst, raw, spec)
+			return s.loadOrEncodeDerived(ctx, dirName, dst, raw, origW, origH, spec)
 		})
-		select {
-		case <-ctx.Done():
-			return Data{}, ctx.Err()
-		case res := <-ch:
-			if res.Err == nil {
-				return res.Val.(Data), nil
-			}
-			if errors.Is(res.Err, context.Canceled) || errors.Is(res.Err, context.DeadlineExceeded) {
-				if ctx.Err() != nil {
-					return Data{}, ctx.Err()
-				}
-				if s.bgCtx != nil && s.bgCtx.Err() != nil {
-					jpg, w, h, encErr := encodeCoverJPEG(raw, spec.MaxEdge, spec.Quality)
-					if encErr != nil {
-						return Data{}, encErr
-					}
-					return Data{Bytes: jpg, MediaType: "image/jpeg", Width: w, Height: h}, nil
-				}
-				// Another caller's canceled context aborted the shared flight; retry with ours.
-				continue
-			}
-			return Data{}, res.Err
+		data, retry, err := s.awaitDerivedFlight(ctx, ch, raw, spec)
+		if !retry {
+			return data, err
 		}
 	}
 	return Data{}, ctx.Err()
+}
+
+func (s *Service) loadOrEncodeDerived(ctx context.Context, dirName, dst string, raw []byte, origW, origH int, spec CoverPresetSpec) (Data, error) {
+	if !s.tryTrackBackground() {
+		return Data{}, context.Canceled
+	}
+	defer s.finishBackground()
+	if data, hit := readCachedDerivedFile(dst, origW, origH, spec.MaxEdge); hit {
+		return data, nil
+	}
+	return s.encodeAndCacheDerived(ctx, dirName, dst, raw, spec)
+}
+
+func (s *Service) awaitDerivedFlight(ctx context.Context, ch <-chan singleflight.Result, raw []byte, spec CoverPresetSpec) (Data, bool, error) {
+	select {
+	case <-ctx.Done():
+		return Data{}, false, ctx.Err()
+	case res := <-ch:
+		if res.Err == nil {
+			return res.Val.(Data), false, nil
+		}
+		if !errors.Is(res.Err, context.Canceled) && !errors.Is(res.Err, context.DeadlineExceeded) {
+			return Data{}, false, res.Err
+		}
+		if ctx.Err() != nil {
+			return Data{}, false, ctx.Err()
+		}
+		if s.serviceClosing() {
+			data, err := encodeDerivedInMemory(raw, spec)
+			return data, false, err
+		}
+		// Another caller's canceled context aborted the shared flight; retry with ours.
+		return Data{}, true, nil
+	}
 }
 
 func (s *Service) encodeAndCacheDerived(ctx context.Context, dirName, dst string, raw []byte, spec CoverPresetSpec) (Data, error) {
@@ -247,19 +267,33 @@ func (s *Service) encodeAndCacheDerived(ctx context.Context, dirName, dst string
 	if err != nil {
 		return Data{}, err
 	}
-	// Only persist if this generation is still active (avoids recreating deleted old-epoch dirs).
-	if _, _, activeDir := s.activeDerivedTarget(); activeDir == dirName {
-		var prevSize int64
-		existed := false
-		if info, statErr := os.Stat(dst); statErr == nil && !info.IsDir() {
-			existed = true
-			prevSize = info.Size()
-		}
-		if writeAtomic(dst, jpg) == nil {
-			s.recordDerivedWrite(dirName, existed, prevSize, int64(len(jpg)))
-		}
-	}
+	s.persistDerivedIfActive(dirName, dst, jpg)
 	return Data{Bytes: jpg, MediaType: "image/jpeg", Width: w, Height: h}, nil
+}
+
+func (s *Service) persistDerivedIfActive(dirName, dst string, jpg []byte) {
+	// Pre-write check avoids recreating deleted old-epoch dirs on obvious races.
+	if _, _, activeDir := s.activeDerivedTarget(); activeDir != dirName {
+		return
+	}
+	var prevSize int64
+	existed := false
+	if info, statErr := os.Stat(dst); statErr == nil && !info.IsDir() {
+		existed = true
+		prevSize = info.Size()
+	}
+	if writeAtomic(dst, jpg) != nil {
+		return
+	}
+	// Post-write recheck eliminates the TOCTOU window where ApplyCoverPreset or ClearDerived
+	// advanced the active generation while writeAtomic was in flight.
+	if _, _, postDir := s.activeDerivedTarget(); postDir != dirName {
+		_ = os.Remove(dst)
+		_ = os.Remove(filepath.Dir(dst))
+		_ = os.Remove(filepath.Dir(filepath.Dir(dst)))
+		return
+	}
+	s.recordDerivedWrite(dirName, existed, prevSize, int64(len(jpg)))
 }
 
 func (s *Service) warmDerivedFromBytes(ctx context.Context, bucket, key string, raw []byte) {
@@ -396,10 +430,13 @@ func (s *Service) cleanupStaleDerivedDirs(ctx context.Context) {
 }
 
 func (s *Service) runStartupDerivedCalibration(ctx context.Context) {
+	if s == nil {
+		return
+	}
 	if s.calibDone != nil {
 		defer close(s.calibDone)
 	}
-	if s == nil || s.derivedDir == "" {
+	if s.derivedDir == "" {
 		return
 	}
 	for attempt := 0; attempt < 3; attempt++ {
@@ -409,54 +446,57 @@ func (s *Service) runStartupDerivedCalibration(ctx context.Context) {
 		_, _, activeDir := s.activeDerivedTarget()
 		genBefore := s.derivedGen.Load()
 		seqBefore := s.derivedWriteSeq.Load()
-		root := filepath.Join(s.derivedDir, activeDir)
-		var files, totalBytes int64
-		walkErr := filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if err != nil {
-				if errors.Is(err, fs.ErrNotExist) {
-					return nil
-				}
-				return nil
-			}
-			if d.IsDir() || strings.HasPrefix(d.Name(), ".") {
-				return nil
-			}
-			if info, iErr := d.Info(); iErr == nil && info.Mode().IsRegular() {
-				files++
-				if sz := info.Size(); sz > 0 {
-					totalBytes += sz
-				}
-			}
-			return nil
-		})
-		if walkErr != nil || ctx.Err() != nil {
+		files, totalBytes, err := scanDerivedDirStats(ctx, filepath.Join(s.derivedDir, activeDir))
+		if err != nil || ctx.Err() != nil {
 			return
 		}
-		s.derivedMu.Lock()
-		_, _, nowActiveDir := s.activeDerivedTarget()
-		if nowActiveDir != activeDir || s.derivedGen.Load() != genBefore {
-			s.derivedMu.Unlock()
+		if s.commitDerivedCalibration(activeDir, genBefore, seqBefore, files, totalBytes, attempt == 2) {
 			return
 		}
-		if s.derivedWriteSeq.Load() == seqBefore {
-			s.derivedFiles.Store(files)
-			s.derivedBytes.Store(totalBytes)
-			s.derivedMu.Unlock()
-			return
-		}
-		if attempt == 2 {
-			if files > s.derivedFiles.Load() {
-				s.derivedFiles.Store(files)
-			}
-			if totalBytes > s.derivedBytes.Load() {
-				s.derivedBytes.Store(totalBytes)
-			}
-			s.derivedMu.Unlock()
-			return
-		}
-		s.derivedMu.Unlock()
 	}
+}
+
+func scanDerivedDirStats(ctx context.Context, root string) (files, totalBytes int64, err error) {
+	walkErr := filepath.WalkDir(root, func(_ string, d fs.DirEntry, walkErr error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if walkErr != nil || d.IsDir() || strings.HasPrefix(d.Name(), ".") {
+			return nil
+		}
+		info, iErr := d.Info()
+		if iErr != nil || !info.Mode().IsRegular() {
+			return nil
+		}
+		files++
+		if sz := info.Size(); sz > 0 {
+			totalBytes += sz
+		}
+		return nil
+	})
+	return files, totalBytes, walkErr
+}
+
+func (s *Service) commitDerivedCalibration(activeDir string, genBefore, seqBefore uint64, files, totalBytes int64, finalAttempt bool) bool {
+	s.derivedMu.Lock()
+	defer s.derivedMu.Unlock()
+	_, _, nowActiveDir := s.activeDerivedTarget()
+	if nowActiveDir != activeDir || s.derivedGen.Load() != genBefore {
+		return true
+	}
+	if s.derivedWriteSeq.Load() == seqBefore {
+		s.derivedFiles.Store(files)
+		s.derivedBytes.Store(totalBytes)
+		return true
+	}
+	if !finalAttempt {
+		return false
+	}
+	if files > s.derivedFiles.Load() {
+		s.derivedFiles.Store(files)
+	}
+	if totalBytes > s.derivedBytes.Load() {
+		s.derivedBytes.Store(totalBytes)
+	}
+	return true
 }
