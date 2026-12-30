@@ -57,7 +57,7 @@
     },
     "android/app/src/standard/java/io/github/xjogger/fakekomga115/MainActivity.java": {
       "category": "prod",
-      "max_lines": 1649
+      "max_lines": 1636
     },
     "android/app/src/standard/java/io/github/xjogger/fakekomga115/SettingsActivity.java": {
       "category": "prod",
@@ -77,7 +77,7 @@
     },
     "cmd/canaryprep/audit_and_thumbnails.go": {
       "category": "prod",
-      "max_lines": 1896
+      "max_lines": 1876
     },
     "cmd/canaryprep/clone_and_sentinels.go": {
       "category": "prod",
@@ -90,10 +90,6 @@
     "cmd/canaryprep/main_test.go": {
       "category": "test",
       "max_lines": 3892
-    },
-    "internal/app/app.go": {
-      "category": "prod",
-      "max_lines": 1564
     },
     "internal/archive/epub.go": {
       "category": "prod",
@@ -149,7 +145,7 @@
     },
     "internal/database/store.go": {
       "category": "prod",
-      "max_lines": 1552
+      "max_lines": 1540
     },
     "internal/database/union.go": {
       "category": "prod",
@@ -193,7 +189,7 @@
     },
     "internal/httpserver/admin_jobs_metadata.go": {
       "category": "prod",
-      "max_lines": 1507
+      "max_lines": 1506
     },
     "internal/httpserver/kobo_test.go": {
       "category": "test",
@@ -237,19 +233,19 @@
     },
     "internal/httpserver/static/ui/src/25-detail-modals-book.js": {
       "category": "prod",
-      "max_lines": 2466
+      "max_lines": 2465
     },
     "internal/httpserver/static/ui/src/30b-admin-storage-modals.js": {
       "category": "prod",
-      "max_lines": 1649
+      "max_lines": 1617
     },
     "internal/httpserver/static/ui/src/40-admin-scrape-jobs-settings-users.js": {
       "category": "prod",
-      "max_lines": 2644
+      "max_lines": 2634
     },
     "internal/httpserver/static/ui/src/45-admin-settings-users.js": {
       "category": "prod",
-      "max_lines": 2268
+      "max_lines": 2227
     },
     "internal/httpserver/static/ui/src/50-account-collections-history-kobo.js": {
       "category": "prod",
@@ -257,7 +253,7 @@
     },
     "internal/httpserver/static/ui/src/90-cover-loader-and-init.js": {
       "category": "prod",
-      "max_lines": 2248
+      "max_lines": 2246
     },
     "internal/httpserver/third_party_client_contract_test.go": {
       "category": "test",
@@ -277,7 +273,7 @@
     },
     "internal/thumbnail/service.go": {
       "category": "prod",
-      "max_lines": 2050
+      "max_lines": 1747
     },
     "internal/updater/updater.go": {
       "category": "prod",
@@ -285,7 +281,7 @@
     },
     "scripts/bubble-detector.test.cjs": {
       "category": "test",
-      "max_lines": 12687
+      "max_lines": 12684
     },
     "scripts/extmeta-ui.test.cjs": {
       "category": "test",
@@ -293,7 +289,7 @@
     },
     "scripts/invariants-gate.test.cjs": {
       "category": "test",
-      "max_lines": 5840
+      "max_lines": 5811
     },
     "scripts/reader-filter.test.cjs": {
       "category": "test",
