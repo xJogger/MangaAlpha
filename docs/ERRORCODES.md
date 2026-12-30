@@ -48,6 +48,7 @@ This document is the canonical registry of MangaAlpha machine-readable error cod
 | `COMICINFO_REFRESH_FAILED` | `httpserver` | 502 | Machine-readable API or subsystem error code. |
 | `CONN_REFUSED` | `diagnostics` | diagnostics / internal | Sanitized diagnostic error classification code emitted by diagnostics.ClassifyError. |
 | `CONN_RESET` | `diagnostics` | diagnostics / internal | Sanitized diagnostic error classification code emitted by diagnostics.ClassifyError. |
+| `COVER_JOBS_UNAVAILABLE` | `httpserver` | 503 | Machine-readable API or subsystem error code. |
 | `COVER_JOB_START_FAILED` | `httpserver` | diagnostics / internal | Machine-readable API or subsystem error code. |
 | `COVER_TOO_LARGE` | `httpserver` | 413 | Machine-readable API or subsystem error code. |
 | `COVER_WAIT_TIMEOUT` | `thumbnail` | diagnostics / internal | Cold cover foreground generation exceeded wait budget; client should retry. |

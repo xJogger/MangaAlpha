@@ -326,17 +326,17 @@ func buildPageFavoriteDisposition(fav database.PageFavorite, mimeType string) st
 	return fmt.Sprintf(`attachment; filename=%q; filename*=UTF-8''%s`, asciiFallback, rfc5987Encode(utf8Name))
 }
 
+var pageFavoriteExtByMIME = map[string]string{
+	"image/png":  ".png",
+	"image/webp": ".webp",
+	"image/gif":  ".gif",
+}
+
 func pageFavoriteExtForMIME(mimeType string) string {
-	switch strings.ToLower(strings.TrimSpace(mimeType)) {
-	case "image/png":
-		return ".png"
-	case "image/webp":
-		return ".webp"
-	case "image/gif":
-		return ".gif"
-	default:
-		return ".jpg"
+	if ext, ok := pageFavoriteExtByMIME[strings.ToLower(strings.TrimSpace(mimeType))]; ok {
+		return ext
 	}
+	return ".jpg"
 }
 
 func sanitizeDownloadSegment(raw string, maxRunes int) string {

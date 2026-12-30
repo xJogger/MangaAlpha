@@ -336,6 +336,16 @@
       }
     },
     {
+      "code": "COVER_JOBS_UNAVAILABLE",
+      "layer": "httpserver",
+      "httpOrScope": "503",
+      "description": "Machine-readable API or subsystem error code.",
+      "messages": {
+        "zh-CN": "封面批量提取服务未初始化或暂不可用，请稍后重试。",
+        "en": "The batch cover job service is not configured or temporarily unavailable."
+      }
+    },
+    {
       "code": "COVER_JOB_START_FAILED",
       "layer": "httpserver",
       "httpOrScope": "diagnostics / internal",
