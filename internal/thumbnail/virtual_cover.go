@@ -63,23 +63,53 @@ func (s *Service) virtualCoverFetcherRef() VirtualCoverFetcher {
 	return f
 }
 
-func virtualCoverFileName(libraryID, seriesOrBook, remoteID string) string {
+func virtualCoverBaseName(libraryID, seriesOrBook, remoteID string) string {
 	sum := sha256.Sum256([]byte(libraryID + "\x00" + seriesOrBook + "\x00" + remoteID))
-	return hex.EncodeToString(sum[:]) + ".jpg"
+	return hex.EncodeToString(sum[:])
+}
+
+func virtualCoverFileName(libraryID, seriesOrBook, remoteID string) string {
+	return virtualCoverBaseName(libraryID, seriesOrBook, remoteID) + ".jpg"
 }
 
 func (s *Service) remoteCoverPath(name string) string {
 	return filepath.Join(s.remoteCoverDir, filepath.Base(name))
 }
 
-func (s *Service) readCachedVirtualCover(diskPath string) (Data, bool) {
+func (s *Service) remoteOrigPath(base, ext string) string {
+	dir := s.remoteOrigDir
+	if dir == "" {
+		dir = filepath.Join(s.remoteCoverDir, "originals")
+	}
+	return filepath.Join(dir, filepath.Base(base)+ext)
+}
+
+func (s *Service) readCachedVirtualCover(ctx context.Context, base, legacyPath string, cacheOnly bool) (Data, bool) {
 	s.remoteCoverMu.RLock()
-	raw, err := os.ReadFile(diskPath)
+	var origRaw []byte
+	for _, ext := range coverImageExts {
+		if raw, err := os.ReadFile(s.remoteOrigPath(base, ext)); err == nil && len(raw) > 0 {
+			origRaw = raw
+			break
+		}
+	}
+	if len(origRaw) == 0 {
+		legacyRaw, err := os.ReadFile(legacyPath)
+		s.remoteCoverMu.RUnlock()
+		if err != nil || len(legacyRaw) == 0 {
+			return Data{}, false
+		}
+		return Data{Bytes: legacyRaw, MediaType: "image/jpeg"}, true
+	}
 	s.remoteCoverMu.RUnlock()
-	if err != nil || len(raw) == 0 {
+	if cacheOnly {
+		return Data{Bytes: origRaw, MediaType: detectImageMediaType(origRaw)}, true
+	}
+	derived, err := s.deriveCover(ctx, "remote", hashDerivedKeyWithBytes("remote:"+base, origRaw), origRaw)
+	if err != nil || len(derived.Bytes) == 0 {
 		return Data{}, false
 	}
-	return Data{Bytes: raw, MediaType: "image/jpeg"}, true
+	return derived, true
 }
 
 func (s *Service) isVirtualCoverCoolingDown(diskName string) bool {
@@ -124,7 +154,13 @@ func (s *Service) clearRemoteCoverFiles() error {
 	if err := os.RemoveAll(s.remoteCoverDir); err != nil {
 		return err
 	}
-	return os.MkdirAll(s.remoteCoverDir, 0o700)
+	if err := os.MkdirAll(s.remoteCoverDir, 0o700); err != nil {
+		return err
+	}
+	if s.remoteOrigDir != "" {
+		return os.MkdirAll(s.remoteOrigDir, 0o700)
+	}
+	return nil
 }
 
 // InvalidateVirtualCover removes the cached remote cover file and failure-cooldown
@@ -140,12 +176,18 @@ func (s *Service) InvalidateVirtualCover(libraryID, seriesOrBook, remoteID strin
 	if libraryID == "" || seriesOrBook == "" || remoteID == "" {
 		return
 	}
-	diskName := virtualCoverFileName(libraryID, seriesOrBook, remoteID)
-	diskPath := s.remoteCoverPath(diskName)
+	base := virtualCoverBaseName(libraryID, seriesOrBook, remoteID)
+	diskName := base + ".jpg"
+	legacyPath := s.remoteCoverPath(diskName)
 	s.remoteCoverMu.Lock()
 	s.remoteCoverClearEpoch++
 	delete(s.remoteCoverFailures, diskName)
-	err := os.Remove(diskPath)
+	for _, ext := range coverImageExts {
+		if err := os.Remove(s.remoteOrigPath(base, ext)); err != nil && !errors.Is(err, os.ErrNotExist) && s.logger != nil {
+			s.logger.Warn("remove invalidated virtual cover original", "file", base+ext, "error", err)
+		}
+	}
+	err := os.Remove(legacyPath)
 	s.remoteCoverMu.Unlock()
 	if err != nil && !errors.Is(err, os.ErrNotExist) && s.logger != nil {
 		s.logger.Warn("remove invalidated virtual cover", "file", diskName, "error", err)
@@ -249,9 +291,10 @@ func (s *Service) getVirtualCover(
 	if fetcher == nil || s.remoteCoverDir == "" {
 		return Data{}, false, nil
 	}
-	diskName := virtualCoverFileName(lib.ID, seriesOrBook, remoteID)
-	diskPath := s.remoteCoverPath(diskName)
-	if cached, hit := s.readCachedVirtualCover(diskPath); hit {
+	base := virtualCoverBaseName(lib.ID, seriesOrBook, remoteID)
+	diskName := base + ".jpg"
+	legacyPath := s.remoteCoverPath(diskName)
+	if cached, hit := s.readCachedVirtualCover(ctx, base, legacyPath, cacheOnly); hit {
 		return cached, true, nil
 	}
 	if cacheOnly {
@@ -264,11 +307,11 @@ func (s *Service) getVirtualCover(
 	// Defer mode (?defer=1): never block the foreground HTTP request on a cold
 	// remote cover fetch; schedule bounded background warming and return ErrCoverWarming.
 	if deferEnabled, deferSet := thumbnailDeferFromContext(ctx); deferSet && deferEnabled {
-		s.scheduleVirtualCoverWarm(lib, seriesOrBook, remoteID, diskName, diskPath, fetcher)
+		s.scheduleVirtualCoverWarm(lib, seriesOrBook, remoteID, base, diskName, legacyPath, fetcher)
 		return Data{}, false, ErrCoverWarming
 	}
 
-	data, err := s.fetchAndCacheVirtualCover(ctx, lib, seriesOrBook, remoteID, diskName, diskPath, fetcher)
+	data, err := s.fetchAndCacheVirtualCover(ctx, lib, seriesOrBook, remoteID, base, diskName, legacyPath, fetcher)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return Data{}, false, err
@@ -283,7 +326,7 @@ func (s *Service) getVirtualCover(
 
 func (s *Service) scheduleVirtualCoverWarm(
 	lib database.Library,
-	seriesOrBook, remoteID, diskName, diskPath string,
+	seriesOrBook, remoteID, base, diskName, legacyPath string,
 	fetcher VirtualCoverFetcher,
 ) {
 	warmKey := "vcover:" + diskName
@@ -299,19 +342,25 @@ func (s *Service) scheduleVirtualCoverWarm(
 		}
 		warmCtx, cancel := context.WithTimeout(netlimit.WithLowPriority(baseCtx), 20*time.Second)
 		defer cancel()
-		_, _ = s.fetchAndCacheVirtualCover(warmCtx, lib, seriesOrBook, remoteID, diskName, diskPath, fetcher)
+		_, _ = s.fetchAndCacheVirtualCover(warmCtx, lib, seriesOrBook, remoteID, base, diskName, legacyPath, fetcher)
 	}()
 }
 
-func (s *Service) commitVirtualCoverFile(diskName, diskPath, tmpPath string, clearEpoch uint64) error {
+func (s *Service) commitVirtualCoverFile(base, ext, diskName, legacyPath, tmpPath string, clearEpoch uint64) error {
 	s.remoteCoverMu.Lock()
 	defer s.remoteCoverMu.Unlock()
 	if s.remoteCoverClearEpoch != clearEpoch {
 		return nil
 	}
-	if err := os.Rename(tmpPath, diskPath); err != nil {
+	for _, oldExt := range coverImageExts {
+		if oldExt != ext {
+			_ = os.Remove(s.remoteOrigPath(base, oldExt))
+		}
+	}
+	if err := os.Rename(tmpPath, s.remoteOrigPath(base, ext)); err != nil {
 		return err
 	}
+	_ = os.Remove(legacyPath)
 	delete(s.remoteCoverFailures, diskName)
 	return nil
 }
@@ -319,7 +368,7 @@ func (s *Service) commitVirtualCoverFile(diskName, diskPath, tmpPath string, cle
 func (s *Service) fetchAndCacheVirtualCover(
 	ctx context.Context,
 	lib database.Library,
-	seriesOrBook, remoteID, diskName, diskPath string,
+	seriesOrBook, remoteID, base, diskName, legacyPath string,
 	fetcher VirtualCoverFetcher,
 ) (Data, error) {
 	ch := s.remoteCoverFlight.DoChan(diskName, func() (any, error) {
@@ -327,7 +376,7 @@ func (s *Service) fetchAndCacheVirtualCover(
 			return Data{}, context.Canceled
 		}
 		defer s.finishBackground()
-		if cached, hit := s.readCachedVirtualCover(diskPath); hit {
+		if cached, hit := s.readCachedVirtualCover(ctx, base, legacyPath, false); hit {
 			return cached, nil
 		}
 		if s.isVirtualCoverCoolingDown(diskName) {
@@ -348,7 +397,7 @@ func (s *Service) fetchAndCacheVirtualCover(
 		case <-dlCtx.Done():
 			return Data{}, dlCtx.Err()
 		}
-		if cached, hit := s.readCachedVirtualCover(diskPath); hit {
+		if cached, hit := s.readCachedVirtualCover(dlCtx, base, legacyPath, false); hit {
 			return cached, nil
 		}
 
@@ -362,22 +411,26 @@ func (s *Service) fetchAndCacheVirtualCover(
 		if res.NotModified || len(res.Data) == 0 {
 			return Data{}, nil
 		}
-		compressed, width, height, err := compressWithMaxEdge(res.Data, virtualCoverMaxEdge)
-		if err != nil {
+		_, ext, _, _, vErr := validateRawCoverOriginal(res.Data)
+		if vErr != nil {
 			s.recordVirtualCoverFailure(diskName)
-			return Data{}, err
+			return Data{}, vErr
 		}
 
-		tmpPath, err := writeTempCacheFile(s.remoteCoverDir, ".rcover-*", compressed)
+		origDir := s.remoteOrigDir
+		if origDir == "" {
+			origDir = filepath.Join(s.remoteCoverDir, "originals")
+		}
+		tmpPath, err := writeTempCacheFile(origDir, ".rcover-*", res.Data)
 		if err != nil {
 			return Data{}, err
 		}
 		defer os.Remove(tmpPath)
 
-		if err := s.commitVirtualCoverFile(diskName, diskPath, tmpPath, clearEpoch); err != nil {
+		if err := s.commitVirtualCoverFile(base, ext, diskName, legacyPath, tmpPath, clearEpoch); err != nil {
 			return Data{}, err
 		}
-		return Data{Bytes: compressed, MediaType: "image/jpeg", Width: width, Height: height}, nil
+		return s.deriveCover(dlCtx, "remote", hashDerivedKeyWithBytes("remote:"+base, res.Data), res.Data)
 	})
 
 	select {

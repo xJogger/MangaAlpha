@@ -280,7 +280,8 @@ VALUES ('union-series',1,'series','lib');
 		UserID: "reader-union-only", AllowedLibraryIDs: []string{"union"},
 	})
 
-	wantDerived, _, _, err := compressWithMaxEdge(importedPNG, 420)
+	defaultSpec := DefaultCoverPreset()
+	wantDerived, _, _, err := encodeCoverJPEG(importedPNG, defaultSpec.MaxEdge, defaultSpec.Quality)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -332,20 +333,18 @@ func TestSmallImportedJPEGCachesOriginalInThumbsDir(t *testing.T) {
 
 	got := svc.importedCover(t.Context(), ref)
 	if got.MediaType != "image/jpeg" || !bytes.Equal(got.Bytes, raw.Bytes()) {
-		t.Fatalf("expected original small JPEG bytes, media=%q len=%d want=%d", got.MediaType, len(got.Bytes), raw.Len())
+		t.Fatalf("expected zero-reencode passthrough for small JPEG, media=%q len=%d want=%d", got.MediaType, len(got.Bytes), raw.Len())
 	}
-	thumbPath, _ := importedcover.ThumbnailPath(svc.importedCoversDir, ref)
-	cached, err := os.ReadFile(thumbPath)
-	if err != nil || !bytes.Equal(cached, raw.Bytes()) {
-		t.Fatalf("small imported cover was not cached in .thumbs/: err=%v len=%d", err, len(cached))
+	// Small <= maxEdge && <= 256 KiB JPEG passes through verbatim without duplicating in derived/.
+	if st := svc.DerivedStats(); st.Files != 0 {
+		t.Fatalf("small JPEG passthrough should not duplicate into derived cache, stats=%+v", st)
 	}
-	// Verify second read hits .thumbs/ without needing the original.
+	// Removing the master ensures deleted imported covers are never resurrected.
 	if err := os.Remove(origPath); err != nil {
 		t.Fatal(err)
 	}
-	got2 := svc.importedCover(t.Context(), ref)
-	if got2.MediaType != "image/jpeg" || !bytes.Equal(got2.Bytes, raw.Bytes()) {
-		t.Fatalf("second read did not hit .thumbs/ cache: media=%q len=%d", got2.MediaType, len(got2.Bytes))
+	if got2 := svc.importedCover(t.Context(), ref); len(got2.Bytes) != 0 {
+		t.Fatalf("deleted imported cover was unexpectedly served: len=%d", len(got2.Bytes))
 	}
 }
 
@@ -674,7 +673,11 @@ func TestAsyncCleanupOrphansTOCTOUConcurrency(t *testing.T) {
 	}
 
 	// Referenced thumbnail (even if backdated older than 2 minutes) must never be deleted.
-	refPath := svc.path(fileName(first.SeriesID))
+	meta, ok, err := svc.metadata(ctx, first.SeriesID)
+	if err != nil || !ok {
+		t.Fatalf("series thumbnail metadata missing: ok=%v err=%v", ok, err)
+	}
+	refPath := svc.origSeriesPath(meta.Path)
 	if err := os.Chtimes(refPath, oldTime, oldTime); err != nil {
 		t.Fatalf("backdate referenced thumbnail: %v", err)
 	}
@@ -873,8 +876,9 @@ func TestBangumiStatsMemoryIndexZeroDiskIncrementalAndClear(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st3.Files != 4 || st3.Bytes != wantBytes+int64(len(fetched.Bytes)) {
-		t.Fatalf("BangumiStats after fetch = %+v, want files=4 bytes=%d", st3, wantBytes+int64(len(fetched.Bytes)))
+	// BangumiStats tracks raw master file size stored zero-transcode in bangumi/originals/.
+	if st3.Files != 4 || st3.Bytes != wantBytes+int64(len(pngBytes)) {
+		t.Fatalf("BangumiStats after fetch = %+v, want files=4 bytes=%d", st3, wantBytes+int64(len(pngBytes)))
 	}
 
 	// ClearBangumiCovers resets the in-memory index directly to (0, 0).
@@ -1150,28 +1154,29 @@ func TestBangumiPreviewURLNeverOverwritesCanonicalSubjectCover(t *testing.T) {
 	if err != nil || len(prevData.Bytes) == 0 {
 		t.Fatalf("preview fetch failed: len=%d err=%v", len(prevData.Bytes), err)
 	}
-	canonicalPath := filepath.Join(svc.bgmDir, fmt.Sprintf("bgm_%d.jpg", subjectID))
+	canonicalPath := filepath.Join(svc.bgmOrigDir, fmt.Sprintf("bgm_%d.common.jpg", subjectID))
+	legacyCanonicalPath := filepath.Join(svc.bgmDir, fmt.Sprintf("bgm_%d.jpg", subjectID))
 	previewSum := sha256.Sum256([]byte(previewURL))
 	previewPath := filepath.Join(svc.bgmDir, fmt.Sprintf("preview_%d_%x.jpg", subjectID, previewSum))
 
 	if _, err := os.Stat(canonicalPath); !os.IsNotExist(err) {
 		t.Fatalf("preview fetch unexpectedly created canonical cover %q (stat err=%v)", canonicalPath, err)
 	}
+	if _, err := os.Stat(legacyCanonicalPath); !os.IsNotExist(err) {
+		t.Fatalf("preview fetch unexpectedly created legacy canonical cover %q (stat err=%v)", legacyCanonicalPath, err)
+	}
 	previewDiskBytes, err := os.ReadFile(previewPath)
 	if err != nil || len(previewDiskBytes) == 0 {
 		t.Fatalf("expected isolated preview file %q on disk: err=%v", previewPath, err)
 	}
 
-	// 2. Fetch canonical cover for the same subjectID: must write canonical blue image to bgm_<id>.jpg.
+	// 2. Fetch canonical cover for the same subjectID: must write raw canonical blue image to originals/bgm_<id>.common.jpg.
 	canonData, err := svc.GetOrFetchBangumiCover(adminCtx, subjectID, "")
 	if err != nil || len(canonData.Bytes) == 0 {
 		t.Fatalf("canonical fetch failed: len=%d err=%v", len(canonData.Bytes), err)
 	}
-	wantCanonCompressed, _, _, err := compressWithMaxEdge(canonicalBlueJPEG, 420)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantPrevCompressed, _, _, err := compressWithMaxEdge(previewRedJPEG, 420)
+	defaultSpec := DefaultCoverPreset()
+	wantPrevCompressed, _, _, err := encodeCoverJPEG(previewRedJPEG, defaultSpec.MaxEdge, defaultSpec.Quality)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1180,8 +1185,8 @@ func TestBangumiPreviewURLNeverOverwritesCanonicalSubjectCover(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read canonical cover %q: %v", canonicalPath, err)
 	}
-	if !bytes.Equal(canonicalDiskBytes, wantCanonCompressed) {
-		t.Fatalf("canonical cover bytes mismatch (got %d bytes, want %d bytes of canonical blue image)", len(canonicalDiskBytes), len(wantCanonCompressed))
+	if !bytes.Equal(canonicalDiskBytes, canonicalBlueJPEG) {
+		t.Fatalf("canonical cover bytes mismatch (got %d bytes, want %d bytes of raw canonical blue image)", len(canonicalDiskBytes), len(canonicalBlueJPEG))
 	}
 	if bytes.Equal(canonicalDiskBytes, wantPrevCompressed) {
 		t.Fatal("canonical cover bytes match preview red image instead of canonical blue image")
@@ -1210,13 +1215,13 @@ func TestBangumiPreviewURLNeverOverwritesCanonicalSubjectCover(t *testing.T) {
 		t.Fatalf("preview cover center pixel = R:%d B:%d, want red", pr>>8, pb>>8)
 	}
 
-	// 3. Re-fetching a second preview URL must still leave canonical bgm_<id>.jpg untouched.
+	// 3. Re-fetching a second preview URL must still leave canonical master untouched.
 	secondPreviewURL := ts.URL + "/preview.jpg?alt=2"
 	if _, err := svc.GetOrFetchBangumiCover(adminCtx, subjectID, secondPreviewURL); err != nil {
 		t.Fatalf("second preview fetch failed: %v", err)
 	}
 	canonicalDiskFinal, err := os.ReadFile(canonicalPath)
-	if err != nil || !bytes.Equal(canonicalDiskFinal, wantCanonCompressed) {
+	if err != nil || !bytes.Equal(canonicalDiskFinal, canonicalBlueJPEG) {
 		t.Fatalf("canonical cover overwritten by subsequent preview fetch: err=%v", err)
 	}
 }

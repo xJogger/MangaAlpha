@@ -432,13 +432,33 @@ func TestAdminV34BookCustomCoverActivatesFromExternal(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	assertThumbDominant := func(t *testing.T, body []byte, wantChannel string) {
+		t.Helper()
+		img, fmtName, err := image.Decode(bytes.NewReader(body))
+		if err != nil || fmtName != "jpeg" {
+			t.Fatalf("decode derived thumbnail: fmt=%q err=%v", fmtName, err)
+		}
+		r, g, b, _ := img.At(0, 0).RGBA()
+		switch wantChannel {
+		case "blue":
+			if b <= r || b <= g {
+				t.Fatalf("expected blue cover, got RGB=(%d,%d,%d)", r>>8, g>>8, b>>8)
+			}
+		case "red":
+			if r <= g || r <= b {
+				t.Fatalf("expected red cover, got RGB=(%d,%d,%d)", r>>8, g>>8, b>>8)
+			}
+		case "green":
+			if g <= r || g <= b {
+				t.Fatalf("expected green cover, got RGB=(%d,%d,%d)", r>>8, g>>8, b>>8)
+			}
+		}
+	}
 	pickExternal := func(t *testing.T) {
 		t.Helper()
 		f.jsonRequest(t, "owner", http.MethodPatch, cover+"-source", `{"coverSource":"ext"}`, http.StatusOK)
 		thumb := f.request(t, "reader", http.MethodGet, thumbnailPath, "", http.StatusOK)
-		if !bytes.Equal(thumb.Body.Bytes(), external) {
-			t.Fatal("external cover was not active")
-		}
+		assertThumbDominant(t, thumb.Body.Bytes(), "blue")
 	}
 	pickExternal(t)
 	upload := makeTestPNGBytes(t, 220, 20, 10)
@@ -447,26 +467,18 @@ func TestAdminV34BookCustomCoverActivatesFromExternal(t *testing.T) {
 		"coverSource": "custom", "hasCustomCover": true,
 	})
 	thumb := f.request(t, "reader", http.MethodGet, thumbnailPath, "", http.StatusOK)
-	img, _, err := image.Decode(bytes.NewReader(thumb.Body.Bytes()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	r, _, b, _ := img.At(0, 0).RGBA()
-	if r <= b {
-		t.Fatal("thumbnail did not switch to the uploaded cover")
-	}
+	assertThumbDominant(t, thumb.Body.Bytes(), "red")
 	f.jsonRequest(t, "owner", http.MethodPatch, cover+"-source", `{"coverSource":"ext"}`, http.StatusOK)
 	thumb = f.request(t, "reader", http.MethodGet, thumbnailPath, "", http.StatusOK)
-	if bytes.Equal(thumb.Body.Bytes(), external) {
-		t.Fatal("explicit external cover displaced the custom upload")
-	}
+	assertThumbDominant(t, thumb.Body.Bytes(), "red")
 	rec = f.jsonRequest(t, "owner", http.MethodPost, cover, `{"url":"`+customURL+`"}`, http.StatusOK)
 	assertAdminV34Fields(t, decodeV33[map[string]any](t, rec), map[string]any{
 		"coverSource": "custom", "hasCustomCover": true, "customCoverUrl": customURL,
 	})
 	thumb = f.request(t, "reader", http.MethodGet, thumbnailPath, "", http.StatusOK)
-	if !bytes.Equal(thumb.Body.Bytes(), remoteCustom) || thumb.Header().Get("Cache-Control") != "private, no-cache" {
-		t.Fatal("thumbnail did not switch to the URL cover with private caching")
+	assertThumbDominant(t, thumb.Body.Bytes(), "green")
+	if thumb.Header().Get("Cache-Control") != "private, no-cache" {
+		t.Fatalf("thumbnail URL cover headers = %v, want private, no-cache", thumb.Header())
 	}
 }
 
@@ -842,7 +854,10 @@ func TestBookCoverUnreadableCacheDoesNotFailDetailOrMutations(t *testing.T) {
 	if err := f.store.DB().QueryRow(`SELECT path FROM book_thumbnails WHERE book_id='book'`).Scan(&cached); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(f.dir, "book-thumbnails", cached)
+	if err := f.thumbs.ClearDerived(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(f.dir, "originals", "books", cached)
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}

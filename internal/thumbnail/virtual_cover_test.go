@@ -183,8 +183,9 @@ func TestInvalidateVirtualCoverRemovesDiskFileAndClearsCooldown(t *testing.T) {
 
 	lib := database.Library{ID: "lib_vc_inval", ProviderType: database.ProviderRemoteMA, Enabled: true}
 	remoteID := "rma:series:ser-1"
+	base := virtualCoverBaseName(lib.ID, "series", remoteID)
 	diskName := virtualCoverFileName(lib.ID, "series", remoteID)
-	diskPath := svc.remoteCoverPath(diskName)
+	diskPath := svc.remoteOrigPath(base, ".png")
 
 	// 1. Cold fetch caches v1 on disk.
 	d1, ok, err := svc.getVirtualCover(ctx, lib, "series", remoteID, false)

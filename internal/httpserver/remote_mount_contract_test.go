@@ -1676,11 +1676,11 @@ func TestRemoteMountCoverRevisionChangeInvalidatesVirtualCoverCache(t *testing.T
 		}
 	}
 
-	// Verify disk files exist in remote-covers/.
-	remoteCoverDir := filepath.Join(tmpDir, "thumbnails", "remote-covers")
+	// Verify disk master files exist in remote-covers/originals/.
+	remoteCoverDir := filepath.Join(tmpDir, "thumbnails", "remote-covers", "originals")
 	entriesBefore, err := os.ReadDir(remoteCoverDir)
 	if err != nil || len(entriesBefore) != 2 {
-		t.Fatalf("expected 2 cached remote covers on disk, got %d err=%v", len(entriesBefore), err)
+		t.Fatalf("expected 2 cached remote cover originals on disk, got %d err=%v", len(entriesBefore), err)
 	}
 
 	// 2. Replace covers upstream with BLUE and advance CoverRevision / ThumbnailURL.

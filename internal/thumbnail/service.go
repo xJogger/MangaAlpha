@@ -11,10 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"image/color"
-	stddraw "image/draw"
 	_ "image/gif"
-	"image/jpeg"
+	_ "image/jpeg"
 	_ "image/png"
 	"io/fs"
 	"log/slog"
@@ -28,14 +26,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	xdraw "golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 	"golang.org/x/sync/singleflight"
 
 	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
-	"github.com/xJogger/fake-komga-115/internal/einkimg"
 	"github.com/xJogger/fake-komga-115/internal/importedcover"
 )
 
@@ -109,10 +105,26 @@ type SeriesStats struct {
 }
 
 type Service struct {
-	store  *database.Store
-	root   string
-	bgmDir string
-	logger *slog.Logger
+	store         *database.Store
+	root          string
+	origSeriesDir string
+	origBooksDir  string
+	derivedDir    string
+	bgmDir        string
+	bgmOrigDir    string
+	logger        *slog.Logger
+
+	presetMu        sync.RWMutex
+	coverPreset     CoverPresetSpec
+	coverEpoch      uint64
+	derivedClearGen uint64
+	derivedFlight   singleflight.Group
+	derivedSem      chan struct{}
+	derivedMu       sync.Mutex
+	derivedFiles    atomic.Int64
+	derivedBytes    atomic.Int64
+	derivedGen      atomic.Uint64
+	derivedWriteSeq atomic.Uint64
 
 	bgmFetcher         CoverFetcher
 	publicBgmFetcher   CoverFetcher
@@ -139,6 +151,7 @@ type Service struct {
 	virtualCoverFetcher    VirtualCoverFetcher
 
 	remoteCoverDir        string
+	remoteOrigDir         string
 	remoteCoverMu         sync.RWMutex
 	remoteCoverFlight     singleflight.Group
 	remoteCoverSem        chan struct{}
@@ -159,6 +172,8 @@ type Service struct {
 	bgCancel      context.CancelFunc
 	cleanupCancel context.CancelFunc
 	cleanupDone   chan struct{}
+	calibCancel   context.CancelFunc
+	calibDone     chan struct{}
 	migrateCancel context.CancelFunc
 	migrateDone   chan struct{}
 	closeOnce     sync.Once
@@ -178,22 +193,30 @@ func New(store *database.Store, root string, logger *slog.Logger) (*Service, err
 }
 
 func NewWithDataDir(store *database.Store, root, dataDir string, logger *slog.Logger) (*Service, error) {
-	if err := os.MkdirAll(root, 0o700); err != nil {
-		return nil, err
-	}
-	bgmDir := filepath.Join(filepath.Dir(root), "bangumi")
-	if err := os.MkdirAll(bgmDir, 0o700); err != nil {
-		return nil, err
-	}
-	remoteCoverDir := filepath.Join(filepath.Dir(root), "remote-covers")
-	if err := os.MkdirAll(remoteCoverDir, 0o700); err != nil {
-		return nil, err
+	thumbBase := filepath.Dir(root)
+	origSeriesDir := filepath.Join(thumbBase, "originals", "series")
+	origBooksDir := filepath.Join(thumbBase, "originals", "books")
+	derivedDir := filepath.Join(thumbBase, "derived")
+	bgmDir := filepath.Join(thumbBase, "bangumi")
+	bgmOrigDir := filepath.Join(bgmDir, "originals")
+	remoteCoverDir := filepath.Join(thumbBase, "remote-covers")
+	remoteOrigDir := filepath.Join(remoteCoverDir, "originals")
+	bookThumbnailDir := filepath.Join(dataDir, "book-thumbnails")
+	for _, dir := range []string{root, origSeriesDir, origBooksDir, derivedDir, bgmDir, bgmOrigDir, remoteCoverDir, remoteOrigDir, bookThumbnailDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, err
+		}
 	}
 	legacyBgmDir := filepath.Join(dataDir, "bangumi")
 	bgCtx, bgCancel := context.WithCancel(context.Background())
+	derivedSem := make(chan struct{}, max(2, min(4, runtime.NumCPU())))
 	service := &Service{
-		store: store, root: root, bgmDir: bgmDir, logger: logger,
+		store: store, root: root, origSeriesDir: origSeriesDir, origBooksDir: origBooksDir, derivedDir: derivedDir,
+		bgmDir: bgmDir, bgmOrigDir: bgmOrigDir, logger: logger,
+		coverPreset:         DefaultCoverPreset(),
+		derivedSem:          derivedSem,
 		remoteCoverDir:      remoteCoverDir,
+		remoteOrigDir:       remoteOrigDir,
 		remoteCoverSem:      make(chan struct{}, defaultVirtualCoverConcurrency),
 		remoteCoverFailures: make(map[string]time.Time),
 		importedCoversDir:   filepath.Join(dataDir, "imported-covers"),
@@ -202,7 +225,7 @@ func NewWithDataDir(store *database.Store, root, dataDir string, logger *slog.Lo
 		bookBgmDir:          bgmDir,
 		legacyBgmDir:        legacyBgmDir,
 		bgmSlots:            newBgmSlotPool(defaultBgmConcurrency, defaultBgmMaxQueue),
-		importedSem:         make(chan struct{}, max(2, min(4, runtime.NumCPU()))),
+		importedSem:         derivedSem,
 		bgmFailures:         make(map[string]time.Time),
 		bgmNSFWFailures:     make(map[string]bgmNSFWFailure),
 		bgmUserEpoch:        make(map[string]uint64),
@@ -211,6 +234,11 @@ func NewWithDataDir(store *database.Store, root, dataDir string, logger *slog.Lo
 		bgCancel:            bgCancel,
 		inflight:            make(map[string]struct{}),
 	}
+	service.loadInitialCoverPreset(store)
+	calibCtx, calibCancel := context.WithCancel(context.Background())
+	service.calibCancel = calibCancel
+	service.calibDone = make(chan struct{})
+	go service.runStartupDerivedCalibration(calibCtx)
 	cleanupCtx, cleanupCancel := context.WithCancel(context.Background())
 	service.cleanupCancel = cleanupCancel
 	service.cleanupDone = make(chan struct{})
@@ -236,11 +264,17 @@ func (s *Service) Close() {
 		if s.bgCancel != nil {
 			s.bgCancel()
 		}
+		if s.calibCancel != nil {
+			s.calibCancel()
+		}
 		if s.cleanupCancel != nil {
 			s.cleanupCancel()
 		}
 		if s.migrateCancel != nil {
 			s.migrateCancel()
+		}
+		if s.calibDone != nil {
+			<-s.calibDone
 		}
 		if s.cleanupDone != nil {
 			<-s.cleanupDone
@@ -395,20 +429,36 @@ func (s *Service) GenerateWithOptions(
 		return nil
 	}
 	version := archive.BookVersion(first)
-	if current, ok, err := s.metadata(ctx, book.SeriesID); err != nil {
+	current, ok, err := s.metadata(ctx, book.SeriesID)
+	if err != nil {
 		return err
-	} else if !force && ok && current.SourceBookID == first.ID && current.SourceVersion == version {
-		if _, err := os.Stat(s.path(current.Path)); err == nil {
+	}
+	if !force && ok && current.SourceBookID == first.ID && current.SourceVersion == version {
+		if _, _, exists, sErr := s.findSeriesThumbOnDisk(current.Path); sErr == nil && exists {
 			return nil
 		}
 	}
 
-	thumbnail, width, height, err := compress(page)
+	master, mediaType, ext, width, height, err := prepareLocalArchiveMaster(page)
 	if err != nil {
 		return err
 	}
-	name := fileName(book.SeriesID)
-	if err := writeAtomic(s.path(name), thumbnail); err != nil {
+	name := masterFileName(book.SeriesID, ext)
+	target := s.origSeriesPath(name)
+	derivedKey := hashDerivedKey(book.SeriesID, version, name)
+
+	if force {
+		if ok && current.Path != "" {
+			_ = os.Remove(s.origSeriesPath(current.Path))
+			_ = os.Remove(s.path(current.Path))
+			s.removeDerivedFile("series", hashDerivedKey(book.SeriesID, current.SourceVersion, current.Path))
+		}
+		_ = os.Remove(target)
+		_ = os.Remove(s.path(name))
+		s.removeDerivedFile("series", derivedKey)
+	}
+
+	if err := writeAtomic(target, master); err != nil {
 		return err
 	}
 
@@ -423,12 +473,19 @@ ON CONFLICT(series_id) DO UPDATE SET
  path=excluded.path,media_type=excluded.media_type,width=excluded.width,height=excluded.height,
  size=excluded.size,generation_duration_ns=excluded.generation_duration_ns,
  updated_at=excluded.updated_at`,
-		book.SeriesID, first.ID, version, name, "image/jpeg", width, height,
-		len(thumbnail), time.Since(started).Nanoseconds(), now, now)
+		book.SeriesID, first.ID, version, name, mediaType, width, height,
+		len(master), time.Since(started).Nanoseconds(), now, now)
 	if err != nil {
-		_ = os.Remove(s.path(name))
+		_ = os.Remove(target)
 		return err
 	}
+	if ok && current.Path != "" && current.Path != name {
+		_ = os.Remove(s.origSeriesPath(current.Path))
+		_ = os.Remove(s.path(current.Path))
+		s.removeDerivedFile("series", hashDerivedKey(book.SeriesID, current.SourceVersion, current.Path))
+	}
+	_ = os.Remove(s.path(name))
+	s.warmDerivedFromBytes(ctx, "series", derivedKey, master)
 	s.store.InvalidateGlobalPerformance()
 	if s.logger != nil {
 		s.logger.Info("series thumbnail generated", "series", book.SeriesID, "book", book.ID, "width", width, "height", height)
@@ -711,7 +768,33 @@ func (s *Service) getOwnBookCover(ctx context.Context, seriesID string, includeH
 		s.delete(ctx, seriesID, item)
 		return s.readBookThumbnail(ctx, first)
 	}
-	data, err := os.ReadFile(s.path(item.Path))
+	diskPath, isOriginal, exists, statErr := s.findSeriesThumbOnDisk(item.Path)
+	if statErr != nil {
+		return Data{}, false, statErr
+	}
+	if !exists {
+		s.delete(ctx, seriesID, item)
+		return s.readBookThumbnail(ctx, first)
+	}
+	if !isOriginal {
+		// Legacy flat thumbnail (e.g. pre-v4.12 300px or canary fossil): serve raw bytes verbatim.
+		data, err := os.ReadFile(diskPath)
+		if errors.Is(err, fs.ErrNotExist) {
+			s.delete(ctx, seriesID, item)
+			return s.readBookThumbnail(ctx, first)
+		}
+		if err != nil {
+			return Data{}, false, err
+		}
+		return Data{
+			Bytes: data, MediaType: item.MediaType, Width: item.Width, Height: item.Height,
+		}, true, nil
+	}
+	derivedKey := hashDerivedKey(seriesID, item.SourceVersion, item.Path)
+	if derived, hit := s.getDerivedCachedOnly("series", derivedKey); hit {
+		return derived, true, nil
+	}
+	masterBytes, err := os.ReadFile(diskPath)
 	if errors.Is(err, fs.ErrNotExist) {
 		s.delete(ctx, seriesID, item)
 		return s.readBookThumbnail(ctx, first)
@@ -719,9 +802,11 @@ func (s *Service) getOwnBookCover(ctx context.Context, seriesID string, includeH
 	if err != nil {
 		return Data{}, false, err
 	}
-	return Data{
-		Bytes: data, MediaType: item.MediaType, Width: item.Width, Height: item.Height,
-	}, true, nil
+	derived, err := s.deriveCover(ctx, "series", derivedKey, masterBytes)
+	if err != nil {
+		return Data{}, false, err
+	}
+	return derived, len(derived.Bytes) > 0, nil
 }
 
 func (s *Service) GetOrFetchBangumiCover(ctx context.Context, subjectID int64, coverURL string) (Data, error) {
@@ -741,15 +826,14 @@ func (s *Service) getOrFetchBangumiCoverWithPublic(ctx context.Context, subjectI
 	if subjectID <= 0 {
 		return Data{}, errors.New("invalid Bangumi subject ID")
 	}
-	expectedFile := fmt.Sprintf("bgm_%d.jpg", subjectID)
-	diskFull := filepath.Join(s.bgmDir, expectedFile)
 	if previewURL != "" {
 		// A preview URL supplied by the caller must never replace the canonical
 		// image subsequently served from a series thumbnail endpoint.
 		sum := sha256.Sum256([]byte(previewURL))
-		diskFull = filepath.Join(s.bgmDir, fmt.Sprintf("preview_%d_%x.jpg", subjectID, sum))
+		diskFull := filepath.Join(s.bgmDir, fmt.Sprintf("preview_%d_%x.jpg", subjectID, sum))
+		return s.fetchBangumiCover(ctx, subjectID, previewURL, diskFull, nsfwSeries, knownPublic)
 	}
-	return s.fetchBangumiCover(ctx, subjectID, previewURL, diskFull, nsfwSeries, knownPublic)
+	return s.fetchCanonicalBangumiCover(ctx, subjectID, "", nsfwSeries, knownPublic)
 }
 
 func (s *Service) fetchBangumiCoverRaw(dlCtx context.Context, scope database.UserScope, coverURL string, subjectID int64, knownPublic bool) ([]byte, error) {
@@ -836,7 +920,8 @@ func (s *Service) fetchBangumiCover(ctx context.Context, subjectID int64, coverU
 			}
 			return nil, err
 		}
-		compressed, _, _, err := compressWithMaxEdge(fetched, 420)
+		spec := s.ActiveCoverPreset()
+		compressed, _, _, err := encodeCoverJPEG(fetched, spec.MaxEdge, spec.Quality)
 		if nsfwSeries {
 			s.recordBangumiNSFWResult(scope.UserID, epoch, userEpoch, err)
 		}
@@ -1051,74 +1136,30 @@ func (s *Service) invalidateFallbackCoverCache() {
 
 func (s *Service) importedCover(ctx context.Context, ref string) Data {
 	// The reference includes the original content hash and format.
-	path, ok := importedcover.ThumbnailPath(s.importedCoversDir, ref)
+	origPath, ok := importedcover.Path(s.importedCoversDir, ref)
 	if !ok {
 		return Data{}
 	}
-	if cached, err := os.ReadFile(path); err == nil && len(cached) > 0 {
-		return Data{Bytes: cached, MediaType: detectImageMediaType(cached)}
+	if _, err := os.Stat(origPath); err != nil {
+		return Data{}
 	}
-	coverWarmProbeFromContext(ctx).markLocalDisk()
-	for ctx.Err() == nil {
-		result := s.importedFlight.DoChan(ref, func() (any, error) {
-			if !s.tryTrackBackground() {
-				return Data{}, context.Canceled
-			}
-			defer s.finishBackground()
-			return s.generateImportedCover(ctx, ref, path)
-		})
-		select {
-		case <-ctx.Done():
-			return Data{}
-		case value := <-result:
-			if value.Err == nil {
-				return value.Val.(Data)
-			}
-			// The request that started this flight may have canceled while queued.
-		}
+	derivedKey := hashDerivedKey("imported", ref)
+	if derived, hit := s.getDerivedCachedOnly("imported", derivedKey); hit {
+		return derived
 	}
-	return Data{}
-}
-
-func (s *Service) generateImportedCover(ctx context.Context, ref, path string) (Data, error) {
-	if cached, err := os.ReadFile(path); err == nil && len(cached) > 0 {
-		return Data{Bytes: cached, MediaType: detectImageMediaType(cached)}, nil
+	raw, _, err := importedcover.Read(s.importedCoversDir, ref)
+	if err != nil || len(raw) == 0 {
+		return Data{}
 	}
-	select {
-	case <-ctx.Done():
-		return Data{}, ctx.Err()
-	case s.importedSem <- struct{}{}:
-		defer func() { <-s.importedSem }()
-	}
-	if err := ctx.Err(); err != nil {
-		return Data{}, err
-	}
-	raw, mediaType, err := importedcover.Read(s.importedCoversDir, ref)
-	original := Data{Bytes: raw, MediaType: mediaType}
+	derived, err := s.deriveCover(ctx, "imported", derivedKey, raw)
 	if err != nil {
-		return original, nil
+		return Data{}
 	}
-	config, _, err := image.DecodeConfig(bytes.NewReader(raw))
-	if err != nil {
-		return original, nil
+	if _, statErr := os.Stat(origPath); os.IsNotExist(statErr) {
+		s.removeDerivedFile("imported", derivedKey)
+		return Data{}
 	}
-	jpg, width, height, err := compressWithMaxEdge(raw, 420)
-	if err != nil {
-		return original, nil
-	}
-	chosen := Data{Bytes: jpg, MediaType: "image/jpeg", Width: width, Height: height}
-	if len(jpg) >= len(raw) && mediaType != "image/png" && config.Width <= 420 && config.Height <= 420 {
-		chosen = Data{Bytes: raw, MediaType: mediaType, Width: config.Width, Height: config.Height}
-	}
-	if len(chosen.Bytes) > 0 {
-		if writeAtomic(path, chosen.Bytes) == nil {
-			originalPath, _ := importedcover.Path(s.importedCoversDir, ref)
-			if _, err := os.Stat(originalPath); os.IsNotExist(err) {
-				_ = os.Remove(path)
-			}
-		}
-	}
-	return chosen, nil
+	return derived
 }
 
 func (s *Service) coverRatingAllowed(ctx context.Context, nsfw, known bool) bool {
@@ -1253,8 +1294,15 @@ FROM series_metadata WHERE series_id=?`, seriesID).Scan(&bgmID, &mode, &sourceID
 		if fetch == nil || sourceID == "" || entryID == "" || ref == "" {
 			return Data{}
 		}
-		raw, mediaType, _ := fetch(ctx, sourceID, entryID, ref)
-		return Data{Bytes: raw, MediaType: mediaType}
+		raw, _, err := fetch(ctx, sourceID, entryID, ref)
+		if err != nil || len(raw) == 0 {
+			return Data{}
+		}
+		derived, dErr := s.deriveCover(ctx, "extmeta", hashDerivedKeyWithBytes("ext:"+sourceID+":"+entryID, raw), raw)
+		if dErr != nil {
+			return Data{}
+		}
+		return derived
 	}
 	fetchBangumi := func(subjectID int64, isNSFW, knownPublic bool) Data {
 		data, _ := s.getOrFetchBangumiCoverWithPublic(ctx, subjectID, "", isNSFW && s.store.ShowNSFW(ctx), knownPublic)
@@ -1414,84 +1462,6 @@ FROM series_metadata WHERE series_id=?`, seriesID).Scan(&bgmID, &mode, &sourceID
 	return Data{}, oneShotCustomChecked, localChecked, nil
 }
 
-func (s *Service) recordBangumiCoverLocked(name string, size int64) {
-	if !s.bgmStatsLoaded || filepath.Ext(name) != ".jpg" {
-		return
-	}
-	if s.bgmStatsSizes == nil {
-		s.bgmStatsSizes = make(map[string]int64)
-	}
-	if size < 0 {
-		size = 0
-	}
-	if prev, exists := s.bgmStatsSizes[name]; exists {
-		s.bgmStatsTotalBytes -= prev
-	}
-	s.bgmStatsSizes[name] = size
-	s.bgmStatsTotalBytes += size
-}
-
-func (s *Service) BangumiStats(ctx context.Context) (Stats, error) {
-	s.bgmMu.RLock()
-	if s.bgmStatsLoaded {
-		st := Stats{
-			Files: int64(len(s.bgmStatsSizes)),
-			Bytes: s.bgmStatsTotalBytes,
-		}
-		s.bgmMu.RUnlock()
-		return st, nil
-	}
-	s.bgmMu.RUnlock()
-
-	s.bgmMu.Lock()
-	defer s.bgmMu.Unlock()
-	if s.bgmStatsLoaded {
-		return Stats{
-			Files: int64(len(s.bgmStatsSizes)),
-			Bytes: s.bgmStatsTotalBytes,
-		}, nil
-	}
-	sizes := make(map[string]int64)
-	var totalBytes int64
-	dirs := []string{s.bgmDir}
-	if s.legacyBgmDir != "" && filepath.Clean(s.legacyBgmDir) != filepath.Clean(s.bgmDir) {
-		dirs = append(dirs, s.legacyBgmDir)
-	}
-	for _, dir := range dirs {
-		entries, err := os.ReadDir(dir)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return Stats{}, err
-		}
-		for _, entry := range entries {
-			name := entry.Name()
-			if entry.IsDir() || filepath.Ext(name) != ".jpg" || (dir != s.bgmDir && !isBangumiCoverFile(name)) {
-				continue
-			}
-			if _, dup := sizes[name]; dup {
-				continue
-			}
-			if info, err := entry.Info(); err == nil {
-				sz := info.Size()
-				if sz < 0 {
-					sz = 0
-				}
-				sizes[name] = sz
-				totalBytes += sz
-			}
-		}
-	}
-	s.bgmStatsSizes = sizes
-	s.bgmStatsTotalBytes = totalBytes
-	s.bgmStatsLoaded = true
-	return Stats{
-		Files: int64(len(sizes)),
-		Bytes: totalBytes,
-	}, nil
-}
-
 // StatsCleanupRevision changes when a cleanup may have removed cached covers.
 func (s *Service) StatsCleanupRevision() uint64 {
 	return s.statsCleanup.Load()
@@ -1504,66 +1474,6 @@ func (s *Service) clearBookMatchCache() {
 	s.bookMatchMu.Lock()
 	clear(s.bookMatchCache)
 	s.bookMatchMu.Unlock()
-}
-
-func (s *Service) ClearBangumiCovers(ctx context.Context) error {
-	defer s.statsCleanup.Add(1)
-	defer s.invalidateFallbackCoverCache()
-	s.clearBookMatchCache()
-	if err := s.clearBangumiCoverFiles(); err != nil {
-		return err
-	}
-	return s.store.WithTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `UPDATE series_metadata SET bgm_cover_path='' WHERE bgm_cover_path<>''`); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `UPDATE book_metadata SET bgm_cover_path='' WHERE bgm_cover_path<>''`)
-		return err
-	})
-}
-
-func (s *Service) clearBangumiCoverFiles() error {
-	s.bgmMu.Lock()
-	defer s.bgmMu.Unlock()
-	s.bgmClearEpoch++
-	// Invalidate in-memory stats BEFORE removing files so any partial failure forces
-	// the next BangumiStats call to rescan disk instead of serving drifted counts.
-	s.bgmStatsLoaded = false
-	s.bgmStatsSizes = nil
-	s.bgmStatsTotalBytes = 0
-	s.invalidateBangumiCoverFailuresLocked()
-	if err := os.RemoveAll(s.bgmDir); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(s.bgmDir, 0o700); err != nil {
-		return err
-	}
-	if s.legacyBgmDir != "" && filepath.Clean(s.legacyBgmDir) != filepath.Clean(s.bgmDir) {
-		entries, err := os.ReadDir(s.legacyBgmDir)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-		for _, entry := range entries {
-			if entry.IsDir() || !isBangumiCoverFile(strings.TrimSuffix(entry.Name(), ".public")) {
-				continue
-			}
-			if err := os.Remove(filepath.Join(s.legacyBgmDir, entry.Name())); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return err
-			}
-		}
-	}
-	s.bgmStatsSizes = make(map[string]int64)
-	s.bgmStatsTotalBytes = 0
-	s.bgmStatsLoaded = true
-	return nil
-}
-
-func isBangumiCoverFile(name string) bool {
-	if !strings.HasPrefix(name, "bgm_") || !strings.HasSuffix(name, ".jpg") {
-		return false
-	}
-	id, err := strconv.ParseInt(strings.TrimSuffix(strings.TrimSuffix(strings.TrimPrefix(name, "bgm_"), ".jpg"), "_unverified"), 10, 64)
-	return err == nil && id > 0
 }
 
 func (s *Service) HasValid(ctx context.Context, seriesID string) (bool, error) {
@@ -1607,11 +1517,11 @@ func (s *Service) hasValidOwnLocked(ctx context.Context, seriesID string, includ
 		s.delete(ctx, seriesID, item)
 		return false, nil
 	}
-	if _, err := os.Stat(s.path(item.Path)); errors.Is(err, fs.ErrNotExist) {
+	if _, _, exists, err := s.findSeriesThumbOnDisk(item.Path); err != nil {
+		return false, err
+	} else if !exists {
 		s.delete(ctx, seriesID, item)
 		return false, nil
-	} else if err != nil {
-		return false, err
 	}
 	return true, nil
 }
@@ -1646,11 +1556,11 @@ func (s *Service) SeriesStats(
 		s.delete(ctx, seriesID, item)
 		return SeriesStats{}, false, nil
 	}
-	if _, err := os.Stat(s.path(item.Path)); errors.Is(err, fs.ErrNotExist) {
+	if _, _, exists, err := s.findSeriesThumbOnDisk(item.Path); err != nil {
+		return SeriesStats{}, false, err
+	} else if !exists {
 		s.delete(ctx, seriesID, item)
 		return SeriesStats{}, false, nil
-	} else if err != nil {
-		return SeriesStats{}, false, err
 	}
 	return SeriesStats{
 		SourceBookID:       item.SourceBookID,
@@ -1671,17 +1581,26 @@ func (s *Service) Clear(ctx context.Context) error {
 	defer s.operationMu.Unlock()
 	s.bookThumbnailMu.Lock()
 	defer s.bookThumbnailMu.Unlock()
-	if err := os.RemoveAll(s.root); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(s.root, 0o700); err != nil {
-		return err
-	}
-	if s.bookThumbnailDir != "" {
-		if err := os.RemoveAll(s.bookThumbnailDir); err != nil {
+	for _, dir := range []string{s.root, s.origSeriesDir, s.origBooksDir, s.bookThumbnailDir} {
+		if dir == "" {
+			continue
+		}
+		if err := os.RemoveAll(dir); err != nil {
 			return err
 		}
-		if err := os.MkdirAll(s.bookThumbnailDir, 0o700); err != nil {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+	}
+	if s.derivedDir != "" {
+		s.presetMu.Lock()
+		s.derivedClearGen++
+		s.presetMu.Unlock()
+		s.resetDerivedStats()
+		if err := os.RemoveAll(s.derivedDir); err != nil {
+			return err
+		}
+		if err := os.MkdirAll(s.derivedDir, 0o700); err != nil {
 			return err
 		}
 	}
@@ -1735,7 +1654,11 @@ FROM series_thumbnails WHERE series_id=?`, seriesID).Scan(
 }
 
 func (s *Service) delete(ctx context.Context, seriesID string, item metadata) {
+	if s.origSeriesDir != "" {
+		_ = os.Remove(s.origSeriesPath(item.Path))
+	}
 	_ = os.Remove(s.path(item.Path))
+	s.removeDerivedFile("series", hashDerivedKey(seriesID, item.SourceVersion, item.Path))
 	if _, err := s.store.DB().ExecContext(ctx,
 		`DELETE FROM series_thumbnails WHERE series_id=?`, seriesID); err == nil {
 		s.store.InvalidateGlobalPerformance()
@@ -1831,119 +1754,6 @@ func (s *Service) runStartupOrphanCleanup(ctx context.Context, delay time.Durati
 	}
 }
 
-func (s *Service) cleanupOrphans(ctx context.Context) error {
-	if s == nil || s.store == nil || s.store.DB() == nil {
-		return nil
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	cleanupStartedAt := time.Now()
-	cutoff := cleanupStartedAt.Add(-orphanMinAge)
-
-	rows, err := s.store.DB().QueryContext(ctx, `SELECT path FROM series_thumbnails`)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	known := make(map[string]struct{})
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return err
-		}
-		known[filepath.Base(name)] = struct{}{}
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	entries, err := os.ReadDir(s.root)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		// Skip dotfiles (including concurrent writeAtomic ".thumbnail-*" temp files).
-		if strings.HasPrefix(name, ".") {
-			continue
-		}
-		if _, ok := known[name]; ok {
-			continue
-		}
-		info, err := entry.Info()
-		if err != nil || !info.ModTime().Before(cutoff) {
-			continue
-		}
-		s.removeOrphanIfUnreferenced(ctx, name, filepath.Join(s.root, name), cutoff)
-	}
-	return s.cleanupBookThumbnailOrphans(ctx, cutoff)
-}
-
-func (s *Service) cleanupBookThumbnailOrphans(ctx context.Context, cutoff time.Time) error {
-	if s.bookThumbnailDir == "" {
-		return nil
-	}
-	rows, err := s.store.DB().QueryContext(ctx, `SELECT path FROM book_thumbnails`)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	known := make(map[string]struct{})
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return err
-		}
-		known[filepath.Base(name)] = struct{}{}
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	entries, err := os.ReadDir(s.bookThumbnailDir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		if strings.HasPrefix(name, ".") {
-			continue
-		}
-		if _, ok := known[name]; ok {
-			continue
-		}
-		info, err := entry.Info()
-		if err != nil || !info.ModTime().Before(cutoff) {
-			continue
-		}
-		s.removeBookOrphanIfUnreferenced(ctx, name, filepath.Join(s.bookThumbnailDir, name), cutoff)
-	}
-	return nil
-}
-
 func (s *Service) removeBookOrphanIfUnreferenced(ctx context.Context, name, fullPath string, cutoff time.Time) {
 	s.bookThumbnailMu.RLock()
 	defer s.bookThumbnailMu.RUnlock()
@@ -2016,27 +1826,7 @@ func compress(data []byte) ([]byte, int, int, error) {
 }
 
 func compressWithMaxEdge(data []byte, maxEdge int) ([]byte, int, int, error) {
-	if maxEdge <= 0 {
-		maxEdge = defaultMaxEdge
-	}
-	config, _, err := einkimg.CheckImageSafe(data)
-	if err != nil {
-		return nil, 0, 0, fmt.Errorf("%w: validate cover image: %w", ErrInvalidCoverImage, err)
-	}
-	source, _, err := image.Decode(bytes.NewReader(data))
-	if err != nil {
-		return nil, 0, 0, fmt.Errorf("%w: decode cover image: %w", ErrInvalidCoverImage, err)
-	}
-	width, height := scaledSize(config.Width, config.Height, maxEdge)
-	target := image.NewRGBA(image.Rect(0, 0, width, height))
-	stddraw.Draw(target, target.Bounds(), &image.Uniform{C: color.White}, image.Point{}, stddraw.Src)
-	xdraw.CatmullRom.Scale(target, target.Bounds(), source, source.Bounds(), stddraw.Over, nil)
-
-	var output bytes.Buffer
-	if err := jpeg.Encode(&output, target, &jpeg.Options{Quality: jpegQuality}); err != nil {
-		return nil, 0, 0, err
-	}
-	return output.Bytes(), width, height, nil
+	return encodeCoverJPEG(data, maxEdge, jpegQuality)
 }
 
 func scaledSize(width, height, maxEdge int) (int, int) {

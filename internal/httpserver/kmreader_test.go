@@ -1391,7 +1391,7 @@ func TestV451Thumbnails1AContractPageThumbAndHead(t *testing.T) {
 		t.Fatalf("HEAD /pages/1 unexpectedly wrote book_read_progress: %d (err=%v)", progCnt, err)
 	}
 
-	// 2. Cached page in cache.TypePage serves resized JPEG <= 300px via GET & HEAD /pages/{n}/thumbnail (zero unpack).
+	// 2. Cached page in cache.TypePage serves resized JPEG following active cover preset (default hd <= 600px) via GET & HEAD /pages/{n}/thumbnail (zero unpack).
 	book, err := f.store.BookByID(ctx, "volume")
 	if err != nil {
 		t.Fatal(err)
@@ -1412,8 +1412,8 @@ func TestV451Thumbnails1AContractPageThumbAndHead(t *testing.T) {
 	}
 	wPageThumb := f.request(t, "owner", http.MethodGet, "/api/v1/books/volume/pages/2/thumbnail", "", http.StatusOK)
 	cfg, fmtName, decErr := image.DecodeConfig(bytes.NewReader(wPageThumb.Body.Bytes()))
-	if decErr != nil || fmtName != "jpeg" || cfg.Width > 300 || cfg.Height > 300 {
-		t.Fatalf("cached /pages/2/thumbnail: fmt=%q %dx%d err=%v", fmtName, cfg.Width, cfg.Height, decErr)
+	if decErr != nil || fmtName != "jpeg" || cfg.Width != 600 || cfg.Height != 450 {
+		t.Fatalf("cached /pages/2/thumbnail: fmt=%q %dx%d err=%v, want jpeg 600x450", fmtName, cfg.Width, cfg.Height, decErr)
 	}
 	wPageThumbHead := f.request(t, "owner", http.MethodHead, "/api/v1/books/volume/pages/2/thumbnail", "", http.StatusOK)
 	if wPageThumbHead.Body.Len() != 0 || wPageThumbHead.Header().Get("Content-Type") != "image/jpeg" {

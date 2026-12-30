@@ -74,6 +74,7 @@ type batchJob struct {
 	all            bool
 	limit          int
 	missingUnbound bool
+	force          bool
 	filtered       *MissingUnboundOptions
 }
 
@@ -84,12 +85,14 @@ type batchSeries struct {
 }
 
 type ensureCoverFunc func(context.Context, string) (bool, error)
+type ensureCoverForceFunc func(context.Context, string, bool) (bool, error)
 
 type BatchManager struct {
-	store    *database.Store
-	ensure   ensureCoverFunc
-	hasValid func(context.Context, string) (bool, error)
-	logger   *slog.Logger
+	store           *database.Store
+	ensure          ensureCoverFunc
+	ensureWithForce ensureCoverForceFunc
+	hasValid        func(context.Context, string) (bool, error)
+	logger          *slog.Logger
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -109,10 +112,12 @@ func NewBatchManager(
 	service *Service,
 	logger *slog.Logger,
 ) *BatchManager {
-	mgr := newBatchManager(store, func(ctx context.Context, seriesID string) (bool, error) {
-		valid, err := service.HasValid(ctx, seriesID)
-		if err != nil || valid {
-			return false, err
+	ensureFn := func(ctx context.Context, seriesID string, force bool) (bool, error) {
+		if !force {
+			valid, err := service.HasValid(ctx, seriesID)
+			if err != nil || valid {
+				return false, err
+			}
 		}
 		book, err := store.FirstBookInSeries(ctx, seriesID)
 		if err != nil {
@@ -145,17 +150,21 @@ func NewBatchManager(
 		} else {
 			coverData = page.Data
 		}
-		if err := service.Generate(ctx, book, coverData); err != nil {
+		if err := service.GenerateWithOptions(ctx, book, coverData, force); err != nil {
 			return false, err
 		}
-		if err := service.GenerateBookThumbnailWithOptions(ctx, book, coverData, false); err != nil && !errors.Is(err, context.Canceled) && logger != nil {
+		if err := service.GenerateBookThumbnailWithOptions(ctx, book, coverData, force); err != nil && !errors.Is(err, context.Canceled) && logger != nil {
 			logger.Warn("generate first-volume book thumbnail during series cover batch", "book_id", book.ID, "series_id", seriesID, "error", err)
 		}
 		if err := service.SetGenerationDuration(ctx, seriesID, time.Since(started)); err != nil {
 			return false, err
 		}
 		return true, nil
+	}
+	mgr := newBatchManager(store, func(ctx context.Context, seriesID string) (bool, error) {
+		return ensureFn(ctx, seriesID, false)
 	}, logger)
+	mgr.ensureWithForce = ensureFn
 	mgr.hasValid = service.HasValid
 	return mgr
 }
@@ -204,6 +213,7 @@ type BatchOptions struct {
 	Limit          int
 	MissingUnbound bool
 	IncludeMatched bool
+	Force          bool
 }
 
 func (m *BatchManager) Start(
@@ -212,16 +222,19 @@ func (m *BatchManager) Start(
 	all bool,
 	limit int,
 ) (BatchRun, error) {
-	return m.start(ctx, libraryID, all, limit, false)
+	return m.startWithForce(ctx, libraryID, all, limit, false, false)
 }
 
 func (m *BatchManager) StartWithOptions(ctx context.Context, libraryID string, opts BatchOptions) (BatchRun, error) {
+	if opts.Force {
+		return m.startWithForce(ctx, libraryID, true, 0, false, true)
+	}
 	missingUnbound := opts.MissingUnbound && !opts.IncludeMatched
-	return m.start(ctx, libraryID, opts.All, opts.Limit, missingUnbound)
+	return m.startWithForce(ctx, libraryID, opts.All, opts.Limit, missingUnbound, false)
 }
 
 func (m *BatchManager) StartMissingUnbound(ctx context.Context, libraryID string, all bool, limit int) (BatchRun, error) {
-	return m.start(ctx, libraryID, all, limit, true)
+	return m.startWithForce(ctx, libraryID, all, limit, true, false)
 }
 
 func (m *BatchManager) StartMissingUnboundFiltered(ctx context.Context, libraryID string, opts MissingUnboundOptions) (BatchRun, error) {
@@ -304,13 +317,18 @@ INSERT INTO thumbnail_runs(
 	}
 }
 
-func (m *BatchManager) start(ctx context.Context, libraryID string, all bool, limit int, missingUnbound bool) (BatchRun, error) {
+func (m *BatchManager) startWithForce(ctx context.Context, libraryID string, all bool, limit int, missingUnbound, force bool) (BatchRun, error) {
 	lib, err := m.store.LibraryBasic(ctx, libraryID)
 	if err != nil {
 		return BatchRun{}, err
 	}
 	if !lib.Enabled || lib.UnionParentID != "" {
 		return BatchRun{}, ErrLibraryHidden
+	}
+	if force {
+		all = true
+		limit = 0
+		missingUnbound = false
 	}
 	if all {
 		limit = 0
@@ -349,7 +367,9 @@ func (m *BatchManager) start(ctx context.Context, libraryID string, all bool, li
 		return BatchRun{}, err
 	}
 	mode := "latest"
-	if all {
+	if force {
+		mode = "force_all"
+	} else if all {
 		mode = "all"
 	}
 	if missingUnbound {
@@ -371,7 +391,7 @@ INSERT INTO thumbnail_runs(
 		return BatchRun{}, err
 	}
 	select {
-	case m.jobs <- batchJob{runID: runID, libraryID: libraryID, all: all, limit: limit, missingUnbound: missingUnbound}:
+	case m.jobs <- batchJob{runID: runID, libraryID: libraryID, all: all, limit: limit, missingUnbound: missingUnbound, force: force}:
 		return run, nil
 	case <-m.ctx.Done():
 		return BatchRun{}, context.Canceled
@@ -543,7 +563,7 @@ func (m *BatchManager) execute(item batchJob) {
 		if current.localOnly {
 			seriesCtx = archive.WithLocalReplicaOnly(ctx)
 		}
-		generated, err := m.runSeries(seriesCtx, current.ID, item.missingUnbound)
+		generated, err := m.runSeriesWithForce(seriesCtx, current.ID, item.missingUnbound, item.force)
 		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 			m.finish(item, run, "canceled")
 			return
@@ -918,13 +938,20 @@ ORDER BY s.sort_modified_at DESC,s.name COLLATE NOCASE ASC,s.id ASC`
 }
 
 func (m *BatchManager) runSeries(ctx context.Context, seriesID string, missingUnbound bool) (bool, error) {
-	if missingUnbound {
+	return m.runSeriesWithForce(ctx, seriesID, missingUnbound, false)
+}
+
+func (m *BatchManager) runSeriesWithForce(ctx context.Context, seriesID string, missingUnbound, force bool) (bool, error) {
+	if missingUnbound && !force {
 		var bound bool
 		err := m.store.DB().QueryRowContext(ctx,
 			"SELECT EXISTS(SELECT 1 FROM series s LEFT JOIN series_metadata sm ON sm.series_id=s.id WHERE s.id=? AND ("+batchBoundCover+"))", seriesID).Scan(&bound)
 		if err != nil || bound {
 			return false, err
 		}
+	}
+	if m.ensureWithForce != nil {
+		return m.ensureWithForce(ctx, seriesID, force)
 	}
 	return m.ensure(ctx, seriesID)
 }

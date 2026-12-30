@@ -84,16 +84,17 @@ VALUES(?,42,1,'bangumi',?)`, first.SeriesID, time.Now().UTC().Format(time.RFC333
 	if err != nil || !ok || calls.Load() != 3 {
 		t.Fatalf("cover after invalidation = %v, %v, requests=%d", ok, err, calls.Load())
 	}
-	file, err := os.ReadFile(filepath.Join(filepath.Dir(root), "bangumi", "bgm_42.jpg"))
-	if err != nil || !bytes.Equal(file, data.Bytes) {
-		t.Fatalf("canonical disk cover differs from response: %v", err)
+	file, err := os.ReadFile(filepath.Join(filepath.Dir(root), "bangumi", "originals", "bgm_42.common.png"))
+	if err != nil || !bytes.Equal(file, imageBytes) {
+		t.Fatalf("canonical raw master cover differs from fetched image: %v", err)
 	}
 	reopened, err := New(store, root, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, ok, err = reopened.Get(ctx, first.SeriesID)
-	if err != nil || !ok || !bytes.Equal(file, data.Bytes) {
+	defer reopened.Close()
+	dataAfter, ok, err := reopened.Get(ctx, first.SeriesID)
+	if err != nil || !ok || !bytes.Equal(dataAfter.Bytes, data.Bytes) {
 		t.Fatalf("cover after service restart = %v, %v", ok, err)
 	}
 }
@@ -121,22 +122,22 @@ func TestGenerateFirstBookSeriesThumbnail(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("thumbnail missing: ok=%v err=%v", ok, err)
 	}
-	if item.MediaType != "image/jpeg" || item.Width != 200 || item.Height != 300 {
+	if item.MediaType != "image/jpeg" || item.Width != 400 || item.Height != 600 {
 		t.Fatalf("unexpected thumbnail metadata: %+v", item)
 	}
 	config, err := jpeg.DecodeConfig(bytes.NewReader(item.Bytes))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if config.Width != 200 || config.Height != 300 {
+	if config.Width != 400 || config.Height != 600 {
 		t.Fatalf("unexpected JPEG dimensions: %+v", config)
 	}
 	stats, err := service.Stats(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stats.Files != 1 || stats.Bytes != int64(len(item.Bytes)) {
-		t.Fatalf("unexpected stats: %+v", stats)
+	if stats.Files != 1 || stats.Bytes != int64(len(page)) {
+		t.Fatalf("unexpected stats: %+v (want master bytes=%d)", stats, len(page))
 	}
 
 	if _, err := store.DB().Exec(`UPDATE books SET size=size+1 WHERE id=?`, first.ID); err != nil {
@@ -785,7 +786,8 @@ VALUES('os',777,'auto',?)`, now); err != nil {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	manualThumbnail, _, _, err := compressWithMaxEdge(manualBytes, 420)
+	defaultSpec := DefaultCoverPreset()
+	manualThumbnail, _, _, err := encodeCoverJPEG(manualBytes, defaultSpec.MaxEdge, defaultSpec.Quality)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -932,7 +934,7 @@ VALUES(?,42,'bangumi',CURRENT_TIMESTAMP)`, first.SeriesID); err != nil {
 	if err != nil || !found || data.MediaType != "image/jpeg" || calls.Load() != 1 {
 		t.Fatalf("warmed cover found=%v media=%q calls=%d err=%v", found, data.MediaType, calls.Load(), err)
 	}
-	if _, err := os.Stat(filepath.Join(service.bgmDir, "bgm_42.jpg")); err != nil {
+	if _, err := os.Stat(filepath.Join(service.bgmOrigDir, "bgm_42.common.png")); err != nil {
 		t.Fatal(err)
 	}
 }

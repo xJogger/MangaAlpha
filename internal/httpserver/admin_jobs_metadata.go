@@ -108,12 +108,12 @@ func (s *Server) startCoverJob(w http.ResponseWriter, r *http.Request) {
 		Limit          int    `json:"limit"`
 		MissingUnbound bool   `json:"missingUnbound"`
 		IncludeMatched bool   `json:"includeMatched"`
+		Force          bool   `json:"force"`
 	}
 	if !decodeJSON(w, r, &request) {
 		return
 	}
-	request.LibraryID = strings.TrimSpace(request.LibraryID)
-	if request.LibraryID == "" {
+	if request.LibraryID = strings.TrimSpace(request.LibraryID); request.LibraryID == "" {
 		writeError(w, 400, "INVALID_LIBRARY", "libraryId is required")
 		return
 	}
@@ -127,19 +127,18 @@ func (s *Server) startCoverJob(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
+	if s.covers == nil {
+		writeError(w, http.StatusServiceUnavailable, "COVER_JOBS_UNAVAILABLE", "Cover job manager is not configured.")
+		return
+	}
 	run, err := s.covers.StartWithOptions(ctx, internalLibID, thumbnail.BatchOptions{
-		All:            request.All,
-		Limit:          request.Limit,
-		MissingUnbound: request.MissingUnbound,
-		IncludeMatched: request.IncludeMatched,
+		All: request.All, Limit: request.Limit, MissingUnbound: request.MissingUnbound, IncludeMatched: request.IncludeMatched, Force: request.Force,
 	})
 	if err != nil {
-		status := http.StatusConflict
-		code := "COVER_JOB_START_FAILED"
+		status, code := http.StatusConflict, "COVER_JOB_START_FAILED"
 		if errors.Is(err, sql.ErrNoRows) {
 			status, code = http.StatusNotFound, "NOT_FOUND"
-		} else if !errors.Is(err, thumbnail.ErrBatchAlreadyQueued) &&
-			strings.Contains(err.Error(), "limit") {
+		} else if !errors.Is(err, thumbnail.ErrBatchAlreadyQueued) && strings.Contains(err.Error(), "limit") {
 			status, code = http.StatusBadRequest, "INVALID_LIMIT"
 		}
 		writeError(w, status, code, err.Error())

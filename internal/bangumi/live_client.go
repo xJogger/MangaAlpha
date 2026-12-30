@@ -587,7 +587,23 @@ func (c *LiveClient) subjectRelations(ctx context.Context, subjectID int64, allB
 }
 
 func (c *LiveClient) FetchCoverBytes(ctx context.Context, coverURL string, subjectID int64) ([]byte, error) {
+	tier := CoverTierFromContext(ctx)
 	target := strings.TrimSpace(coverURL)
+	candidates := make([]string, 0, 3)
+	appendCandidate := func(u string) {
+		u = strings.TrimSpace(u)
+		if u == "" || !IsAllowedBangumiCoverURL(u) {
+			return
+		}
+		for _, existing := range candidates {
+			if existing == u {
+				return
+			}
+		}
+		candidates = append(candidates, u)
+	}
+	imageCommon := CoverEndpointURLForBase(subjectID, c.baseURL, CoverTierCommon)
+	imageLarge := CoverEndpointURLForBase(subjectID, c.baseURL, CoverTierLarge)
 	if !showLiveNSFW(ctx) {
 		// A local NSFW lock can override the upstream flag. Verify public
 		// visibility anonymously before downloading an image for this scope.
@@ -598,21 +614,42 @@ func (c *LiveClient) FetchCoverBytes(ctx context.Context, coverURL string, subje
 		case err != nil:
 			return nil, err
 		}
-		target = item.Images.Common
-		if target == "" {
-			target = item.Images.Medium
+		if tier == CoverTierLarge {
+			appendCandidate(item.Images.Large)
 		}
+		appendCandidate(item.Images.Common)
+		appendCandidate(item.Images.Medium)
+	} else if IsAllowedBangumiCoverURL(target) {
+		primary, fallback := UpgradeCoverURLForTier(target, subjectID, tier)
+		appendCandidate(primary)
+		appendCandidate(fallback)
 	}
-	if !IsAllowedBangumiCoverURL(target) {
-		target = ""
+	if len(candidates) == 0 && subjectID > 0 {
+		if tier == CoverTierLarge {
+			appendCandidate(imageLarge)
+		}
+		appendCandidate(imageCommon)
 	}
-	imageEndpoint := strings.TrimRight(c.baseURL, "/") + fmt.Sprintf("/v0/subjects/%d/image?type=common", subjectID)
-	if target == "" && subjectID > 0 {
-		target = imageEndpoint
-	}
-	if target == "" {
+	if len(candidates) == 0 {
 		return nil, ErrCoverUnavailable
 	}
+	var lastErr error
+	for idx, candidate := range candidates {
+		sendBearer := candidate == imageCommon || candidate == imageLarge
+		data, err := c.fetchSingleCoverCandidate(ctx, candidate, sendBearer)
+		if err == nil {
+			return data, nil
+		}
+		lastErr = err
+		if idx+1 < len(candidates) && errors.Is(err, ErrCoverUnavailable) {
+			continue
+		}
+		return nil, err
+	}
+	return nil, lastErr
+}
+
+func (c *LiveClient) fetchSingleCoverCandidate(ctx context.Context, target string, sendBearer bool) ([]byte, error) {
 	waits := c.coverRetryWaits
 	if waits == nil {
 		waits = []time.Duration{250 * time.Millisecond, 600 * time.Millisecond}
@@ -635,7 +672,7 @@ func (c *LiveClient) FetchCoverBytes(ctx context.Context, coverURL string, subje
 		}
 		req.Header.Set("User-Agent", archiveUserAgent)
 		token := ""
-		if target == imageEndpoint {
+		if sendBearer {
 			token = c.bearer(ctx, req.URL)
 		}
 		resp, err := c.doRead(req, token, true)

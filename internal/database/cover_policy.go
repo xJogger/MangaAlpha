@@ -152,13 +152,35 @@ FROM libraries l WHERE l.id=?`, DefaultCoverPolicyKey, libraryID).Scan(&libPolic
 	return EffectiveCoverPolicy(libPolicy, globalDefault), nil
 }
 
+func bumpCatalogRevisionTx(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET catalog=catalog+1 WHERE id=1`)
+	return err
+}
+
+func (s *Store) setDefaultCoverPolicy(ctx context.Context, value, now string) error {
+	normalized := NormalizeDefaultCoverPolicy(value)
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		var rawPrev string
+		if err := tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=?`, DefaultCoverPolicyKey).Scan(&rawPrev); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		prevEffective := NormalizeDefaultCoverPolicy(rawPrev)
+		if err := upsertSetting(ctx, tx, DefaultCoverPolicyKey, normalized, now); err != nil {
+			return err
+		}
+		if normalized != prevEffective {
+			return bumpCatalogRevisionTx(ctx, tx)
+		}
+		return nil
+	})
+}
+
 // BumpCatalogRevision increments shelf_revision.catalog in a transaction so
 // shelf caches and client cover cache-busters immediately observe cover policy
 // or batch cover updates.
 func (s *Store) BumpCatalogRevision(ctx context.Context) error {
 	return s.WithTx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET catalog=catalog+1 WHERE id=1`)
-		return err
+		return bumpCatalogRevisionTx(ctx, tx)
 	})
 }
 

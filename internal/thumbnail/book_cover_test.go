@@ -62,7 +62,7 @@ func TestBookCoverPriorityAndSourceOverride(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertCover(second.ID, 33, 55)
-	if _, err := os.Stat(filepath.Join(dir, "bangumi", "bgm_42.jpg.public")); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, "bangumi", "originals", "bgm_42.common.png.public")); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.UpsertBookScrapedMetadata(ctx, second.ID, database.BookScrapedMetadata{
@@ -177,7 +177,12 @@ VALUES ('union-book','first','lib',1);
 		}
 	}
 	imported, bgmPNG, external := testPNG(t, 24, 27), testPNG(t, 33, 55), testPNG(t, 36, 49)
-	bgm, _, _, err := compressWithMaxEdge(bgmPNG, 420)
+	defaultSpec := DefaultCoverPreset()
+	bgm, _, _, err := encodeCoverJPEG(bgmPNG, defaultSpec.MaxEdge, defaultSpec.Quality)
+	if err != nil {
+		t.Fatal(err)
+	}
+	externalDerived, _, _, err := encodeCoverJPEG(external, defaultSpec.MaxEdge, defaultSpec.Quality)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +235,7 @@ VALUES ('union-book','first','lib',1);
 	}
 	assertEffective(allowed, "ext")
 	assertEffective(unionOnly, "placeholder")
-	derived, _, _, err := compressWithMaxEdge(imported, 420)
+	derived, _, _, err := encodeCoverJPEG(imported, defaultSpec.MaxEdge, defaultSpec.Quality)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +268,7 @@ VALUES ('union-book','first','lib',1);
 	if err := store.UpsertBookCoverCandidates(ctx, []database.BookCoverCandidate{memberCover}); err != nil {
 		t.Fatal(err)
 	}
-	assertCover(allowed, external)
+	assertCover(allowed, externalDerived)
 	if _, err := store.DB().ExecContext(ctx, `
 DELETE FROM book_cover_candidates WHERE book_id=? AND source_id=?`, member.ID, memberCover.SourceID); err != nil {
 		t.Fatal(err)
@@ -273,20 +278,25 @@ DELETE FROM book_cover_candidates WHERE book_id=? AND source_id=?`, member.ID, m
 	}); err != nil {
 		t.Fatal(err)
 	}
-	assertCover(allowed, external)
+	assertCover(allowed, externalDerived)
 	assertCover(unionOnly, bgm)
-	customName, err := s.SaveBookCustomCover(ctx, "union-book", testPNG(t, 45, 60))
+	customRaw := testPNG(t, 45, 60)
+	customName, err := s.SaveBookCustomCover(ctx, "union-book", customRaw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	custom, err := os.ReadFile(filepath.Join(s.bookCoverDir, customName))
+	customOnDisk, err := os.ReadFile(filepath.Join(s.bookCoverDir, customName))
+	if err != nil || !bytes.Equal(customOnDisk, customRaw) {
+		t.Fatalf("custom cover master on disk mismatch: err=%v len=%d want=%d", err, len(customOnDisk), len(customRaw))
+	}
+	customDerived, _, _, err := encodeCoverJPEG(customRaw, defaultSpec.MaxEdge, defaultSpec.Quality)
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertCover(allowed, custom)
+	assertCover(allowed, customDerived)
 	assertEffective(allowed, "custom")
 	// Replicas contribute custom covers only to callers authorized for the layer.
-	if err := os.WriteFile(filepath.Join(s.bookCoverDir, "replica.jpg"), custom, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(s.bookCoverDir, "replica.jpg"), customDerived, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.SetBookCustomCover(ctx, member.ID, "replica.jpg", ""); err != nil {
@@ -295,7 +305,7 @@ DELETE FROM book_cover_candidates WHERE book_id=? AND source_id=?`, member.ID, m
 	if err := s.DeleteBookCustomCover(ctx, "union-book"); err != nil {
 		t.Fatal(err)
 	}
-	assertCover(allowed, custom)
+	assertCover(allowed, customDerived)
 	assertEffective(allowed, "custom")
 	assertEffective(unionOnly, "bangumi")
 }
@@ -334,7 +344,7 @@ func TestReadingSecondVolumeCachesThumbnailBelowCustom(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	cover, ok, err := s.readBookThumbnail(ctx, second)
-	if err != nil || !ok || cover.Width != 225 || cover.Height != 300 {
+	if err != nil || !ok || cover.Width != 450 || cover.Height != 600 {
 		t.Fatalf("thumbnail cover=%dx%d found=%v err=%v", cover.Width, cover.Height, ok, err)
 	}
 	var version string

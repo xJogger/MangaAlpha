@@ -348,6 +348,7 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	settings[database.LowBandwidthPolicyKey] = database.NormalizeLowBandwidthPolicy(settings[database.LowBandwidthPolicyKey])
 	settings[database.DefaultCoverPolicyKey] = database.NormalizeDefaultCoverPolicy(settings[database.DefaultCoverPolicyKey])
+	settings[database.CoverSizePresetKey] = database.NormalizeCoverSizePreset(settings[database.CoverSizePresetKey])
 	settings[database.EinkServerOffloadEnabledKey] = strconv.FormatBool(database.NormalizeEinkServerOffloadEnabled(settings[database.EinkServerOffloadEnabledKey]))
 	settings[database.AllowDownstreamMountKey] = strconv.FormatBool(database.NormalizeAllowDownstreamMount(settings[database.AllowDownstreamMountKey]))
 	for key, fallback := range koboSettingDefaults {
@@ -606,6 +607,14 @@ func validateDefaultCoverPolicy(v any) (string, string) {
 	return database.NormalizeDefaultCoverPolicy(s), ""
 }
 
+func validateCoverSizePreset(v any) (string, string) {
+	s, ok := v.(string)
+	if !ok || !database.IsValidCoverSizePreset(s) {
+		return "", "cover_size_preset must be compact, hd, or uhd"
+	}
+	return database.NormalizeCoverSizePreset(s), ""
+}
+
 func makeStrictBoolValidator(key string) settingValidator {
 	return func(v any) (string, string) {
 		b, ok := parseStrictBoolSettingValue(v)
@@ -632,6 +641,7 @@ var explicitSettingValidators = map[string]settingValidator{
 	"volume_index_prefetch_remaining_pages": validatePrefetchRemainingPages,
 	database.LowBandwidthPolicyKey:          validateLowBandwidthPolicy,
 	database.DefaultCoverPolicyKey:          validateDefaultCoverPolicy,
+	database.CoverSizePresetKey:             validateCoverSizePreset,
 	database.EinkServerOffloadEnabledKey:    makeStrictBoolValidator(database.EinkServerOffloadEnabledKey),
 	database.AllowDownstreamMountKey:        makeStrictBoolValidator(database.AllowDownstreamMountKey),
 	"show_nsfw":                             makeBoolValidator("show_nsfw"),
@@ -739,11 +749,31 @@ func (s *Server) applySettingsUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	s.koboSettingsMu.Lock()
 	defer s.koboSettingsMu.Unlock()
+	var (
+		coverPresetEpoch   uint64
+		coverPresetUpdated bool
+	)
 	for key, value := range request {
+		if key == database.CoverSizePresetKey {
+			changed, newEpoch, err := s.store.SetCoverSizePreset(r.Context(), value)
+			if err != nil {
+				s.writeDBError(w, r, err)
+				return
+			}
+			coverPresetEpoch = newEpoch
+			coverPresetUpdated = true
+			if changed {
+				s.InvalidateAdminCacheUsage()
+			}
+			continue
+		}
 		if err := s.store.SetSetting(r.Context(), key, value); err != nil {
 			s.writeDBError(w, r, err)
 			return
 		}
+	}
+	if coverPresetUpdated && s.thumbs != nil {
+		s.thumbs.ApplyCoverPreset(request[database.CoverSizePresetKey], coverPresetEpoch)
 	}
 	if !s.applyHotReloadSettings(w, r, request) {
 		return
@@ -852,18 +882,20 @@ func (s *Server) queryCacheStats(ctx context.Context) (map[string]any, error) {
 		Bytes: rollup.ThumbBytes,
 	}
 	bgmThumbStats, _ := s.thumbs.BangumiStats(ctx)
+	derivedThumbStats := s.thumbs.DerivedStats()
 	var koboCache any
 	if s.kobo != nil {
 		kStats := s.kobo.Cache.Stats()
 		koboCache = map[string]any{"count": kStats.FileCount, "sizeBytes": kStats.TotalBytes, "maxBytes": kStats.MaxBytes}
 	}
 	return map[string]any{
-		"entries":          stats,
-		"archiveIndexes":   rollup.ArchiveIndexes,
-		"zipIndexes":       rollup.ArchiveIndexes,
-		"seriesThumbnails": thumbnailStats,
-		"bangumiCovers":    bgmThumbStats,
-		"koboCache":        koboCache,
+		"entries":           stats,
+		"archiveIndexes":    rollup.ArchiveIndexes,
+		"zipIndexes":        rollup.ArchiveIndexes,
+		"seriesThumbnails":  thumbnailStats,
+		"derivedThumbnails": derivedThumbStats,
+		"bangumiCovers":     bgmThumbStats,
+		"koboCache":         koboCache,
 	}, nil
 }
 
@@ -927,6 +959,15 @@ func (s *Server) clearCache(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	if cacheType == "thumbnail_derived" {
+		defer s.InvalidateAdminCacheUsage()
+		if err := s.thumbs.ClearDerived(r.Context()); err != nil {
+			s.writeCacheClearError(w, r, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	if cacheType == "thumbnail" {
 		defer s.InvalidateAdminCacheUsage()
 		if err := s.thumbs.Clear(r.Context()); err != nil {
@@ -946,7 +987,7 @@ func (s *Server) clearCache(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if cacheType != cache.TypeRange && cacheType != cache.TypePage && cacheType != "all" {
-		writeError(w, 400, "INVALID_CACHE_TYPE", "Use range, page, archive, thumbnail, bangumi, or all.")
+		writeError(w, 400, "INVALID_CACHE_TYPE", "Use range, page, archive, thumbnail, thumbnail_derived, bangumi, or all.")
 		return
 	}
 	defer s.InvalidateAdminCacheUsage()

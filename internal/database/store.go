@@ -661,24 +661,12 @@ func (s *Store) GetSetting(ctx context.Context, key string) (string, error) {
 
 func (s *Store) SetSetting(ctx context.Context, key, value string) error {
 	now := nowText()
-	if key == DefaultCoverPolicyKey {
-		normalized := NormalizeDefaultCoverPolicy(value)
-		return s.WithTx(ctx, func(tx *sql.Tx) error {
-			var rawPrev string
-			if err := tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=?`, key).Scan(&rawPrev); err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return err
-			}
-			prevEffective := NormalizeDefaultCoverPolicy(rawPrev)
-			if err := upsertSetting(ctx, tx, key, normalized, now); err != nil {
-				return err
-			}
-			if normalized != prevEffective {
-				if _, err := tx.ExecContext(ctx, `UPDATE shelf_revision SET catalog=catalog+1 WHERE id=1`); err != nil {
-					return err
-				}
-			}
-			return nil
-		})
+	switch key {
+	case DefaultCoverPolicyKey:
+		return s.setDefaultCoverPolicy(ctx, value, now)
+	case CoverSizePresetKey:
+		_, _, err := s.SetCoverSizePreset(ctx, value)
+		return err
 	}
 	if key != "show_nsfw" {
 		return upsertSetting(ctx, s.db, key, value, now)

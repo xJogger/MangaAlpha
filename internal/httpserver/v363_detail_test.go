@@ -219,9 +219,14 @@ INSERT INTO series_metadata(series_id,updated_at) VALUES('series','2026-01-01T00
 	}
 
 	cover := request("reader", seriesPath, "", http.StatusOK)
-	derived, err := os.ReadFile(filepath.Join(root, ".thumbs", ref+".jpg"))
+	derivedDir := filepath.Join(f.dir, "derived", "e0", "imported")
+	derivedEntries, err := os.ReadDir(derivedDir)
+	if err != nil || len(derivedEntries) != 1 {
+		t.Fatalf("expected 1 derived imported cover in %s, got entries=%d err=%v", derivedDir, len(derivedEntries), err)
+	}
+	derived, err := os.ReadFile(filepath.Join(derivedDir, derivedEntries[0].Name()))
 	cfg, kind, decodeErr := image.DecodeConfig(bytes.NewReader(cover.Body.Bytes()))
-	if err != nil || decodeErr != nil || kind != "jpeg" || cfg.Width != 420 || cfg.Height > 420 ||
+	if err != nil || decodeErr != nil || kind != "jpeg" || cfg.Width != 600 || cfg.Height > 600 ||
 		!bytes.Equal(derived, cover.Body.Bytes()) || len(derived) >= raw.Len() {
 		t.Fatalf("imported thumbnail = %s %dx%d, cache error %v, decode error %v", kind, cfg.Width, cfg.Height, err, decodeErr)
 	}

@@ -419,7 +419,12 @@ func (s bookCoverResolver) fetchBookUserCover(ctx context.Context, book database
 			raw, err := os.ReadFile(path)
 			s.bookCoverMu.RUnlock()
 			if err == nil && len(raw) > 0 {
-				return bookCoverHit{Data: Data{Bytes: raw, MediaType: "image/jpeg"}, source: "custom"}
+				if s.cacheOnly {
+					return bookCoverHit{Data: Data{Bytes: raw, MediaType: detectImageMediaType(raw)}, source: "custom"}
+				}
+				if derived, dErr := s.deriveCover(ctx, "custom", hashDerivedKeyWithBytes("custom:"+m.CustomCoverPath, raw), raw); dErr == nil && len(derived.Bytes) > 0 {
+					return bookCoverHit{Data: derived, source: "custom"}
+				}
 			}
 		}
 		entryID, coverURL = book.ID, m.CustomCoverURL
@@ -437,8 +442,13 @@ SELECT ext_entry_id FROM series_metadata WHERE series_id=? AND ext_source_id=?`,
 
 func (s bookCoverResolver) fetchExternalBookCover(ctx context.Context, sourceID, entryID, parentEntryID, coverURL string) bookCoverHit {
 	if s.external != nil && coverURL != "" {
-		if raw, mediaType, err := s.external(ctx, sourceID, entryID, parentEntryID, coverURL); err == nil {
-			return bookCoverHit{Data: Data{Bytes: raw, MediaType: mediaType}, source: "ext", sourceID: sourceID}
+		if raw, mediaType, err := s.external(ctx, sourceID, entryID, parentEntryID, coverURL); err == nil && len(raw) > 0 {
+			if s.cacheOnly {
+				return bookCoverHit{Data: Data{Bytes: raw, MediaType: mediaType}, source: "ext", sourceID: sourceID}
+			}
+			if derived, dErr := s.deriveCover(ctx, "extmeta", hashDerivedKeyWithBytes("extbook:"+sourceID+":"+entryID, raw), raw); dErr == nil && len(derived.Bytes) > 0 {
+				return bookCoverHit{Data: derived, source: "ext", sourceID: sourceID}
+			}
 		}
 	}
 	return bookCoverHit{}
@@ -449,7 +459,9 @@ func (s bookCoverResolver) loadBangumi(ctx context.Context, meta database.BookMe
 	if s.cacheOnly {
 		showNSFW := s.store.ShowNSFW(ctx)
 		if !meta.BgmIsNSFW || showNSFW {
-			data = Data{Bytes: s.readBangumiCover(s.bookBangumiPath(meta.BgmSubjectID), !showNSFW || !meta.BgmIsNSFW), MediaType: "image/jpeg"}
+			if s.hasCachedBangumiCover(meta.BgmSubjectID, !showNSFW || !meta.BgmIsNSFW) {
+				data = Data{Bytes: []byte{1}, MediaType: "image/jpeg"}
+			}
 		}
 	} else {
 		data, _ = s.getBookBangumiCover(ctx, meta)
@@ -628,7 +640,7 @@ func (s *Service) CacheBookBangumiCover(ctx context.Context, bookID string, meta
 	if meta.BgmSubjectID <= 0 || (meta.BgmIsNSFW && !s.store.ShowNSFW(ctx)) {
 		return Data{}, false, nil
 	}
-	cached := len(s.readBangumiCover(s.bookBangumiPath(meta.BgmSubjectID), !s.store.ShowNSFW(ctx) || !meta.BgmIsNSFW)) > 0
+	cached := s.hasCachedBangumiCover(meta.BgmSubjectID, !s.store.ShowNSFW(ctx) || !meta.BgmIsNSFW)
 	data, err := s.getBookBangumiCover(ctx, meta)
 	return data, !cached && len(data.Bytes) > 0, err
 }
@@ -664,8 +676,7 @@ func (s *Service) getBookBangumiCover(ctx context.Context, meta database.BookMet
 	if meta.BgmIsNSFW && !s.store.ShowNSFW(ctx) {
 		return Data{}, nil
 	}
-	return s.fetchBangumiCover(ctx, meta.BgmSubjectID, meta.BgmCoverURL,
-		s.bookBangumiPath(meta.BgmSubjectID), meta.BgmIsNSFW, !meta.BgmIsNSFW)
+	return s.fetchCanonicalBangumiCover(ctx, meta.BgmSubjectID, meta.BgmCoverURL, meta.BgmIsNSFW, !meta.BgmIsNSFW)
 }
 
 func (s *Service) bookBangumiPath(subjectID int64) string {
@@ -803,11 +814,9 @@ func (s *Service) HasBookThumbnail(ctx context.Context, book database.Book) (boo
 		s.bookThumbnailMu.RLock()
 		item, ok, err := s.bookThumbnail(ctx, candidate.book)
 		if ok {
-			_, err = os.Stat(filepath.Join(s.bookThumbnailDir, filepath.Base(item.Path)))
-			ok = err == nil
-			if errors.Is(err, fs.ErrNotExist) {
-				err = nil
-			}
+			_, _, exists, sErr := s.findBookThumbOnDisk(item.Path)
+			ok = exists
+			err = sErr
 		}
 		s.bookThumbnailMu.RUnlock()
 		if err != nil || ok {
@@ -830,16 +839,39 @@ SELECT path,media_type,width,height FROM book_thumbnails WHERE book_id=? AND sou
 
 func (s *Service) readBookThumbnail(ctx context.Context, book database.Book) (Data, bool, error) {
 	s.bookThumbnailMu.RLock()
-	defer s.bookThumbnailMu.RUnlock()
 	item, ok, err := s.bookThumbnail(ctx, book)
 	if !ok || err != nil {
+		s.bookThumbnailMu.RUnlock()
 		return Data{}, false, err
 	}
-	raw, err := os.ReadFile(filepath.Join(s.bookThumbnailDir, filepath.Base(item.Path)))
-	if err != nil {
+	diskPath, isOriginal, exists, statErr := s.findBookThumbOnDisk(item.Path)
+	if statErr != nil || !exists {
+		s.bookThumbnailMu.RUnlock()
 		return Data{}, false, nil
 	}
-	return Data{Bytes: raw, MediaType: item.MediaType, Width: item.Width, Height: item.Height}, len(raw) > 0, nil
+	if !isOriginal {
+		raw, rErr := os.ReadFile(diskPath)
+		s.bookThumbnailMu.RUnlock()
+		if rErr != nil {
+			return Data{}, false, nil
+		}
+		return Data{Bytes: raw, MediaType: item.MediaType, Width: item.Width, Height: item.Height}, len(raw) > 0, nil
+	}
+	derivedKey := hashDerivedKey(book.ID, archive.BookVersion(book), item.Path)
+	if derived, hit := s.getDerivedCachedOnly("books", derivedKey); hit {
+		s.bookThumbnailMu.RUnlock()
+		return derived, true, nil
+	}
+	masterBytes, rErr := os.ReadFile(diskPath)
+	s.bookThumbnailMu.RUnlock()
+	if rErr != nil || len(masterBytes) == 0 {
+		return Data{}, false, nil
+	}
+	derived, dErr := s.deriveCover(ctx, "books", derivedKey, masterBytes)
+	if dErr != nil {
+		return Data{}, false, nil
+	}
+	return derived, len(derived.Bytes) > 0, nil
 }
 
 // GenerateBookThumbnail caches the first page already read by a reader or maintenance job.
@@ -885,40 +917,66 @@ func (s *Service) GenerateBookThumbnailWithOptions(ctx context.Context, book dat
 	if item, ok, err := s.bookThumbnail(ctx, book); err != nil {
 		return err
 	} else if ok && !force {
-		if _, err := os.Stat(filepath.Join(s.bookThumbnailDir, filepath.Base(item.Path))); err == nil {
+		if _, _, exists, sErr := s.findBookThumbOnDisk(item.Path); sErr == nil && exists {
 			return nil
 		}
 	}
-	jpeg, width, height, err := compress(page)
+	master, mediaType, ext, width, height, err := prepareLocalArchiveMaster(page)
 	if err != nil {
 		return err
 	}
-	name := fileName(book.ID + "\x00" + version)
-	target := filepath.Join(s.bookThumbnailDir, name)
-	var previous string
-	if err := s.store.DB().QueryRowContext(ctx, `SELECT path FROM book_thumbnails WHERE book_id=?`, book.ID).
-		Scan(&previous); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	name := masterFileName(book.ID+"\x00"+version, ext)
+	target := s.origBookPath(name)
+	derivedKey := hashDerivedKey(book.ID, version, name)
+	var previous, prevVersion string
+	if err := s.store.DB().QueryRowContext(ctx, `SELECT path,source_version FROM book_thumbnails WHERE book_id=?`, book.ID).
+		Scan(&previous, &prevVersion); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := writeAtomic(target, jpeg); err != nil {
+	if force {
+		if previous != "" {
+			_ = os.Remove(s.origBookPath(previous))
+			if s.bookThumbnailDir != "" {
+				_ = os.Remove(filepath.Join(s.bookThumbnailDir, filepath.Base(previous)))
+			}
+			s.removeDerivedFile("books", hashDerivedKey(book.ID, prevVersion, previous))
+		}
+		_ = os.Remove(target)
+		if s.bookThumbnailDir != "" {
+			_ = os.Remove(filepath.Join(s.bookThumbnailDir, filepath.Base(name)))
+		}
+		s.removeDerivedFile("books", derivedKey)
+	}
+	if err := writeAtomic(target, master); err != nil {
 		return err
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	_, err = s.store.DB().ExecContext(ctx, `
 INSERT INTO book_thumbnails(book_id,source_version,path,media_type,width,height,size,generation_duration_ns,created_at,updated_at)
-VALUES(?,?,?,'image/jpeg',?,?,?,?,?,?)
+VALUES(?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(book_id) DO UPDATE SET source_version=excluded.source_version,path=excluded.path,
 media_type=excluded.media_type,width=excluded.width,height=excluded.height,size=excluded.size,
 generation_duration_ns=excluded.generation_duration_ns,updated_at=excluded.updated_at`,
-		book.ID, version, name, width, height, len(jpeg), time.Since(started).Nanoseconds(), now, now)
+		book.ID, version, name, mediaType, width, height, len(master), time.Since(started).Nanoseconds(), now, now)
 	if err != nil && previous != name {
 		_ = os.Remove(target)
+		return err
 	}
-	if err == nil && previous != "" && previous != name {
-		_ = os.Remove(filepath.Join(s.bookThumbnailDir, filepath.Base(previous)))
+	if err == nil {
+		if previous != "" && previous != name {
+			_ = os.Remove(s.origBookPath(previous))
+			if s.bookThumbnailDir != "" {
+				_ = os.Remove(filepath.Join(s.bookThumbnailDir, filepath.Base(previous)))
+			}
+			s.removeDerivedFile("books", hashDerivedKey(book.ID, prevVersion, previous))
+		}
+		if s.bookThumbnailDir != "" {
+			_ = os.Remove(filepath.Join(s.bookThumbnailDir, filepath.Base(name)))
+		}
+		s.warmDerivedFromBytes(ctx, "books", derivedKey, master)
 	}
 	return err
 }
@@ -934,19 +992,20 @@ func (s *Service) SaveBookCustomCover(ctx context.Context, bookID string, raw []
 	if len(raw) > maxCustomBookCoverSize {
 		return "", errors.New("book cover exceeds 10 MiB")
 	}
-	jpeg, _, _, err := compressWithMaxEdge(raw, 420)
+	_, ext, _, _, err := validateRawCoverOriginal(raw)
 	if err != nil {
 		return "", err
 	}
-	name := bookCustomCoverName(book.ID)
+	name := bookCustomCoverNameForExt(book.ID, ext)
 	target := filepath.Join(s.bookCoverDir, name)
 	s.bookCoverMu.Lock()
 	defer s.bookCoverMu.Unlock()
+	prevMeta, _, _ := s.store.BookMetadataByID(ctx, book.ID)
 	previous, readErr := os.ReadFile(target)
 	if readErr != nil && !errors.Is(readErr, fs.ErrNotExist) {
 		return "", readErr
 	}
-	if err := writeAtomic(target, jpeg); err != nil {
+	if err := writeAtomic(target, raw); err != nil {
 		return "", err
 	}
 	if err := s.store.SetBookCustomCover(ctx, book.ID, name, ""); err != nil {
@@ -954,6 +1013,12 @@ func (s *Service) SaveBookCustomCover(ctx context.Context, bookID string, raw []
 			return "", errors.Join(err, writeAtomic(target, previous))
 		}
 		return "", errors.Join(err, os.Remove(target))
+	}
+	if prevMeta.CustomCoverPath != "" && prevMeta.CustomCoverPath != name &&
+		filepath.IsLocal(prevMeta.CustomCoverPath) && filepath.Base(prevMeta.CustomCoverPath) == prevMeta.CustomCoverPath {
+		if retained, rErr := s.store.IsBookCustomCoverRefRetained(ctx, prevMeta.CustomCoverPath); rErr == nil && !retained {
+			_ = os.Remove(filepath.Join(s.bookCoverDir, prevMeta.CustomCoverPath))
+		}
 	}
 	return name, nil
 }
@@ -1017,8 +1082,15 @@ func (s *Service) RemoveUnusedBookCustomCovers(ctx context.Context, names []stri
 }
 
 func bookCustomCoverName(id string) string {
-	if filepath.IsLocal(id) && filepath.Base(id) == id && !strings.ContainsAny(id, `/\:`) {
-		return id + ".jpg"
+	return bookCustomCoverNameForExt(id, ".jpg")
+}
+
+func bookCustomCoverNameForExt(id, ext string) string {
+	if !strings.HasPrefix(ext, ".") {
+		ext = "." + ext
 	}
-	return fileName(id)
+	if filepath.IsLocal(id) && filepath.Base(id) == id && !strings.ContainsAny(id, `/\:`) {
+		return id + ext
+	}
+	return masterFileName(id, ext)
 }

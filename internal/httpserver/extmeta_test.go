@@ -362,14 +362,16 @@ VALUES('first','work','catalog','first.cbz','fixture','first.cbz',?,'',1,?,?,'sc
 	if got := coverCalls.Load(); got != 0 {
 		t.Fatalf("out-of-scope thumbnail attempted external fetch: %d", got)
 	}
-	for i, cover := range []*httptest.ResponseRecorder{
-		admin("GET", sourcePath+"/entries/101/cover", nil, http.StatusOK),
-		call("GET", thumbnailPath, readerKey, nil, http.StatusOK),
-	} {
-		wantCache := []string{"private, no-store", "private, no-cache"}[i]
-		if cover.Header().Get("Cache-Control") != wantCache || !bytes.Equal(png, cover.Body.Bytes()) {
-			t.Fatalf("external cover response: %v", cover.Header())
-		}
+	entryCover := admin("GET", sourcePath+"/entries/101/cover", nil, http.StatusOK)
+	if entryCover.Header().Get("Cache-Control") != "private, no-store" || !bytes.Equal(png, entryCover.Body.Bytes()) {
+		t.Fatalf("entry cover response: %v", entryCover.Header())
+	}
+	seriesThumb := call("GET", thumbnailPath, readerKey, nil, http.StatusOK)
+	if seriesThumb.Header().Get("Cache-Control") != "private, no-cache" || seriesThumb.Header().Get("Content-Type") != "image/jpeg" {
+		t.Fatalf("external series thumbnail headers: %v", seriesThumb.Header())
+	}
+	if cfg, fmtName, dErr := image.DecodeConfig(bytes.NewReader(seriesThumb.Body.Bytes())); dErr != nil || fmtName != "jpeg" || cfg.Width != 400 || cfg.Height != 600 {
+		t.Fatalf("external series thumbnail decode: fmt=%q %dx%d err=%v", fmtName, cfg.Width, cfg.Height, dErr)
 	}
 	if got := coverCalls.Load(); got != 1 {
 		t.Fatalf("external cover cache missed: %d requests", got)

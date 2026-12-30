@@ -588,9 +588,7 @@ func sampleRealSeriesThumbnails(
 			skips["duplicate_file"]++
 			continue
 		}
-		srcPath := filepath.Join(srcDataDir, filepath.FromSlash(seriesThumbsRelDir), base)
-		dstPath := filepath.Join(dstDataDir, filepath.FromSlash(seriesThumbsRelDir), base)
-		copiedBytes, copiedHash, skipReason, err := copyRegularFileBounded(srcPath, dstPath, maxSampledThumbFileSize)
+		relPath, copiedBytes, copiedHash, skipReason, err := copySampledThumbPreferOriginals(srcDataDir, dstDataDir, seriesOrigThumbsRelDir, seriesThumbsRelDir, base, maxSampledThumbFileSize)
 		if err != nil {
 			skips[skipReason]++
 			continue
@@ -602,7 +600,7 @@ func sampleRealSeriesThumbnails(
 			InternalID:     c.seriesID,
 			CID:            c.seriesCID,
 			Name:           c.seriesName,
-			RelPath:        seriesThumbsRelDir + "/" + base,
+			RelPath:        relPath,
 			Bytes:          copiedBytes,
 			ExpectedSHA256: copiedHash,
 			IsSentinel:     false,
@@ -649,9 +647,7 @@ func sampleRealBookThumbnails(
 			skips["duplicate_file"]++
 			continue
 		}
-		srcPath := filepath.Join(srcDataDir, filepath.FromSlash(bookThumbsRelDir), base)
-		dstPath := filepath.Join(dstDataDir, filepath.FromSlash(bookThumbsRelDir), base)
-		copiedBytes, copiedHash, skipReason, err := copyRegularFileBounded(srcPath, dstPath, maxSampledThumbFileSize)
+		relPath, copiedBytes, copiedHash, skipReason, err := copySampledThumbPreferOriginals(srcDataDir, dstDataDir, bookOrigThumbsRelDir, bookThumbsRelDir, base, maxSampledThumbFileSize)
 		if err != nil {
 			skips[skipReason]++
 			continue
@@ -663,7 +659,7 @@ func sampleRealBookThumbnails(
 			InternalID:     c.bookID,
 			FileID:         c.book.fileID,
 			Name:           c.book.name,
-			RelPath:        bookThumbsRelDir + "/" + base,
+			RelPath:        relPath,
 			Bytes:          copiedBytes,
 			ExpectedSHA256: copiedHash,
 			IsSentinel:     false,
@@ -673,23 +669,7 @@ func sampleRealBookThumbnails(
 }
 
 func findThumbInSrcDir(thumbsSrcDir, kind, base, entityID string) (srcPath string, stemMatched bool) {
-	var subdirs []string
-	if kind == "series" {
-		subdirs = []string{
-			filepath.FromSlash(seriesThumbsRelDir),
-			"series",
-			"thumbnails",
-			"",
-		}
-	} else {
-		subdirs = []string{
-			filepath.FromSlash(bookThumbsRelDir),
-			filepath.FromSlash("thumbnails/book-thumbnails"),
-			filepath.FromSlash("thumbnails/books"),
-			"thumbnails",
-			"",
-		}
-	}
+	subdirs := thumbSubdirsForKind(kind)
 	// First check exact filename from DB record.
 	if isSafeSingleFilename(base) {
 		for _, sub := range subdirs {
@@ -792,7 +772,8 @@ func sampleOrMaterializeRealThumbnails(
 		}
 		if seriesCopied < maxSampledThumbCount {
 			if srcPath, stemMatched := findThumbInSrcDir(thumbsSrcDir, "series", base, c.seriesID); srcPath != "" {
-				dstPath := filepath.Join(dstDataDir, filepath.FromSlash(seriesThumbsRelDir), base)
+				dstRelDir := destRelDirForMatchedThumb("series", srcPath)
+				dstPath := filepath.Join(dstDataDir, filepath.FromSlash(dstRelDir), base)
 				copiedBytes, copiedHash, skipReason, cErr := copyRegularFileBounded(srcPath, dstPath, maxSampledThumbFileSize)
 				if cErr == nil {
 					seenSeries[c.seriesID] = struct{}{}
@@ -810,7 +791,7 @@ func sampleOrMaterializeRealThumbnails(
 						InternalID:     c.seriesID,
 						CID:            c.seriesCID,
 						Name:           c.seriesName,
-						RelPath:        seriesThumbsRelDir + "/" + base,
+						RelPath:        dstRelDir + "/" + base,
 						Bytes:          copiedBytes,
 						ExpectedSHA256: copiedHash,
 						IsSentinel:     false,
@@ -848,7 +829,8 @@ func sampleOrMaterializeRealThumbnails(
 		}
 		if bookCopied < maxSampledThumbCount {
 			if srcPath, stemMatched := findThumbInSrcDir(thumbsSrcDir, "book", base, c.bookID); srcPath != "" {
-				dstPath := filepath.Join(dstDataDir, filepath.FromSlash(bookThumbsRelDir), base)
+				dstRelDir := destRelDirForMatchedThumb("book", srcPath)
+				dstPath := filepath.Join(dstDataDir, filepath.FromSlash(dstRelDir), base)
 				copiedBytes, copiedHash, skipReason, cErr := copyRegularFileBounded(srcPath, dstPath, maxSampledThumbFileSize)
 				if cErr == nil {
 					seenBooks[c.bookID] = struct{}{}
@@ -866,7 +848,7 @@ func sampleOrMaterializeRealThumbnails(
 						InternalID:     c.bookID,
 						FileID:         c.book.fileID,
 						Name:           c.book.name,
-						RelPath:        bookThumbsRelDir + "/" + base,
+						RelPath:        dstRelDir + "/" + base,
 						Bytes:          copiedBytes,
 						ExpectedSHA256: copiedHash,
 						IsSentinel:     false,
@@ -1757,9 +1739,8 @@ func discoverUpgradedThumbnailProbes(
 			if !isSafeSingleFilename(base) {
 				continue
 			}
-			diskPath := filepath.Join(dataDir, filepath.FromSlash(seriesThumbsRelDir), base)
-			info, sErr := statRegularFile(diskPath)
-			if sErr != nil || info.Size() <= 0 {
+			relPath, info, ok := locateThumbPreferOriginals(dataDir, seriesOrigThumbsRelDir, seriesThumbsRelDir, base)
+			if !ok {
 				continue
 			}
 			items = append(items, sampledThumbnailInfo{
@@ -1767,7 +1748,7 @@ func discoverUpgradedThumbnailProbes(
 				InternalID: c.seriesID,
 				CID:        c.seriesCID,
 				Name:       c.seriesName,
-				RelPath:    seriesThumbsRelDir + "/" + base,
+				RelPath:    relPath,
 				Bytes:      info.Size(),
 				IsSentinel: false,
 			})
@@ -1788,9 +1769,8 @@ func discoverUpgradedThumbnailProbes(
 			if !isSafeSingleFilename(base) {
 				continue
 			}
-			diskPath := filepath.Join(dataDir, filepath.FromSlash(bookThumbsRelDir), base)
-			info, sErr := statRegularFile(diskPath)
-			if sErr != nil || info.Size() <= 0 {
+			relPath, info, ok := locateThumbPreferOriginals(dataDir, bookOrigThumbsRelDir, bookThumbsRelDir, base)
+			if !ok {
 				continue
 			}
 			items = append(items, sampledThumbnailInfo{
@@ -1798,7 +1778,7 @@ func discoverUpgradedThumbnailProbes(
 				InternalID: c.bookID,
 				FileID:     c.book.fileID,
 				Name:       c.book.name,
-				RelPath:    bookThumbsRelDir + "/" + base,
+				RelPath:    relPath,
 				Bytes:      info.Size(),
 				IsSentinel: false,
 			})

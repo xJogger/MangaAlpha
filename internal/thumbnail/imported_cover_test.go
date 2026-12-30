@@ -19,6 +19,7 @@ import (
 
 func TestLargeImportedJPEGUsesDiskDerivative(t *testing.T) {
 	service := newImportedCoverTestService(t)
+	defer service.Close()
 	ref, raw := writeImportedJPEG(t, service, 800)
 	original, _ := importedcover.Path(service.importedCoversDir, ref)
 	var group sync.WaitGroup
@@ -27,7 +28,8 @@ func TestLargeImportedJPEGUsesDiskDerivative(t *testing.T) {
 		group.Go(func() { results[i] = service.importedCover(t.Context(), ref) })
 	}
 	group.Wait()
-	path, _ := importedcover.ThumbnailPath(service.importedCoversDir, ref)
+	_, _, dirName := service.activeDerivedTarget()
+	path := service.derivedFilePath(dirName, "imported", hashDerivedKey("imported", ref))
 	cached, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -38,7 +40,7 @@ func TestLargeImportedJPEGUsesDiskDerivative(t *testing.T) {
 		}
 	}
 	cfg, err := jpeg.DecodeConfig(bytes.NewReader(cached))
-	if err != nil || cfg.Width != 210 || cfg.Height != 420 || len(cached) >= len(raw) {
+	if err != nil || cfg.Width != 300 || cfg.Height != 600 || len(cached) >= len(raw) {
 		t.Fatalf("derivative is %dx%d, %d bytes; original is %d bytes, decode error %v",
 			cfg.Width, cfg.Height, len(cached), len(raw), err)
 	}
@@ -92,7 +94,8 @@ func writeImportedJPEG(t *testing.T, service *Service, width int) (string, []byt
 
 func TestColdImportedCoversRespectGenerationLimitAndCancellation(t *testing.T) {
 	service := newImportedCoverTestService(t)
-	slots := cap(service.importedSem)
+	defer service.Close()
+	slots := cap(service.derivedSem)
 	if slots < 2 || slots > 4 {
 		t.Fatalf("unexpected cold generation limit: %d", slots)
 	}
@@ -101,13 +104,19 @@ func TestColdImportedCoversRespectGenerationLimitAndCancellation(t *testing.T) {
 		refs[i], _ = writeImportedJPEG(t, service, 800+i)
 	}
 	for range slots {
-		service.importedSem <- struct{}{}
+		service.derivedSem <- struct{}{}
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
-	path, _ := importedcover.ThumbnailPath(service.importedCoversDir, refs[0])
-	if data, err := service.generateImportedCover(ctx, refs[0], path); len(data.Bytes) != 0 || err != context.DeadlineExceeded {
-		t.Fatal("cold generation proceeded while all slots were occupied")
+	_, _, dirName := service.activeDerivedTarget()
+	key0 := hashDerivedKey("imported", refs[0])
+	path := service.derivedFilePath(dirName, "imported", key0)
+	raw0, _, err := importedcover.Read(service.importedCoversDir, refs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := service.deriveCover(ctx, "imported", key0, raw0); len(data.Bytes) != 0 || err != context.DeadlineExceeded {
+		t.Fatalf("cold generation proceeded while all slots were occupied: len=%d err=%v", len(data.Bytes), err)
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("canceled request left a derivative: %v", err)
@@ -119,11 +128,11 @@ func TestColdImportedCoversRespectGenerationLimitAndCancellation(t *testing.T) {
 		group.Go(func() { results[i] = service.importedCover(t.Context(), ref) })
 	}
 	for range slots {
-		<-service.importedSem
+		<-service.derivedSem
 	}
 	group.Wait()
 	for i, ref := range refs {
-		path, _ := importedcover.ThumbnailPath(service.importedCoversDir, ref)
+		path := service.derivedFilePath(dirName, "imported", hashDerivedKey("imported", ref))
 		cached, err := os.ReadFile(path)
 		if err != nil || results[i].MediaType != "image/jpeg" || !bytes.Equal(cached, results[i].Bytes) {
 			t.Fatalf("cover %d did not produce a disk derivative: %v", i, err)
