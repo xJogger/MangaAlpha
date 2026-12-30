@@ -82,7 +82,7 @@ class DownloadFileNameResolverTest {
                 mimeType = "image/jpeg",
             ),
         )
-        // Truncates stem to <= 80 characters without breaking extension.
+        // Truncates stem to <= 180 UTF-8 bytes on code-point boundaries without breaking extension.
         val longStem = "漫".repeat(120)
         val resolved = DownloadFileNameResolver.resolveFileName(
             contentDisposition = null,
@@ -91,7 +91,10 @@ class DownloadFileNameResolverTest {
             mimeType = "image/webp",
         )
         assertTrue(resolved.endsWith(".webp"))
-        assertEquals(80, resolved.removeSuffix(".webp").length)
+        val resolvedStem = resolved.removeSuffix(".webp")
+        assertTrue(resolvedStem.toByteArray(Charsets.UTF_8).size <= 180)
+        assertEquals(60, resolvedStem.length)
+        assertFalse(resolved.contains('\uFFFD'))
         assertFalse(resolved.contains('/'))
     }
 
@@ -171,5 +174,60 @@ class DownloadFileNameResolverTest {
         // Handles extensionless filenames cleanly.
         File(dir, "README").writeText("r1")
         assertEquals("README (1)", DownloadFileNameResolver.uniqueFile(dir, "README").name)
+    }
+
+    @Test
+    fun enforcesUtf8ByteLimitForCjkEmojiKepubAndCollision999AndUuidFallback() {
+        val longCjkName = "${"汉".repeat(100)}.kepub.epub"
+        val resolved = DownloadFileNameResolver.resolveFileName(
+            contentDisposition = null,
+            fallbackName = longCjkName,
+            urlPath = null,
+            mimeType = "application/epub+zip",
+        )
+        assertTrue(resolved.endsWith(".kepub.epub"))
+        val resolvedStem = resolved.removeSuffix(".kepub.epub")
+        assertTrue(
+            "Stem UTF-8 bytes must be <= 180, got ${resolvedStem.toByteArray(Charsets.UTF_8).size}",
+            resolvedStem.toByteArray(Charsets.UTF_8).size <= 180,
+        )
+        assertFalse("Must never produce replacement char U+FFFD", resolved.contains('\uFFFD'))
+        assertEquals(resolved, String(resolved.toByteArray(Charsets.UTF_8), Charsets.UTF_8))
+
+        // Verify worst-case (999) collision and UUID fallback stay well under ext4/f2fs 255-byte limit.
+        val dir = tempFolder.newFolder("utf8-collisions")
+        File(dir, resolved).createNewFile()
+        for (i in 1..998) {
+            File(dir, "$resolvedStem ($i).kepub.epub").createNewFile()
+        }
+        val collision999 = DownloadFileNameResolver.uniqueFile(dir, longCjkName)
+        assertEquals("$resolvedStem (999).kepub.epub", collision999.name)
+        val bytes999 = collision999.name.toByteArray(Charsets.UTF_8)
+        assertTrue("Collision (999) filename exceeded 255 UTF-8 bytes: ${bytes999.size}", bytes999.size <= 255)
+        assertFalse(collision999.name.contains('\uFFFD'))
+
+        // Fill slot 999 to trigger UUID fallback and verify <= 240 UTF-8 bytes.
+        collision999.createNewFile()
+        val uuidFallback = DownloadFileNameResolver.uniqueFile(dir, longCjkName)
+        assertTrue(uuidFallback.name.endsWith(".kepub.epub"))
+        val uuidBytes = uuidFallback.name.toByteArray(Charsets.UTF_8)
+        assertTrue("UUID fallback exceeded 240 UTF-8 bytes: ${uuidBytes.size}", uuidBytes.size <= 240)
+        assertFalse(uuidFallback.name.contains('\uFFFD'))
+        assertEquals(uuidFallback.name, String(uuidBytes, Charsets.UTF_8))
+
+        // 4-byte emoji surrogate pairs must never be split across UTF-8 byte boundary.
+        val emojiName = "a${"\uD83D\uDE00".repeat(60)}.jpg"
+        val resolvedEmoji = DownloadFileNameResolver.resolveFileName(null, emojiName, null, "image/jpeg")
+        assertTrue(resolvedEmoji.endsWith(".jpg"))
+        val emojiStem = resolvedEmoji.removeSuffix(".jpg")
+        assertTrue(emojiStem.toByteArray(Charsets.UTF_8).size <= 180)
+        assertFalse(resolvedEmoji.contains('\uFFFD'))
+        assertEquals(resolvedEmoji, String(resolvedEmoji.toByteArray(Charsets.UTF_8), Charsets.UTF_8))
+        for (i in emojiStem.indices) {
+            val ch = emojiStem[i]
+            if (Character.isHighSurrogate(ch)) {
+                assertTrue("Unpaired high surrogate at $i", i + 1 < emojiStem.length && Character.isLowSurrogate(emojiStem[i + 1]))
+            }
+        }
     }
 }

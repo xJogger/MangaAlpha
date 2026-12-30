@@ -13,7 +13,8 @@ import java.util.UUID
  */
 object DownloadFileNameResolver {
     private const val DEFAULT_STEM = "MangaAlpha"
-    private const val MAX_STEM_CHARS = 80
+    private const val MAX_STEM_UTF8_BYTES = 180
+    private const val MAX_FALLBACK_FILENAME_UTF8_BYTES = 240
     private const val MAX_COLLISION_INDEX = 999
     private val FORBIDDEN_CHARS_REGEX = Regex("[\\\\/:*?\"<>|\\p{Cntrl}]")
 
@@ -114,21 +115,46 @@ object DownloadFileNameResolver {
     }
 
     /**
+     * Sanitizes [displayName] and bounds its stem to `<= 180` UTF-8 bytes on code-point
+     * boundaries while preserving single or multi-part extensions (such as `.kepub.epub`).
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun boundFileName(displayName: String, defaultStem: String = DEFAULT_STEM): String {
+        val safeName = sanitizeBaseName(displayName).ifBlank { defaultStem }
+        val (rawStem, suffix) = splitStemAndExtension(safeName)
+        val cleanStem = sanitizeStem(rawStem, sanitizeStem(defaultStem, DEFAULT_STEM))
+        return cleanStem + suffix
+    }
+
+    /**
      * Returns a non-existing file inside [directory], generating `stem (1).ext` .. `stem (999).ext`
      * (preserving double extensions such as `.kepub.epub`) so existing files are never overwritten.
+     * Guarantees every generated filename stays well within the 255-byte ext4/f2fs limit.
      */
     @JvmStatic
     fun uniqueFile(directory: File, displayName: String): File {
         val safeName = sanitizeBaseName(displayName).ifBlank { DEFAULT_STEM }
-        val initial = File(directory, safeName)
+        val (rawStem, suffix) = splitStemAndExtension(safeName)
+        val cleanStem = sanitizeStem(rawStem, DEFAULT_STEM)
+        val boundedName = cleanStem + suffix
+        val initial = File(directory, boundedName)
         if (!initial.exists()) return initial
-        val (stem, suffix) = splitStemAndExtension(safeName)
-        val cleanStem = stem.ifBlank { DEFAULT_STEM }
         for (index in 1..MAX_COLLISION_INDEX) {
             val candidate = File(directory, "$cleanStem ($index)$suffix")
             if (!candidate.exists()) return candidate
         }
-        return File(directory, "${UUID.randomUUID()}-$safeName")
+        val uuidPrefix = "${UUID.randomUUID()}-"
+        val suffixBytes = suffix.toByteArray(StandardCharsets.UTF_8).size
+        val maxFallbackStemBytes =
+            (MAX_FALLBACK_FILENAME_UTF8_BYTES - uuidPrefix.length - suffixBytes).coerceAtLeast(0)
+        val fallbackStem = truncateUtf8Bytes(cleanStem, maxFallbackStemBytes).trim('.', ' ')
+        val fallbackName = if (fallbackStem.isNotEmpty()) {
+            "$uuidPrefix$fallbackStem$suffix"
+        } else {
+            "${UUID.randomUUID()}$suffix"
+        }
+        return File(directory, fallbackName)
     }
 
     private fun resolveStemAndExtension(
@@ -266,17 +292,36 @@ object DownloadFileNameResolver {
 
     private fun sanitizeStem(rawStem: String, fallback: String): String {
         val trimmed = rawStem.trim('.', ' ')
-        val truncated = truncateCodePointSafe(trimmed, MAX_STEM_CHARS).trim('.', ' ')
+        val truncated = truncateUtf8Bytes(trimmed, MAX_STEM_UTF8_BYTES).trim('.', ' ')
         return truncated.ifBlank { fallback }
     }
 
-    private fun truncateCodePointSafe(value: String, maxChars: Int): String {
-        if (value.length <= maxChars) return value
-        var end = maxChars
-        if (end > 0 && Character.isHighSurrogate(value[end - 1])) {
-            end--
+    private fun utf8ByteLength(codePoint: Int): Int = when {
+        codePoint <= 0x7F -> 1
+        codePoint <= 0x7FF -> 2
+        codePoint <= 0xFFFF -> 3
+        else -> 4
+    }
+
+    private fun truncateUtf8Bytes(value: String, maxBytes: Int): String {
+        if (maxBytes <= 0 || value.isEmpty()) return ""
+        var bytes = 0
+        var offset = 0
+        while (offset < value.length) {
+            val cp = value.codePointAt(offset)
+            val charCount = Character.charCount(cp)
+            val cpBytes = if (charCount == 1 && Character.isSurrogate(value[offset])) {
+                1
+            } else {
+                utf8ByteLength(cp)
+            }
+            if (bytes + cpBytes > maxBytes) {
+                break
+            }
+            bytes += cpBytes
+            offset += charCount
         }
-        return value.substring(0, end)
+        return if (offset == value.length) value else value.substring(0, offset)
     }
 
     private fun splitHeaderParameters(header: String): List<String> {

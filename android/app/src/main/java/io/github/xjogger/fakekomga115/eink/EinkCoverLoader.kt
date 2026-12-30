@@ -9,9 +9,9 @@ import android.util.LruCache
 import io.github.xjogger.fakekomga115.shell.EndpointSession
 import io.github.xjogger.fakekomga115.shell.ServerHttp
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
+import io.github.xjogger.fakekomga115.shell.executeCancellable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -26,7 +26,6 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
-import kotlin.coroutines.coroutineContext
 
 internal enum class EinkCoverResource(
     val pathSegment: String,
@@ -351,24 +350,21 @@ internal class EinkCoverLoader(
             }
 
             val call = httpClient.newCall(builder.build())
-            val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-                if (cause != null) call.cancel()
-            }
             try {
-                call.execute().use { response ->
+                call.executeCancellable { response ->
                     ServerHttp.acceptCookies(endpoint, url, response.headers.toMultimap())
                     val code = response.code
                     if (code == 503) {
-                        return@withContext ProbeOutcome.Warming(response.header("Retry-After"))
+                        return@executeCancellable ProbeOutcome.Warming(response.header("Retry-After"))
                     }
                     if (code != 200) {
-                        return@withContext ProbeOutcome.Failed
+                        return@executeCancellable ProbeOutcome.Failed
                     }
-                    val body = response.body ?: return@withContext ProbeOutcome.Failed
+                    val body = response.body ?: return@executeCancellable ProbeOutcome.Failed
                     val bytes = readBoundedBytes(body.byteStream(), MAX_COVER_BYTES)
-                        ?: return@withContext ProbeOutcome.Failed
+                        ?: return@executeCancellable ProbeOutcome.Failed
                     if (bytes.isEmpty()) {
-                        return@withContext ProbeOutcome.Failed
+                        return@executeCancellable ProbeOutcome.Failed
                     }
                     val cacheControl = response.header("Cache-Control").orEmpty()
                     val cacheable = !cacheControl.contains("no-store", ignoreCase = true)
@@ -380,8 +376,6 @@ internal class EinkCoverLoader(
                 ProbeOutcome.Failed
             } catch (_: Exception) {
                 ProbeOutcome.Failed
-            } finally {
-                cancelHandle?.dispose()
             }
         }
     }

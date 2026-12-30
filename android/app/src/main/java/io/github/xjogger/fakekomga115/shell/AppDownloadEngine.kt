@@ -5,7 +5,6 @@ import io.github.xjogger.fakekomga115.i18n.AppErrorMessages
 import io.github.xjogger.fakekomga115.i18n.AppStrings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Semaphore
@@ -216,32 +215,27 @@ class AppDownloadEngine @JvmOverloads constructor(
         for (hop in 0..MAX_REDIRECTS) {
             coroutineContext.ensureActive()
             val call = client.newCall(buildRequest(spec, currentUrl, method, bodyPayload))
-            val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-                if (cause != null) call.cancel()
-            }
-            try {
-                call.execute().use { response ->
-                    ServerHttp.acceptCookies(spec.session, currentUrl, response.headers.toMultimap())
-                    val status = response.code
-                    if (!isRedirectStatus(status)) {
-                        return handleFinalResponse(context, spec, response, currentUrl, stagedFile)
-                    }
-                    if (hop >= MAX_REDIRECTS) throw IOException(AppStrings.tr("下载重定向次数过多"))
-                    val location = response.header("Location")?.trim().orEmpty()
-                    val nextUrl = if (location.isNotEmpty()) currentUrl.toHttpUrl().resolve(location)?.toString() else null
-                    if (nextUrl == null) throw DownloadHttpException(status, AppStrings.tr("重定向地址无效"))
-                    if (!spec.session.origin.contains(nextUrl)) {
-                        throw IOException(AppStrings.tr("已拦截跨源下载重定向"))
-                    }
-                    if (status == 303 || ((status == 301 || status == 302) && method == "POST")) {
-                        method = "GET"
-                        bodyPayload = null
-                    }
-                    currentUrl = nextUrl
+            val completed = call.executeCancellable { response ->
+                ServerHttp.acceptCookies(spec.session, currentUrl, response.headers.toMultimap())
+                val status = response.code
+                if (!isRedirectStatus(status)) {
+                    return@executeCancellable handleFinalResponse(context, spec, response, currentUrl, stagedFile)
                 }
-            } finally {
-                cancelHandle?.dispose()
+                if (hop >= MAX_REDIRECTS) throw IOException(AppStrings.tr("下载重定向次数过多"))
+                val location = response.header("Location")?.trim().orEmpty()
+                val nextUrl = if (location.isNotEmpty()) currentUrl.toHttpUrl().resolve(location)?.toString() else null
+                if (nextUrl == null) throw DownloadHttpException(status, AppStrings.tr("重定向地址无效"))
+                if (!spec.session.origin.contains(nextUrl)) {
+                    throw IOException(AppStrings.tr("已拦截跨源下载重定向"))
+                }
+                if (status == 303 || ((status == 301 || status == 302) && method == "POST")) {
+                    method = "GET"
+                    bodyPayload = null
+                }
+                currentUrl = nextUrl
+                null
             }
+            if (completed != null) return completed
         }
         throw IOException(AppStrings.tr("下载重定向次数过多"))
     }

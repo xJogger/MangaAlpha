@@ -65,7 +65,7 @@ class AppDownloadEngineTest {
             val bytes = stagedFile.readBytes()
             commits.add(CommittedEntry(displayName, mimeType, bytes))
             return SavedDownload(
-                uri = Uri.parse("content://test.downloads/${commits.size}"),
+                contentUri = Uri.parse("content://test.downloads/${commits.size}"),
                 displayName = displayName,
                 mimeType = mimeType,
                 bytesWritten = bytes.size.toLong(),
@@ -468,8 +468,14 @@ class AppDownloadEngineTest {
             }
             assertTrue(firstChunkSent.await(3, TimeUnit.SECONDS))
             assertTrue(firstProgressReceived.await(3, TimeUnit.SECONDS))
+            val cancelStartNs = System.nanoTime()
             job.cancel()
             job.join()
+            val cancelElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cancelStartNs)
+            assertTrue(
+                "Cancelled download must abort blocked socket promptly (< 1500ms), took ${cancelElapsedMs}ms",
+                cancelElapsedMs < 1500L,
+            )
         } finally {
             releaseServer.countDown()
             runCatching { rawSocket.close() }
@@ -567,5 +573,55 @@ class AppDownloadEngineTest {
         }.exceptionOrNull()
         assertTrue("Expected TofuCertificateUntrustedException, got $thrown", thrown is TofuCertificateUntrustedException)
         assertEquals("ab".repeat(32), (thrown as TofuCertificateUntrustedException).sha256Hex)
+    }
+
+    @Test
+    fun executeCancellableAbortsBlockedHeadersImmediatelyOnCoroutineCancel() = runBlocking {
+        val requestReceived = CountDownLatch(1)
+        val releaseServer = CountDownLatch(1)
+        val rawSocket = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
+        val serverThread = Thread {
+            try {
+                rawSocket.accept().use { clientSocket ->
+                    clientSocket.getInputStream().read(ByteArray(1024))
+                    requestReceived.countDown()
+                    // Hold socket open without sending headers for 5s.
+                    releaseServer.await(5, TimeUnit.SECONDS)
+                }
+            } catch (_: Exception) {
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+
+        val client = OkHttpClient()
+        var caughtCancel = false
+        try {
+            val job = launch(Dispatchers.IO) {
+                val req = okhttp3.Request.Builder()
+                    .url("http://127.0.0.1:${rawSocket.localPort}/hang")
+                    .build()
+                try {
+                    client.newCall(req).executeCancellable { it.code }
+                } catch (_: CancellationException) {
+                    caughtCancel = true
+                }
+            }
+            assertTrue(requestReceived.await(3, TimeUnit.SECONDS))
+            val cancelStartNs = System.nanoTime()
+            job.cancel()
+            job.join()
+            val cancelElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cancelStartNs)
+            assertTrue(
+                "executeCancellable must interrupt blocked call.execute() in < 1500ms, took ${cancelElapsedMs}ms",
+                cancelElapsedMs < 1500L,
+            )
+            assertTrue("Expected CancellationException on cancelled call", caughtCancel)
+        } finally {
+            releaseServer.countDown()
+            runCatching { rawSocket.close() }
+            serverThread.join(1000)
+        }
     }
 }

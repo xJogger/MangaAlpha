@@ -32,9 +32,9 @@ import io.github.xjogger.fakekomga115.shell.PublicDownloadStore
 import io.github.xjogger.fakekomga115.shell.ServerHttp
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
 import io.github.xjogger.fakekomga115.shell.TofuCertificateUntrustedException
+import io.github.xjogger.fakekomga115.shell.executeCancellable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -147,11 +147,8 @@ internal object EinkEpubExporter {
         val tempFile = File.createTempFile("eink-epub-", ".part", dir)
         var finalFile: File? = null
         val call = httpClient.newCall(builder.build())
-        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-            if (cause != null) call.cancel()
-        }
         try {
-            call.execute().use { response ->
+            call.executeCancellable { response ->
                 ServerHttp.acceptCookies(endpoint, url, response.headers.toMultimap())
                 val status = response.code
                 if (status == 401) {
@@ -229,8 +226,6 @@ internal object EinkEpubExporter {
             val tofu = TofuCertificateUntrustedException.findInCauseChain(error)
             if (tofu != null) throw tofu
             throw error
-        } finally {
-            cancelHandle?.dispose()
         }
     }
 
@@ -332,7 +327,7 @@ internal object EinkEpubExporter {
             displayName = downloaded.displayName,
             mimeType = EPUB_MIME_TYPE,
         )
-        return AppStrings.trf("已导出到 Downloads/MangaAlpha/%s", saved.displayName)
+        return AppStrings.trf("已导出到 Download/MangaAlpha/%s", saved.displayName)
     }
 
     @Synchronized

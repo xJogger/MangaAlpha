@@ -9,9 +9,9 @@ import io.github.xjogger.fakekomga115.shell.EndpointSession
 import io.github.xjogger.fakekomga115.shell.ServerHttp
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
 import io.github.xjogger.fakekomga115.shell.TofuCertificateUntrustedException
+import io.github.xjogger.fakekomga115.shell.executeCancellable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
 import okhttp3.CacheControl
 import okhttp3.HttpUrl
@@ -25,7 +25,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.nio.charset.StandardCharsets
-import kotlin.coroutines.coroutineContext
 
 internal class EinkBookshelfApi(
     val origin: ServerOrigin,
@@ -362,15 +361,12 @@ internal class EinkBookshelfApi(
         builder.method(method, requestBody)
 
         val call = httpClient.newCall(builder.build())
-        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-            if (cause != null) call.cancel()
-        }
         try {
-            call.execute().use { response ->
+            call.executeCancellable { response ->
                 ServerHttp.acceptCookies(endpoint, urlString, response.headers.toMultimap())
                 val status = response.code
                 if (status == 204 && allowNoContent) {
-                    return@withContext ""
+                    return@executeCancellable ""
                 }
                 val rawBody = response.body?.let { body ->
                     ServerHttp.readText(body.byteStream(), MAX_JSON_BYTES)
@@ -420,8 +416,6 @@ internal class EinkBookshelfApi(
                 throw tofu
             }
             throw error
-        } finally {
-            cancelHandle?.dispose()
         }
     }
 

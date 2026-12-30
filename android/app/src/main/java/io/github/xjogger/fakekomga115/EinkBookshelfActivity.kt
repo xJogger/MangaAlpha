@@ -197,7 +197,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
             val downloaded = pendingDownloadedEpub
             if (!granted) {
                 if (epubDialogBook != null) {
-                    epubDialogState = EinkEpubDialogState.Error(AppStrings.tr("未授予存储写入权限，无法导出到 Downloads/MangaAlpha/"))
+                    epubDialogState = EinkEpubDialogState.Error(AppStrings.tr("未授予存储写入权限，无法导出到 Download/MangaAlpha/"))
                 }
                 return@registerForActivityResult
             }
@@ -1815,7 +1815,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                             Manifest.permission.WRITE_EXTERNAL_STORAGE,
                         ) != PackageManager.PERMISSION_GRANTED
                     ) {
-                        epubDialogState = EinkEpubDialogState.Downloading(1L, 1L, AppStrings.tr("请授予存储写入权限以导出到 Downloads/MangaAlpha/…"))
+                        epubDialogState = EinkEpubDialogState.Downloading(1L, 1L, AppStrings.tr("请授予存储写入权限以导出到 Download/MangaAlpha/…"))
                         writeStoragePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
                     } else {
                         exportDownloadedToPublicDownloads(downloaded)
@@ -1850,7 +1850,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
     private fun exportDownloadedToPublicDownloads(downloaded: EinkDownloadedEpub) {
         epubJob?.cancel()
         epubJob = lifecycleScope.launch {
-            epubDialogState = EinkEpubDialogState.Downloading(1L, 1L, AppStrings.tr("正在导出到 Downloads/MangaAlpha/…"))
+            epubDialogState = EinkEpubDialogState.Downloading(1L, 1L, AppStrings.tr("正在导出到 Download/MangaAlpha/…"))
             try {
                 val message = EinkEpubExporter.exportToPublicDownloads(this@EinkBookshelfActivity, downloaded)
                 epubDialogState = EinkEpubDialogState.Done(message)

@@ -875,8 +875,8 @@ class EinkBookshelfLifecycleTest {
             waitUntil { epubDialogStateOf(activity) is EinkEpubDialogState.Done }
             val done = epubDialogStateOf(activity) as EinkEpubDialogState.Done
             assertTrue(
-                "Expected fallback export message targeting Downloads/MangaAlpha, got: ${done.message}",
-                done.message.contains("Downloads/MangaAlpha/"),
+                "Expected fallback export message targeting Download/MangaAlpha, got: ${done.message}",
+                done.message.contains("Download/MangaAlpha/"),
             )
             assertNull(
                 "Must not launch missing ACTION_CREATE_DOCUMENT activity",
@@ -898,7 +898,7 @@ class EinkBookshelfLifecycleTest {
                     Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
                     "MangaAlpha",
                 )
-                val exportedName = done.message.substringAfter("Downloads/MangaAlpha/")
+                val exportedName = done.message.substringAfter("Download/MangaAlpha/")
                 val exportedFile = File(downloadsDir, exportedName)
                 cleanupFiles.add(exportedFile)
                 assertTrue("Expected exported EPUB at ${exportedFile.absolutePath}", exportedFile.isFile)
@@ -1621,7 +1621,7 @@ class EinkBookshelfLifecycleTest {
                     Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
                     "MangaAlpha",
                 )
-                val exportedFile = File(downloadsDir, done.message.substringAfter("Downloads/MangaAlpha/"))
+                val exportedFile = File(downloadsDir, done.message.substringAfter("Download/MangaAlpha/"))
                 cleanupFiles.add(exportedFile)
                 assertTrue(exportedFile.isFile)
                 assertArrayEquals(epubPayload, exportedFile.readBytes())

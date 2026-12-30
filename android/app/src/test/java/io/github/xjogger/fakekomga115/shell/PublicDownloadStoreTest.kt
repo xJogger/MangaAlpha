@@ -13,12 +13,16 @@ import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -81,7 +85,8 @@ class PublicDownloadStoreTest {
         assertEquals("image/jpeg", saved.mimeType)
         assertEquals(payload.size.toLong(), saved.bytesWritten)
         assertEquals("Download/MangaAlpha", saved.relativePath)
-        assertEquals("content", saved.uri.scheme)
+        assertNotNull(saved.contentUri)
+        assertEquals("content", saved.contentUri!!.scheme)
         assertArrayEquals(payload, requireNotNull(provider.lastWrittenFile).readBytes())
     }
 
@@ -174,9 +179,52 @@ class PublicDownloadStoreTest {
         )
         assertEquals("content", directUri.scheme)
         assertEquals("${app.packageName}.fileprovider", directUri.authority)
-        assertEquals("content", saved1.uri.scheme)
-        assertEquals("${app.packageName}.fileprovider", saved1.uri.authority)
-        assertEquals("content", saved2.uri.scheme)
+        assertNotNull(saved1.contentUri)
+        assertEquals("content", saved1.contentUri!!.scheme)
+        assertEquals("${app.packageName}.fileprovider", saved1.contentUri!!.authority)
+        assertNotNull(saved2.contentUri)
+        assertEquals("content", saved2.contentUri!!.scheme)
+
+        // Concurrent saves with identical name must produce distinct non-colliding files.
+        val concurrentSources = (1..6).map { idx ->
+            File(srcDir, "concurrent-$idx.part").apply { writeBytes("payload-$idx".toByteArray()) }
+        }
+        val concurrentSaved = concurrentSources.map { src ->
+            async(Dispatchers.IO) {
+                PublicDownloadStore.saveFile(app, src, "并发保存.jpg", "image/jpeg")
+            }
+        }.awaitAll()
+        assertEquals(6, concurrentSaved.map { it.displayName }.toSet().size)
+        for (item in concurrentSaved) {
+            assertNotNull(item.contentUri)
+            assertEquals("content", item.contentUri!!.scheme)
+            assertTrue(File(publicDir, item.displayName).isFile)
+        }
+    }
+
+    @Test
+    @Config(sdk = [26, 28])
+    fun api26And28NeverExposeFileUriWhenExternalPathIsOutsideFileProviderRoot() = runBlocking {
+        val externalRoot = createTempDir("ext-root-a").toPath()
+        val detachedPublicRoot = createTempDir("ext-public-detached").toPath()
+        ShadowEnvironment.setExternalStorageDirectory(externalRoot)
+        ShadowEnvironment.setExternalStoragePublicDirectory(detachedPublicRoot)
+        resetFileProviderCache()
+        shadowOf(app).grantPermissions(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+
+        val src = File(createTempDir("detached-src"), "book.part").apply { writeBytes("epub-data".toByteArray()) }
+        val saved = PublicDownloadStore.saveFile(app, src, "detached.epub", "application/epub+zip")
+
+        assertNull("Must return null rather than exposing a file:// URI", saved.contentUri)
+        assertEquals("detached.epub", saved.displayName)
+        assertEquals(src.length(), saved.bytesWritten)
+        @Suppress("DEPRECATION")
+        val targetFile = File(
+            File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "MangaAlpha"),
+            saved.displayName,
+        )
+        assertTrue(targetFile.isFile)
+        assertArrayEquals("epub-data".toByteArray(), targetFile.readBytes())
     }
 
     private fun createTempDir(prefix: String): File =

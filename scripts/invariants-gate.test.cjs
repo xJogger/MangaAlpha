@@ -272,54 +272,26 @@ test('invariant: SPA sources forbid unpolyfilled Object.hasOwn, Object.groupBy, 
 });
 
 test('invariant: §6.8 Android updater FileProvider path, non-wiping APK cleanup, ZipFile probe, and §6.2 port-switch schedulePoll', () => {
-  const filePathsXml = fs.readFileSync(
-    path.join(REPO_ROOT, 'android/app/src/main/res/xml/file_paths.xml'),
-    'utf8'
-  );
-  assert.match(
-    filePathsXml,
-    /<cache-path\s+name="updates"\s+path="updates\/"\s*\/>/,
-    'file_paths.xml must retain updates/ cache-path for FileProvider APK installs'
-  );
+  const filePathsXml = fs.readFileSync(path.join(REPO_ROOT, 'android/app/src/main/res/xml/file_paths.xml'), 'utf8');
+  assert.match(filePathsXml, /<cache-path\s+name="updates"\s+path="updates\/"\s*\/>/, 'file_paths.xml must retain updates/ cache-path for FileProvider APK installs');
+  assert.match(filePathsXml, /<external-path\s+name="public_downloads"\s+path="Download\/MangaAlpha\/"\s*\/>/, 'file_paths.xml must retain public_downloads external-path for API 23-28 FileProvider download URIs');
 
   for (const rel of [
     'android/app/src/main/java/io/github/xjogger/fakekomga115/updater/GitHubApkUpdater.java',
     'android/app/src/standard/java/io/github/xjogger/fakekomga115/ReaderService.java',
   ]) {
     const src = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
-    assert.equal(
-      /cleanupStaleApks\([^;]*,\s*0L\s*\)/.test(src),
-      false,
-      `${rel} must NOT wipe cache/updates with maxAge=0L before download`
-    );
+    assert.equal(/cleanupStaleApks\([^;]*,\s*0L\s*\)/.test(src), false, `${rel} must NOT wipe cache/updates with maxAge=0L before download`);
   }
 
-  const probeSrc = fs.readFileSync(
-    path.join(REPO_ROOT, 'android/app/src/main/java/io/github/xjogger/fakekomga115/shell/EinkDeviceProbe.kt'),
-    'utf8'
-  );
+  const probeSrc = fs.readFileSync(path.join(REPO_ROOT, 'android/app/src/main/java/io/github/xjogger/fakekomga115/shell/EinkDeviceProbe.kt'), 'utf8');
   assert.match(probeSrc, /\bZipFile\s*\(/, 'EinkDeviceProbe.kt must use ZipFile random access for APK/JAR scanning');
   assert.equal(/\bZipInputStream\b/.test(probeSrc), false, 'EinkDeviceProbe.kt must not use sequential ZipInputStream');
-  assert.match(
-    probeSrc,
-    /SystemClock\.elapsedRealtime\(\)\s*>=\s*deadlineMs/,
-    'EinkDeviceProbe.kt collectServiceGetters must check SystemClock.elapsedRealtime() >= deadlineMs'
-  );
+  assert.match(probeSrc, /SystemClock\.elapsedRealtime\(\)\s*>=\s*deadlineMs/, 'EinkDeviceProbe.kt collectServiceGetters must check SystemClock.elapsedRealtime() >= deadlineMs');
 
-  const settingsModule = fs.readFileSync(
-    path.join(UI_SRC_DIR, '45-admin-settings-users.js'),
-    'utf8'
-  );
-  assert.equal(
-    /const\s+fallbackTimer\s*=\s*setTimeout\(/.test(settingsModule),
-    false,
-    '45-admin-settings-users.js must route port-switch probe through schedulePoll/routeSeq without bare fallbackTimer'
-  );
-  assert.match(
-    settingsModule,
-    /schedulePoll\(fn,\s*ms,\s*probeRouteSeq\)/,
-    '45-admin-settings-users.js port-switch probe must bind routeSeq via schedulePoll'
-  );
+  const settingsModule = fs.readFileSync(path.join(UI_SRC_DIR, '45-admin-settings-users.js'), 'utf8');
+  assert.equal(/const\s+fallbackTimer\s*=\s*setTimeout\(/.test(settingsModule), false, '45-admin-settings-users.js must route port-switch probe through schedulePoll/routeSeq without bare fallbackTimer');
+  assert.match(settingsModule, /schedulePoll\(fn,\s*ms,\s*probeRouteSeq\)/, '45-admin-settings-users.js port-switch probe must bind routeSeq via schedulePoll');
 });
 
 test('invariant: §6.1 static/ui/src module count (>= 6), single-file line limit (<= 3000), and zero ES2021 logical assignments', () => {

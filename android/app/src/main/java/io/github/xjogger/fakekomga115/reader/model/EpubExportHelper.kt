@@ -135,13 +135,13 @@ internal object EpubExportHelper {
         }
     }
 
-    suspend fun saveToDownloads(context: Context, downloaded: DownloadedEpub): Uri =
+    suspend fun saveToDownloads(context: Context, downloaded: DownloadedEpub): Uri? =
         PublicDownloadStore.saveFile(
             context = context,
             sourceFile = downloaded.file,
             displayName = downloaded.displayName,
             mimeType = EPUB_MIME_TYPE,
-        ).uri
+        ).contentUri
 
     @Synchronized
     fun pruneSharedBooks(cacheDir: File, maxFiles: Int = MAX_SHARED_BOOKS) {

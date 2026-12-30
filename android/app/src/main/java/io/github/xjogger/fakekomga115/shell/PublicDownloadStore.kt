@@ -1,3 +1,5 @@
+// INVARIANT(§6.8)
+
 package io.github.xjogger.fakekomga115.shell
 
 import android.Manifest
@@ -26,9 +28,14 @@ import kotlin.coroutines.coroutineContext
 /**
  * Immutable receipt returned once a file has been atomically committed to the public
  * `Download/MangaAlpha` directory.
+ *
+ * [contentUri] is a shareable `content://` URI (`MediaStore` on API 29+, `FileProvider` on
+ * API 23–28), or `null` when the file was persisted safely on disk but the legacy external
+ * path could not be mapped by `FileProvider` (callers degrade to a toast instead of exposing
+ * a `file://` URI).
  */
 data class SavedDownload(
-    val uri: Uri,
+    val contentUri: Uri?,
     val displayName: String,
     val mimeType: String,
     val bytesWritten: Long,
@@ -112,7 +119,7 @@ object PublicDownloadStore {
             }
             val actualName = queryDisplayName(resolver, uri) ?: displayName
             return SavedDownload(
-                uri = uri,
+                contentUri = uri,
                 displayName = actualName,
                 mimeType = mimeType,
                 bytesWritten = written,
@@ -143,23 +150,31 @@ object PublicDownloadStore {
             val written = copyFileToLocalFile(sourceFile, partFile)
             coroutineContext.ensureActive()
 
-            val target = synchronized(legacyDirLock) {
-                val dest = DownloadFileNameResolver.uniqueFile(targetDir, displayName)
-                publishedFile = dest
-                if (partFile.renameTo(dest)) {
-                    dest
-                } else {
-                    null
+            var renamed = false
+            val finalFile = synchronized(legacyDirLock) {
+                var chosen: File? = null
+                for (attempt in 0..3) {
+                    val candidate = DownloadFileNameResolver.uniqueFile(targetDir, displayName)
+                    if (partFile.renameTo(candidate)) {
+                        publishedFile = candidate
+                        renamed = true
+                        chosen = candidate
+                        break
+                    }
+                    // Reserve the destination atomically under legacyDirLock before releasing the
+                    // lock for fallback copy so concurrent saves never pick the same path.
+                    if (candidate.createNewFile()) {
+                        publishedFile = candidate
+                        chosen = candidate
+                        break
+                    }
                 }
+                chosen ?: throw IOException(AppStrings.tr("无法在系统下载目录创建文件"))
             }
-            val finalFile = if (target != null) {
-                target
-            } else {
-                val dest = requireNotNull(publishedFile)
-                copyFileToLocalFile(partFile, dest)
+            if (!renamed) {
+                copyFileToLocalFile(partFile, finalFile)
                 coroutineContext.ensureActive()
                 partFile.delete()
-                dest
             }
 
             runCatching {
@@ -173,7 +188,7 @@ object PublicDownloadStore {
 
             val contentUri = resolveLegacyDownloadUri(context, finalFile)
             return SavedDownload(
-                uri = contentUri,
+                contentUri = contentUri,
                 displayName = finalFile.name,
                 mimeType = mimeType,
                 bytesWritten = written,
@@ -239,17 +254,17 @@ object PublicDownloadStore {
         }
     }.getOrNull()
 
-    private fun resolveLegacyDownloadUri(context: Context, target: File): Uri {
+    private fun resolveLegacyDownloadUri(context: Context, target: File): Uri? {
         if (!isInsideExternalStorageRoot(target)) {
-            return Uri.fromFile(target)
+            return null
         }
         val authority = "${context.packageName}.fileprovider"
         return try {
             FileProvider.getUriForFile(context, authority, target, target.name)
         } catch (_: IllegalArgumentException) {
-            Uri.fromFile(target)
-        } catch (_: NullPointerException) {
-            Uri.fromFile(target)
+            // File is already persisted safely on disk, but the legacy downloads directory could
+            // not be mapped to a configured FileProvider root; never fall back to file:// URIs.
+            null
         }
     }
 
@@ -263,7 +278,7 @@ object PublicDownloadStore {
     private fun sanitizeDisplayName(displayName: String, mimeType: String): String {
         val cleaned = displayName.replace('\\', '/').substringAfterLast('/').trim()
         if (cleaned.isNotEmpty() && cleaned != "." && cleaned != "..") {
-            return cleaned
+            return DownloadFileNameResolver.boundFileName(cleaned)
         }
         return DownloadFileNameResolver.resolveFileName(
             contentDisposition = null,
