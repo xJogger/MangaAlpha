@@ -107,18 +107,20 @@ func TestPrecompressedStaticAssetsAndSizes(t *testing.T) {
 	)
 	// Budget increased from 185 KiB -> 210 KiB (v3.4~v3.8) -> 220 KiB (v3.9~v4.1) -> 235 KiB (v4.2)
 	// -> 245 KiB (v4.5.1) -> 260 KiB (v4.7.0) -> 275 KiB (v4.8.0) -> 295 KiB (v4.10.0 M1/M2)
-	// -> 410 KiB (v4.10.0 M3) to accommodate Official Feedback Center UI, conditional external ingest
-	// logs, metadata chain dismissal controls, dual-theme Chromium 80+ CSS fallbacks, realtime watch
-	// modal/probe controls, CloudDrive2 PushMessage Sources card, 1A cover-empty placeholder handling,
-	// bookshelf include/exclude multi-select + Top-20 tag picker, admin library pill context menu,
-	// modal backdrop/Escape stack stabilization, retained user-data vault & 115 burst controls,
-	// library-to-extmeta source & duplicate/ComicInfo export tools, 3-place core_user badges +
-	// auto-telemetry toggle/preview modal, v4.10.0 Rclone Crypt, Google Drive (with GDRIVE-PROXY-1),
-	// EhTagTranslation refresh, 31-admin-remote-mounts.js, and the pluggable MA.i18n runtime + full
-	// user/admin/error-code English dictionary shards (01-i18n-dict-en.js + 01-i18n-dict-admin-en.js
-	// + 02-i18n-runtime.js; measured ~389.77 KiB).
-	if combinedBestCompression >= 410*1024 {
-		t.Fatalf("combined app.js + app.css gzipped size = %d B, want < %d B", combinedBestCompression, 410*1024)
+	// -> 410 KiB (v4.10.0 M3) -> 425 KiB (v4.12.0) to accommodate Official Feedback Center UI,
+	// conditional external ingest logs, metadata chain dismissal controls, dual-theme Chromium 80+
+	// CSS fallbacks, realtime watch modal/probe controls, CloudDrive2 PushMessage Sources card, 1A
+	// cover-empty placeholder handling, bookshelf include/exclude multi-select + Top-20 tag picker,
+	// admin library pill context menu, modal backdrop/Escape stack stabilization, retained user-data
+	// vault & 115 burst controls, library-to-extmeta source & duplicate/ComicInfo export tools,
+	// 3-place core_user badges + auto-telemetry toggle/preview modal, v4.10.0 Rclone Crypt, Google
+	// Drive (with GDRIVE-PROXY-1), EhTagTranslation refresh, 31-admin-remote-mounts.js, the pluggable
+	// MA.i18n runtime + full user/admin/error-code English dictionary shards (01-i18n-dict-en.js +
+	// 01-i18n-dict-admin-en.js + 02-i18n-runtime.js), v4.11.0 52-page-favorites.js, and v4.12.0
+	// 03-android-download-bridge.js + 30c-library-cover-reextract.js + 45b-admin-cover-and-cache.js
+	// + bilingual cover-preset/re-extract strings (measured ~410.47 KiB).
+	if combinedBestCompression >= 425*1024 {
+		t.Fatalf("combined app.js + app.css gzipped size = %d B, want < %d B", combinedBestCompression, 425*1024)
 	}
 	if combinedBestCompression >= combinedBestSpeed {
 		t.Fatalf("expected BestCompression (%d B) < BestSpeed (%d B)", combinedBestCompression, combinedBestSpeed)
