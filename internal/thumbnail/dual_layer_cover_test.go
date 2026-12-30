@@ -485,6 +485,24 @@ func makeCBZWithPage(t *testing.T, path string, page []byte) int64 {
 	return int64(buf.Len())
 }
 
+func waitBatchRunWithTimeout(t *testing.T, manager *BatchManager, runID string, timeout time.Duration) BatchRun {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		run, err := manager.Run(context.Background(), runID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch run.Status {
+		case "success", "partial", "failed", "canceled":
+			return run
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("thumbnail job %s did not finish within %v", runID, timeout)
+	return BatchRun{}
+}
+
 func TestBatchManagerForceReextractOverwritesOldCachePreservingCustomAndMetadata(t *testing.T) {
 	ctx := t.Context()
 	dataDir := t.TempDir()
@@ -569,7 +587,7 @@ VALUES('ser-a','book-a',?,?,'image/jpeg',200,300,?,1,?,?)`, ver, legacyName, len
 	if err != nil {
 		t.Fatal(err)
 	}
-	finSkip := waitBatchRun(t, batchMgr, runSkip.ID)
+	finSkip := waitBatchRunWithTimeout(t, batchMgr, runSkip.ID, 30*time.Second)
 	if finSkip.GeneratedCount != 0 || finSkip.SkippedCount != 1 {
 		t.Fatalf("non-force batch should skip existing valid cache: %+v", finSkip)
 	}
@@ -583,7 +601,7 @@ VALUES('ser-a','book-a',?,?,'image/jpeg',200,300,?,1,?,?)`, ver, legacyName, len
 	if runForce.Mode != "force_all" {
 		t.Fatalf("force batch mode = %q, want force_all", runForce.Mode)
 	}
-	finForce := waitBatchRun(t, batchMgr, runForce.ID)
+	finForce := waitBatchRunWithTimeout(t, batchMgr, runForce.ID, 30*time.Second)
 	if finForce.Status != "success" || finForce.GeneratedCount != 1 || finForce.SkippedCount != 0 {
 		t.Fatalf("force batch result = %+v, want success generated=1", finForce)
 	}

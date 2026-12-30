@@ -320,12 +320,12 @@ INSERT INTO thumbnail_runs(
 ) VALUES(?,?,?,?, 'queued',0,?)`,
 		runID, libraryID, mode, requestedLimit, now)
 	if err != nil {
-		m.releaseQueued(libraryID)
+		m.releaseQueued(libraryID, runID)
 		return BatchRun{}, err
 	}
 	run, err := m.Run(ctx, runID)
 	if err != nil {
-		m.releaseQueued(libraryID)
+		m.releaseQueued(libraryID, runID)
 		return BatchRun{}, err
 	}
 	optsCopy := opts
@@ -338,7 +338,7 @@ INSERT INTO thumbnail_runs(
 	}:
 		return run, nil
 	case <-m.ctx.Done():
-		m.releaseQueued(libraryID)
+		m.releaseQueued(libraryID, runID)
 		return BatchRun{}, context.Canceled
 	}
 }
@@ -398,7 +398,7 @@ func (m *BatchManager) startWithForce(ctx context.Context, libraryID string, all
 		total, err = m.selectedCount(ctx, libraryID, all, limit)
 	}
 	if err != nil {
-		m.releaseQueued(libraryID)
+		m.releaseQueued(libraryID, runID)
 		return BatchRun{}, err
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
@@ -408,18 +408,19 @@ INSERT INTO thumbnail_runs(
 ) VALUES(?,?,?,?, 'queued',?,?)`,
 		runID, libraryID, mode, limit, total, now)
 	if err != nil {
-		m.releaseQueued(libraryID)
+		m.releaseQueued(libraryID, runID)
 		return BatchRun{}, err
 	}
 	run, err := m.Run(ctx, runID)
 	if err != nil {
-		m.releaseQueued(libraryID)
+		m.releaseQueued(libraryID, runID)
 		return BatchRun{}, err
 	}
 	select {
 	case m.jobs <- batchJob{runID: runID, libraryID: libraryID, all: all, limit: limit, missingUnbound: missingUnbound, force: force}:
 		return run, nil
 	case <-m.ctx.Done():
+		m.releaseQueued(libraryID, runID)
 		return BatchRun{}, context.Canceled
 	}
 }
@@ -541,14 +542,7 @@ func (m *BatchManager) execute(item batchJob) {
 	m.activeRunID = item.runID
 	m.activeStop = cancel
 	m.mu.Unlock()
-	defer func() {
-		cancel()
-		m.mu.Lock()
-		delete(m.queued, item.libraryID)
-		m.activeRunID = ""
-		m.activeStop = nil
-		m.mu.Unlock()
-	}()
+	defer m.finishExecution(item.libraryID, item.runID, cancel)
 
 	run, err := m.Run(ctx, item.runID)
 	if err != nil {
@@ -664,6 +658,12 @@ func (m *BatchManager) finish(item batchJob, run BatchRun, status string) {
 			m.logger.Warn("bump catalog revision after thumbnail batch", "run", item.runID, "error", bErr)
 		}
 	}
+	// Release the per-library queued slot before exposing the terminal DB status so
+	// callers polling terminal status can immediately start a subsequent batch for
+	// the same library without racing execute()'s deferred cleanup into a spurious
+	// ErrBatchAlreadyQueued. Because worker() consumes m.jobs sequentially in FIFO
+	// order, any newly enqueued job waits cleanly until execute() returns.
+	m.releaseQueued(item.libraryID, item.runID)
 	err := database.RetryOnBusyDefault(ctx, func() error {
 		_, err := m.store.DB().ExecContext(ctx, `
 UPDATE thumbnail_runs SET status=?,completed_at=?,total_series=?,processed_series=?,
@@ -768,9 +768,24 @@ ORDER BY s.sort_modified_at DESC,s.name COLLATE NOCASE ASC,s.id ASC`
 	return out, rows.Err()
 }
 
-func (m *BatchManager) releaseQueued(libraryID string) {
+func (m *BatchManager) releaseQueued(libraryID, runID string) {
 	m.mu.Lock()
-	delete(m.queued, libraryID)
+	if m.queued[libraryID] == runID {
+		delete(m.queued, libraryID)
+	}
+	m.mu.Unlock()
+}
+
+func (m *BatchManager) finishExecution(libraryID, runID string, cancel context.CancelFunc) {
+	cancel()
+	m.mu.Lock()
+	if m.queued[libraryID] == runID {
+		delete(m.queued, libraryID)
+	}
+	if m.activeRunID == runID {
+		m.activeRunID = ""
+		m.activeStop = nil
+	}
 	m.mu.Unlock()
 }
 
