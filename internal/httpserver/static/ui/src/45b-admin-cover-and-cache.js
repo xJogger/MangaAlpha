@@ -124,7 +124,7 @@
   /** @param {string} ct @returns {Promise<boolean>} */
   async function confirmCacheClear(ct) {
     const _t = translateAdminCoverText;
-    if (ct === 'thumbnail_derived' || ct === 'bangumi') {
+    if (ct === 'thumbnail_derived') {
       return true;
     }
     if (ct === 'thumbnail') {

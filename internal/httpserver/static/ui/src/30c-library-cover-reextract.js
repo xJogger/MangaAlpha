@@ -195,16 +195,32 @@
     }
   }
 
+  /** @param {any} err @returns {boolean} */
+  function isCoverJobAlreadyQueuedError(err) {
+    if (!err) return false;
+    if (err.code === 'COVER_JOB_ALREADY_QUEUED') return true;
+    return err.status === 409 && /already|queued|running|已在|排队/i.test(String(err.message || ''));
+  }
+
+  /**
+   * @param {string} summary
+   * @param {string} detail
+   * @returns {string}
+   */
+  function withCoverJobErrorDetail(summary, detail) {
+    return detail ? `${summary} (${detail})` : summary;
+  }
+
   /**
    * @param {any[]} libs
    * @param {(libID: string) => Record<string, any>} readPayload
-   * @param {{ startBtn: HTMLButtonElement, navigateOnTaskStart: boolean, onMutated: (info: any) => void }} opts
+   * @returns {Promise<{ started: number, alreadyQueued: number, failed: number, firstErrorMsg: string, startedIds: string[] }>}
    */
-  async function submitBatchCoverJobs(libs, readPayload, opts) {
-    const _t = translateCoverText;
+  async function runBatchCoverJobRequests(libs, readPayload) {
     let started = 0;
     let alreadyQueued = 0;
     let failed = 0;
+    let firstErrorMsg = '';
     const startedIds = [];
     for (const lib of libs) {
       try {
@@ -212,20 +228,30 @@
         started += 1;
         startedIds.push(lib.id);
       } catch (err) {
-        if (err && (err.status === 409 || err.code === 'COVER_JOB_START_FAILED')) {
+        if (isCoverJobAlreadyQueuedError(err)) {
           alreadyQueued += 1;
         } else {
           failed += 1;
+          if (!firstErrorMsg && err && err.message) firstErrorMsg = String(err.message);
         }
       }
     }
+    return { started, alreadyQueued, failed, firstErrorMsg, startedIds };
+  }
+
+  /**
+   * @param {any[]} libs
+   * @param {(libID: string) => Record<string, any>} readPayload
+   * @param {{ startBtn: HTMLButtonElement, navigateOnTaskStart: boolean, onMutated: (info: any) => void }} opts
+   */
+  async function submitBatchCoverJobs(libs, readPayload, opts) {
+    const _t = translateCoverText;
+    const { started, alreadyQueued, failed, firstErrorMsg, startedIds } = await runBatchCoverJobRequests(libs, readPayload);
     if (started > 0) {
-      toast(
-        _t('已启动 {started} 个书库的首卷封面提取，已在运行 {queued} 个，失败 {failed} 个', {
-          started, queued: alreadyQueued, failed,
-        }),
-        failed > 0 ? 'error' : 'ok',
-      );
+      const msg = _t('已启动 {started} 个书库的首卷封面提取，已在运行 {queued} 个，失败 {failed} 个', {
+        started, queued: alreadyQueued, failed,
+      });
+      toast(failed > 0 ? withCoverJobErrorDetail(msg, firstErrorMsg) : msg, failed > 0 ? 'error' : 'ok');
       if (opts.navigateOnTaskStart) {
         navigate('/admin?tab=jobs&section=covers');
       } else {
@@ -234,14 +260,19 @@
       }
       return;
     }
-    if (alreadyQueued > 0) {
+    if (alreadyQueued > 0 && failed === 0) {
       toast(_t('所选 {count} 个书库的首卷封面提取任务已在队列或运行中', { count: alreadyQueued }));
       if (opts.navigateOnTaskStart) navigate('/admin?tab=jobs&section=covers');
       else closeModal();
       return;
     }
     opts.startBtn.disabled = false;
-    toast(_t('批量启动首卷封面提取失败（{failed} 个）', { failed }), 'error');
+    const failMsg = alreadyQueued > 0
+      ? _t('已启动 {started} 个书库的首卷封面提取，已在运行 {queued} 个，失败 {failed} 个', {
+        started, queued: alreadyQueued, failed,
+      })
+      : _t('批量启动首卷封面提取失败（{failed} 个）', { failed });
+    toast(withCoverJobErrorDetail(failMsg, firstErrorMsg), 'error');
   }
 
   /**

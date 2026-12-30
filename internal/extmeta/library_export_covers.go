@@ -6,7 +6,9 @@ package extmeta
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"image"
 	"image/color"
@@ -56,9 +58,66 @@ func NormalizeExportCoverQuality(raw string) (string, error) {
 }
 
 type exportCoverConfig struct {
-	Quality     string
-	MaxEdge     int
-	JPEGQuality int
+	Quality       string
+	MaxEdge       int
+	JPEGQuality   int
+	DerivedGenDir string
+}
+
+func (m *Manager) exportDerivedRoot() string {
+	if m == nil {
+		return ""
+	}
+	if strings.TrimSpace(m.opts.SeriesThumbsDir) != "" {
+		return filepath.Join(filepath.Dir(m.opts.SeriesThumbsDir), "derived")
+	}
+	if strings.TrimSpace(m.dataDir) != "" {
+		return filepath.Join(m.dataDir, "thumbnails", "derived")
+	}
+	return ""
+}
+
+func parseDerivedGenRev(name, revPrefix string) (uint64, bool) {
+	if !strings.HasPrefix(name, revPrefix) {
+		return 0, false
+	}
+	rev, err := strconv.ParseUint(strings.TrimPrefix(name, revPrefix), 10, 64)
+	return rev, err == nil && rev > 0
+}
+
+func resolveActiveDerivedGenDir(derivedRoot string, epoch uint64) string {
+	derivedRoot = strings.TrimSpace(derivedRoot)
+	if derivedRoot == "" {
+		return ""
+	}
+	entries, err := os.ReadDir(derivedRoot)
+	if err != nil {
+		return ""
+	}
+	baseName := fmt.Sprintf("e%d", epoch)
+	revPrefix := baseName + "_r"
+	bestName := ""
+	var bestRev uint64
+	hasBase := false
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if name == baseName {
+			hasBase = true
+		} else if rev, ok := parseDerivedGenRev(name, revPrefix); ok && (bestName == "" || rev > bestRev) {
+			bestName = name
+			bestRev = rev
+		}
+	}
+	if bestName != "" {
+		return filepath.Join(derivedRoot, bestName)
+	}
+	if hasBase {
+		return filepath.Join(derivedRoot, baseName)
+	}
+	return ""
 }
 
 func (m *Manager) resolveExportCoverConfig(ctx context.Context, rawQuality string) exportCoverConfig {
@@ -67,13 +126,26 @@ func (m *Manager) resolveExportCoverConfig(ctx context.Context, rawQuality strin
 		quality = CoverQualityDerived
 	}
 	preset := database.CoverSizePresetHD
+	var epoch uint64
 	if m != nil && m.store != nil {
 		if p, pErr := m.store.CoverSizePreset(ctx); pErr == nil {
 			preset = database.NormalizeCoverSizePreset(p)
 		}
+		if ep, epErr := m.store.CoverPresetEpoch(ctx); epErr == nil {
+			epoch = ep
+		}
 	}
 	maxEdge, jpegQ := exportDerivedSpecForPreset(preset)
-	return exportCoverConfig{Quality: quality, MaxEdge: maxEdge, JPEGQuality: jpegQ}
+	derivedGenDir := ""
+	if quality == CoverQualityDerived {
+		derivedGenDir = resolveActiveDerivedGenDir(m.exportDerivedRoot(), epoch)
+	}
+	return exportCoverConfig{
+		Quality:       quality,
+		MaxEdge:       maxEdge,
+		JPEGQuality:   jpegQ,
+		DerivedGenDir: derivedGenDir,
+	}
 }
 
 func exportDerivedSpecForPreset(preset string) (int, int) {
@@ -87,6 +159,39 @@ func exportDerivedSpecForPreset(preset string) (int, int) {
 	}
 }
 
+func exportHashDerivedKey(parts ...string) string {
+	h := sha256.New()
+	for i, part := range parts {
+		if i > 0 {
+			_, _ = h.Write([]byte{0})
+		}
+		_, _ = h.Write([]byte(part))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func exportHashDerivedKeyWithBytes(prefix string, raw []byte) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte(prefix))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(raw)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func readExportDerivedCacheFile(cfg exportCoverConfig, bucket, key string) []byte {
+	if cfg.Quality != CoverQualityDerived || cfg.DerivedGenDir == "" || bucket == "" || key == "" {
+		return nil
+	}
+	safeKey := filepath.Base(strings.TrimSpace(key))
+	if safeKey == "" || safeKey == "." || safeKey == string(filepath.Separator) {
+		return nil
+	}
+	if !strings.HasSuffix(strings.ToLower(safeKey), ".jpg") {
+		safeKey += ".jpg"
+	}
+	return readValidatedBoundedCover(filepath.Join(cfg.DerivedGenDir, bucket, safeKey), maxExportDerivedCoverBytes)
+}
+
 func finalizeExportCoverBlob(raw []byte, cfg exportCoverConfig) []byte {
 	if len(raw) == 0 || int64(len(raw)) > maxSQLiteBlobCoverBytes {
 		return nil
@@ -94,7 +199,24 @@ func finalizeExportCoverBlob(raw []byte, cfg exportCoverConfig) []byte {
 	if cfg.Quality == CoverQualityOriginal {
 		return raw
 	}
-	return compactDerivedExportCover(raw, cfg.MaxEdge, cfg.JPEGQuality)
+	if compacted := compactDerivedExportCover(raw, cfg.MaxEdge, cfg.JPEGQuality); len(compacted) > 0 {
+		return compacted
+	}
+	// Pass through animated/uncompactable images within the 1 MiB derived cap instead of
+	// silently dropping them; oversized ones return nil so callers fall through to lower tiers.
+	if int64(len(raw)) <= maxExportDerivedCoverBytes {
+		return raw
+	}
+	return nil
+}
+
+func finalizeExportCoverWithDerived(raw []byte, bucket, derivedKey string, cfg exportCoverConfig) []byte {
+	if cfg.Quality == CoverQualityDerived && derivedKey != "" {
+		if cached := readExportDerivedCacheFile(cfg, bucket, derivedKey); len(cached) > 0 {
+			return cached
+		}
+	}
+	return finalizeExportCoverBlob(raw, cfg)
 }
 
 func compactDerivedExportCover(raw []byte, maxEdge, quality int) []byte {
@@ -171,52 +293,68 @@ type exportCoverCandidate struct {
 // readExportSeriesCover strictly reads pre-cached covers on disk in 3-tier priority:
 //  1. Custom / imported covers
 //  2. Scraped / Bangumi / extmeta disk-cached covers (zero network fetches)
-//  3. Local thumbnail cache directory already-extracted covers (originals first, legacy fallback; zero archive unpacking)
+//  3. Local thumbnail cache directory already-extracted covers (active derived cache first in derived mode, originals with legacy fallback; zero archive unpacking)
 func (m *Manager) readExportSeriesCover(ctx context.Context, s exportSeriesRow, sm exportSeriesMeta, books []exportBookRow, cfg exportCoverConfig) []byte {
 	candidates := m.loadSeriesCoverCandidates(ctx, s.ID)
-	if raw := m.readExportSeriesTier1Cover(s, books, candidates); len(raw) > 0 {
-		return finalizeExportCoverBlob(raw, cfg)
+	if out := m.readExportSeriesTier1Cover(s, books, candidates, cfg); len(out) > 0 {
+		return out
 	}
-	if raw := m.readExportSeriesTier2Cover(sm, candidates); len(raw) > 0 {
-		return finalizeExportCoverBlob(raw, cfg)
+	if out := m.readExportSeriesTier2Cover(sm, candidates, cfg); len(out) > 0 {
+		return out
 	}
-	return finalizeExportCoverBlob(m.readExportSeriesTier3Cover(ctx, s.ID, books), cfg)
+	return m.readExportSeriesTier3Cover(ctx, s.ID, books, cfg)
 }
 
-func (m *Manager) readExportSeriesTier1Cover(s exportSeriesRow, books []exportBookRow, candidates []exportCoverCandidate) []byte {
-	if raw := m.readExportImportedCandidate(candidates); len(raw) > 0 {
-		return raw
+func (m *Manager) readExportSeriesTier1Cover(s exportSeriesRow, books []exportBookRow, candidates []exportCoverCandidate, cfg exportCoverConfig) []byte {
+	if out := m.readExportImportedCandidate(candidates, cfg); len(out) > 0 {
+		return out
 	}
 	if (s.OneShot || len(books) == 1) && len(books) > 0 && strings.TrimSpace(books[0].CustomCoverPath) != "" {
-		return readValidatedLocalCover(filepath.Join(m.opts.BookCoversDir, filepath.Base(books[0].CustomCoverPath)))
+		return m.readExportCustomBookCover(books[0].CustomCoverPath, cfg)
 	}
 	return nil
 }
 
-func (m *Manager) readExportSeriesTier2Cover(sm exportSeriesMeta, candidates []exportCoverCandidate) []byte {
-	if raw := m.readExportScrapedCandidate(candidates); len(raw) > 0 {
-		return raw
+func (m *Manager) readExportCustomBookCover(customPath string, cfg exportCoverConfig) []byte {
+	base := filepath.Base(strings.TrimSpace(customPath))
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		return nil
+	}
+	raw := readValidatedLocalCover(filepath.Join(m.opts.BookCoversDir, base))
+	if len(raw) == 0 {
+		return nil
+	}
+	derivedKey := ""
+	if cfg.Quality == CoverQualityDerived && cfg.DerivedGenDir != "" {
+		derivedKey = exportHashDerivedKeyWithBytes("custom:"+base, raw)
+	}
+	return finalizeExportCoverWithDerived(raw, "custom", derivedKey, cfg)
+}
+
+func (m *Manager) readExportSeriesTier2Cover(sm exportSeriesMeta, candidates []exportCoverCandidate, cfg exportCoverConfig) []byte {
+	if out := m.readExportScrapedCandidate(candidates, "ext:", cfg); len(out) > 0 {
+		return out
 	}
 	if sm.BgmSubjectID > 0 {
-		if raw := m.readBangumiDiskCover(sm.BgmSubjectID); len(raw) > 0 {
-			return raw
+		if out := m.readExportBangumiCover(sm.BgmSubjectID, cfg); len(out) > 0 {
+			return out
 		}
 	}
 	if sm.ExtCoverURL != "" && sm.ExtSourceID != "" && sm.ExtEntryID != "" {
-		return m.readExportCachedExtCover(sm.ExtSourceID, sm.ExtEntryID, sm.ExtCoverURL)
+		return m.readExportCachedExtCoverFinalized("ext:", sm.ExtSourceID, sm.ExtEntryID, sm.ExtCoverURL, cfg)
 	}
 	return nil
 }
 
-func (m *Manager) readExportSeriesTier3Cover(ctx context.Context, seriesID string, books []exportBookRow) []byte {
-	var thumbPath string
-	if err := m.store.DB().QueryRowContext(ctx, `SELECT COALESCE(path,'') FROM series_thumbnails WHERE series_id=?`, seriesID).Scan(&thumbPath); err == nil && strings.TrimSpace(thumbPath) != "" {
-		if raw := m.readLocalSeriesThumbCover(thumbPath); len(raw) > 0 {
-			return raw
+func (m *Manager) readExportSeriesTier3Cover(ctx context.Context, seriesID string, books []exportBookRow, cfg exportCoverConfig) []byte {
+	var sourceVersion, thumbPath string
+	if err := m.store.DB().QueryRowContext(ctx, `SELECT COALESCE(source_version,''), COALESCE(path,'') FROM series_thumbnails WHERE series_id=?`, seriesID).Scan(&sourceVersion, &thumbPath); err == nil && strings.TrimSpace(thumbPath) != "" {
+		if out := m.readLocalSeriesThumbCover(seriesID, sourceVersion, thumbPath, cfg); len(out) > 0 {
+			return out
 		}
 	}
 	if len(books) > 0 {
-		return m.readExportBookTier3Cover(ctx, books[0].ID)
+		return m.readExportBookTier3Cover(ctx, books[0].ID, cfg)
 	}
 	return nil
 }
@@ -224,62 +362,69 @@ func (m *Manager) readExportSeriesTier3Cover(ctx context.Context, seriesID strin
 // readExportBookCover strictly reads pre-cached single-volume covers on disk in 3-tier priority.
 func (m *Manager) readExportBookCover(ctx context.Context, b exportBookRow, cfg exportCoverConfig) []byte {
 	candidates := m.loadBookCoverCandidates(ctx, b.ID)
-	if raw := m.readExportBookTier1Cover(b, candidates); len(raw) > 0 {
-		return finalizeExportCoverBlob(raw, cfg)
+	if out := m.readExportBookTier1Cover(b, candidates, cfg); len(out) > 0 {
+		return out
 	}
-	if raw := m.readExportBookTier2Cover(b, candidates); len(raw) > 0 {
-		return finalizeExportCoverBlob(raw, cfg)
+	if out := m.readExportBookTier2Cover(b, candidates, cfg); len(out) > 0 {
+		return out
 	}
-	return finalizeExportCoverBlob(m.readExportBookTier3Cover(ctx, b.ID), cfg)
+	return m.readExportBookTier3Cover(ctx, b.ID, cfg)
 }
 
-func (m *Manager) readExportBookTier1Cover(b exportBookRow, candidates []exportCoverCandidate) []byte {
+func (m *Manager) readExportBookTier1Cover(b exportBookRow, candidates []exportCoverCandidate, cfg exportCoverConfig) []byte {
 	if strings.TrimSpace(b.CustomCoverPath) != "" {
-		if raw := readValidatedLocalCover(filepath.Join(m.opts.BookCoversDir, filepath.Base(b.CustomCoverPath))); len(raw) > 0 {
-			return raw
+		if out := m.readExportCustomBookCover(b.CustomCoverPath, cfg); len(out) > 0 {
+			return out
 		}
 	}
-	return m.readExportImportedCandidate(candidates)
+	return m.readExportImportedCandidate(candidates, cfg)
 }
 
-func (m *Manager) readExportBookTier2Cover(b exportBookRow, candidates []exportCoverCandidate) []byte {
-	if raw := m.readExportScrapedCandidate(candidates); len(raw) > 0 {
-		return raw
+func (m *Manager) readExportBookTier2Cover(b exportBookRow, candidates []exportCoverCandidate, cfg exportCoverConfig) []byte {
+	if out := m.readExportScrapedCandidate(candidates, "extbook:", cfg); len(out) > 0 {
+		return out
 	}
 	if b.BgmSubjectID > 0 {
-		if raw := m.readBangumiDiskCover(b.BgmSubjectID); len(raw) > 0 {
-			return raw
+		if out := m.readExportBangumiCover(b.BgmSubjectID, cfg); len(out) > 0 {
+			return out
 		}
 	}
 	if b.ExtCoverURL != "" {
 		srcID := firstNonEmpty(b.ExtSourceID, "book-custom")
 		entryID := firstNonEmpty(b.ExtEntryID, b.ID)
-		return m.readExportCachedExtCover(srcID, entryID, b.ExtCoverURL)
+		return m.readExportCachedExtCoverFinalized("extbook:", srcID, entryID, b.ExtCoverURL, cfg)
 	}
 	return nil
 }
 
-func (m *Manager) readExportBookTier3Cover(ctx context.Context, bookID string) []byte {
-	var thumbPath string
-	if err := m.store.DB().QueryRowContext(ctx, `SELECT COALESCE(path,'') FROM book_thumbnails WHERE book_id=?`, bookID).Scan(&thumbPath); err == nil && strings.TrimSpace(thumbPath) != "" {
-		return m.readLocalBookThumbCover(thumbPath)
+func (m *Manager) readExportBookTier3Cover(ctx context.Context, bookID string, cfg exportCoverConfig) []byte {
+	var sourceVersion, thumbPath string
+	if err := m.store.DB().QueryRowContext(ctx, `SELECT COALESCE(source_version,''), COALESCE(path,'') FROM book_thumbnails WHERE book_id=?`, bookID).Scan(&sourceVersion, &thumbPath); err == nil && strings.TrimSpace(thumbPath) != "" {
+		return m.readLocalBookThumbCover(bookID, sourceVersion, thumbPath, cfg)
 	}
 	return nil
 }
 
-func (m *Manager) readExportImportedCandidate(candidates []exportCoverCandidate) []byte {
+func (m *Manager) readExportImportedCandidate(candidates []exportCoverCandidate, cfg exportCoverConfig) []byte {
 	for _, c := range candidates {
 		if c.CoverKind != database.CoverKindImportedFile {
 			continue
 		}
+		if cfg.Quality == CoverQualityDerived && strings.TrimSpace(c.CoverRef) != "" {
+			if cached := readExportDerivedCacheFile(cfg, "imported", exportHashDerivedKey("imported", c.CoverRef)); len(cached) > 0 {
+				return cached
+			}
+		}
 		if raw := m.readImportedCoverBytes(c.CoverRef); len(raw) > 0 {
-			return raw
+			if out := finalizeExportCoverBlob(raw, cfg); len(out) > 0 {
+				return out
+			}
 		}
 	}
 	return nil
 }
 
-func (m *Manager) readExportScrapedCandidate(candidates []exportCoverCandidate) []byte {
+func (m *Manager) readExportScrapedCandidate(candidates []exportCoverCandidate, extKeyPrefix string, cfg exportCoverConfig) []byte {
 	for _, c := range candidates {
 		switch c.CoverKind {
 		case database.CoverKindBangumi:
@@ -287,16 +432,28 @@ func (m *Manager) readExportScrapedCandidate(candidates []exportCoverCandidate) 
 			if err != nil || id <= 0 {
 				continue
 			}
-			if raw := m.readBangumiDiskCover(id); len(raw) > 0 {
-				return raw
+			if out := m.readExportBangumiCover(id, cfg); len(out) > 0 {
+				return out
 			}
 		case database.CoverKindHTTPURL:
-			if raw := m.readExportCachedExtCover(c.SourceID, c.EntryID, c.CoverRef); len(raw) > 0 {
-				return raw
+			if out := m.readExportCachedExtCoverFinalized(extKeyPrefix, c.SourceID, c.EntryID, c.CoverRef, cfg); len(out) > 0 {
+				return out
 			}
 		}
 	}
 	return nil
+}
+
+func (m *Manager) readExportCachedExtCoverFinalized(keyPrefix, sourceID, entryID, coverRef string, cfg exportCoverConfig) []byte {
+	raw := m.readExportCachedExtCover(sourceID, entryID, coverRef)
+	if len(raw) == 0 {
+		return nil
+	}
+	derivedKey := ""
+	if cfg.Quality == CoverQualityDerived && cfg.DerivedGenDir != "" {
+		derivedKey = exportHashDerivedKeyWithBytes(keyPrefix+sourceID+":"+entryID, raw)
+	}
+	return finalizeExportCoverWithDerived(raw, "extmeta", derivedKey, cfg)
 }
 
 func (m *Manager) readExportCachedExtCover(sourceID, entryID, coverRef string) []byte {
@@ -357,10 +514,15 @@ func (m *Manager) readImportedCoverBytes(ref string) []byte {
 	return raw
 }
 
-func (m *Manager) readLocalSeriesThumbCover(thumbPath string) []byte {
+func (m *Manager) readLocalSeriesThumbCover(seriesID, sourceVersion, thumbPath string, cfg exportCoverConfig) []byte {
 	base := filepath.Base(strings.TrimSpace(thumbPath))
 	if base == "" || base == "." || base == string(filepath.Separator) {
 		return nil
+	}
+	if cfg.Quality == CoverQualityDerived && sourceVersion != "" {
+		if cached := readExportDerivedCacheFile(cfg, "series", exportHashDerivedKey(seriesID, sourceVersion, thumbPath)); len(cached) > 0 {
+			return cached
+		}
 	}
 	origDir := m.opts.OrigSeriesThumbsDir
 	if origDir == "" && m.opts.SeriesThumbsDir != "" {
@@ -368,19 +530,28 @@ func (m *Manager) readLocalSeriesThumbCover(thumbPath string) []byte {
 	}
 	if origDir != "" {
 		if raw := readValidatedLocalCover(filepath.Join(origDir, base)); len(raw) > 0 {
-			return raw
+			if out := finalizeExportCoverBlob(raw, cfg); len(out) > 0 {
+				return out
+			}
 		}
 	}
 	if m.opts.SeriesThumbsDir != "" {
-		return readValidatedLocalCover(filepath.Join(m.opts.SeriesThumbsDir, base))
+		if raw := readValidatedLocalCover(filepath.Join(m.opts.SeriesThumbsDir, base)); len(raw) > 0 {
+			return finalizeExportCoverBlob(raw, cfg)
+		}
 	}
 	return nil
 }
 
-func (m *Manager) readLocalBookThumbCover(thumbPath string) []byte {
+func (m *Manager) readLocalBookThumbCover(bookID, sourceVersion, thumbPath string, cfg exportCoverConfig) []byte {
 	base := filepath.Base(strings.TrimSpace(thumbPath))
 	if base == "" || base == "." || base == string(filepath.Separator) {
 		return nil
+	}
+	if cfg.Quality == CoverQualityDerived && sourceVersion != "" {
+		if cached := readExportDerivedCacheFile(cfg, "books", exportHashDerivedKey(bookID, sourceVersion, thumbPath)); len(cached) > 0 {
+			return cached
+		}
 	}
 	origDir := m.opts.OrigBookThumbsDir
 	if origDir == "" && m.opts.SeriesThumbsDir != "" {
@@ -388,42 +559,55 @@ func (m *Manager) readLocalBookThumbCover(thumbPath string) []byte {
 	}
 	if origDir != "" {
 		if raw := readValidatedLocalCover(filepath.Join(origDir, base)); len(raw) > 0 {
-			return raw
+			if out := finalizeExportCoverBlob(raw, cfg); len(out) > 0 {
+				return out
+			}
 		}
 	}
 	if m.opts.BookThumbsDir != "" {
-		return readValidatedLocalCover(filepath.Join(m.opts.BookThumbsDir, base))
+		if raw := readValidatedLocalCover(filepath.Join(m.opts.BookThumbsDir, base)); len(raw) > 0 {
+			return finalizeExportCoverBlob(raw, cfg)
+		}
 	}
 	return nil
 }
 
-func (m *Manager) readBangumiDiskCover(subjectID int64) []byte {
+func (m *Manager) readExportBangumiCover(subjectID int64, cfg exportCoverConfig) []byte {
 	if subjectID <= 0 {
 		return nil
 	}
-	if raw := m.readBangumiOriginalCover(subjectID); len(raw) > 0 {
-		return raw
+	if raw, tier := m.readBangumiOriginalCoverWithTier(subjectID); len(raw) > 0 {
+		derivedKey := ""
+		if cfg.Quality == CoverQualityDerived && cfg.DerivedGenDir != "" {
+			derivedKey = exportHashDerivedKeyWithBytes(fmt.Sprintf("bgm:%d:%s", subjectID, tier), raw)
+		}
+		if out := finalizeExportCoverWithDerived(raw, "bangumi", derivedKey, cfg); len(out) > 0 {
+			return out
+		}
 	}
-	return m.readBangumiLegacyFlatCover(subjectID)
+	if raw := m.readBangumiLegacyFlatCover(subjectID); len(raw) > 0 {
+		return finalizeExportCoverBlob(raw, cfg)
+	}
+	return nil
 }
 
-func (m *Manager) readBangumiOriginalCover(subjectID int64) []byte {
+func (m *Manager) readBangumiOriginalCoverWithTier(subjectID int64) ([]byte, string) {
 	origDir := strings.TrimSpace(m.opts.BangumiOrigCoversDir)
 	if origDir == "" && strings.TrimSpace(m.opts.BangumiCoversDir) != "" {
 		origDir = filepath.Join(m.opts.BangumiCoversDir, "originals")
 	}
 	if origDir == "" {
-		return nil
+		return nil, ""
 	}
 	for _, tier := range exportBangumiOrigTiers {
 		prefix := fmt.Sprintf("bgm_%d.%s", subjectID, tier)
 		for _, ext := range exportBangumiOrigExts {
 			if raw := readValidatedLocalCover(filepath.Join(origDir, prefix+ext)); len(raw) > 0 {
-				return raw
+				return raw, tier
 			}
 		}
 	}
-	return nil
+	return nil, ""
 }
 
 func (m *Manager) readBangumiLegacyFlatCover(subjectID int64) []byte {
@@ -443,16 +627,20 @@ func (m *Manager) readBangumiLegacyFlatCover(subjectID int64) []byte {
 }
 
 func readValidatedLocalCover(filePath string) []byte {
+	return readValidatedBoundedCover(filePath, maxSQLiteBlobCoverBytes)
+}
+
+func readValidatedBoundedCover(filePath string, maxBytes int64) []byte {
 	filePath = strings.TrimSpace(filePath)
-	if filePath == "" {
+	if filePath == "" || maxBytes <= 0 {
 		return nil
 	}
 	fi, err := os.Stat(filePath)
-	if err != nil || !fi.Mode().IsRegular() || fi.Size() <= 0 || fi.Size() > maxSQLiteBlobCoverBytes {
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() <= 0 || fi.Size() > maxBytes {
 		return nil
 	}
 	raw, err := os.ReadFile(filePath)
-	if err != nil || len(raw) == 0 || int64(len(raw)) > maxSQLiteBlobCoverBytes {
+	if err != nil || len(raw) == 0 || int64(len(raw)) > maxBytes {
 		return nil
 	}
 	if _, _, ok := DetectImageFormat(raw); !ok {

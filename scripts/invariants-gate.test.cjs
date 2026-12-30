@@ -213,10 +213,7 @@ test('invariant: SPA exposes window.__mangaalphaOnReaderReturn and Android reade
 });
 
 test('invariant: reader image filter bakes reuse page singleflight and low-bandwidth invalidation', () => {
-  const filterService = fs.readFileSync(
-    path.join(HOST_DIR, 'ReaderImageFilterService.ts'),
-    'utf8'
-  );
+  const filterService = fs.readFileSync(path.join(HOST_DIR, 'ReaderImageFilterService.ts'), 'utf8');
 
   assert.match(
     filterService,
@@ -271,27 +268,29 @@ test('invariant: SPA sources forbid unpolyfilled Object.hasOwn, Object.groupBy, 
   }
 });
 
-test('invariant: §6.8 Android updater FileProvider path, non-wiping APK cleanup, ZipFile probe, and §6.2 port-switch schedulePoll', () => {
-  const filePathsXml = fs.readFileSync(path.join(REPO_ROOT, 'android/app/src/main/res/xml/file_paths.xml'), 'utf8');
+test('invariant: §6.8 Android updater FileProvider path, §6.4 download chunk limits, ZipFile probe, and §6.2 port-switch schedulePoll', () => {
+  const readRepo = (rel) => fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+  const filePathsXml = readRepo('android/app/src/main/res/xml/file_paths.xml');
   assert.match(filePathsXml, /<cache-path\s+name="updates"\s+path="updates\/"\s*\/>/, 'file_paths.xml must retain updates/ cache-path for FileProvider APK installs');
   assert.match(filePathsXml, /<external-path\s+name="public_downloads"\s+path="Download\/MangaAlpha\/"\s*\/>/, 'file_paths.xml must retain public_downloads external-path for API 23-28 FileProvider download URIs');
-
-  for (const rel of [
-    'android/app/src/main/java/io/github/xjogger/fakekomga115/updater/GitHubApkUpdater.java',
-    'android/app/src/standard/java/io/github/xjogger/fakekomga115/ReaderService.java',
-  ]) {
-    const src = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
-    assert.equal(/cleanupStaleApks\([^;]*,\s*0L\s*\)/.test(src), false, `${rel} must NOT wipe cache/updates with maxAge=0L before download`);
+  for (const rel of ['android/app/src/main/java/io/github/xjogger/fakekomga115/updater/GitHubApkUpdater.java', 'android/app/src/standard/java/io/github/xjogger/fakekomga115/ReaderService.java']) {
+    assert.equal(/cleanupStaleApks\([^;]*,\s*0L\s*\)/.test(readRepo(rel)), false, `${rel} must NOT wipe cache/updates with maxAge=0L before download`);
   }
-
-  const probeSrc = fs.readFileSync(path.join(REPO_ROOT, 'android/app/src/main/java/io/github/xjogger/fakekomga115/shell/EinkDeviceProbe.kt'), 'utf8');
+  const probeSrc = readRepo('android/app/src/main/java/io/github/xjogger/fakekomga115/shell/EinkDeviceProbe.kt');
   assert.match(probeSrc, /\bZipFile\s*\(/, 'EinkDeviceProbe.kt must use ZipFile random access for APK/JAR scanning');
   assert.equal(/\bZipInputStream\b/.test(probeSrc), false, 'EinkDeviceProbe.kt must not use sequential ZipInputStream');
   assert.match(probeSrc, /SystemClock\.elapsedRealtime\(\)\s*>=\s*deadlineMs/, 'EinkDeviceProbe.kt collectServiceGetters must check SystemClock.elapsedRealtime() >= deadlineMs');
-
-  const settingsModule = fs.readFileSync(path.join(UI_SRC_DIR, '45-admin-settings-users.js'), 'utf8');
+  const settingsModule = readRepo('internal/httpserver/static/ui/src/45-admin-settings-users.js');
   assert.equal(/const\s+fallbackTimer\s*=\s*setTimeout\(/.test(settingsModule), false, '45-admin-settings-users.js must route port-switch probe through schedulePoll/routeSeq without bare fallbackTimer');
   assert.match(settingsModule, /schedulePoll\(fn,\s*ms,\s*probeRouteSeq\)/, '45-admin-settings-users.js port-switch probe must bind routeSeq via schedulePoll');
+  const parseMulInt = (m, label) => { assert.ok(m, `missing ${label}`); return m[1].replace(/_/g, '').split('*').reduce((a, p) => a * Number(p.trim()), 1); };
+  const jsBridge = readRepo('internal/httpserver/static/ui/src/03-android-download-bridge.js');
+  const ktBridge = readRepo('android/app/src/standard/java/io/github/xjogger/fakekomga115/shell/WebViewDownloadBridge.kt');
+  const jsRawChunk = parseMulInt(jsBridge.match(/\bBLOB_RAW_CHUNK_BYTES\s*=\s*([0-9_*\s]+);/), 'BLOB_RAW_CHUNK_BYTES');
+  const ktMaxChunk = parseMulInt(ktBridge.match(/\bMAX_BLOB_CHUNK_BYTES\s*=\s*([0-9_*\s]+)/), 'MAX_BLOB_CHUNK_BYTES');
+  const ktMaxB64 = parseMulInt(ktBridge.match(/\bMAX_BASE64_CHUNK_CHARS\s*=\s*([0-9_*\s]+)/), 'MAX_BASE64_CHUNK_CHARS');
+  const jsB64Len = Math.ceil(jsRawChunk / 3) * 4;
+  assert.ok(jsRawChunk > 0 && jsRawChunk % 3 === 0 && jsB64Len <= ktMaxChunk && jsB64Len <= ktMaxB64, `§6.4 JS chunk ${jsRawChunk} (base64=${jsB64Len}) must fit within Android MAX_BLOB_CHUNK_BYTES=${ktMaxChunk} and MAX_BASE64_CHUNK_CHARS=${ktMaxB64}`);
 });
 
 test('invariant: §6.1 static/ui/src module count (>= 6), single-file line limit (<= 3000), and zero ES2021 logical assignments', () => {

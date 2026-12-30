@@ -283,6 +283,10 @@ test('03-android-download-bridge routes SQLite POST via downloadPost, ComicInfo 
   assert.equal(parsedPost.coverMode, 'all_covers');
   assert.equal(parsedPost.coverQuality, 'original');
 
+  // 1b. downloadPost rejects non-export paths (strict export path allowlist)
+  assert.equal(h.MA.androidDownload.downloadPost('/admin/api/users', {}, 'bad.json', 'u-admin'), false);
+  assert.equal(rec.calls.downloadPost.length, 1);
+
   // 2. ComicInfo.xml export runs HEAD preflight then routes to downloadGet
   await h.click('#extmeta-ci-export-btn');
   assert.equal(findRequests(h, 'HEAD', '/admin/api/metadata/export-comicinfo-zip').length, 1);
@@ -422,6 +426,75 @@ test('30c-library-cover-reextract locks force re-extract controls and dispatches
   );
 });
 
+test('30c-library-cover-reextract treats non-queued 409 errors as real failures and keeps modal open with error toast', async (t) => {
+  const h = await bootSpaHarness({
+    url: '/admin?tab=libraries',
+    onApi: defaultAdminApi({
+      libraries: [
+        { id: 'lib-a', name: '本地库A', providerType: 'local', rootPath: '/comics/a', enabled: true },
+        { id: 'lib-b', name: '本地库B', providerType: 'local', rootPath: '/comics/b', enabled: true },
+      ],
+      onApi(req) {
+        if (req.pathname === '/admin/api/cover-jobs' && req.method === 'POST') {
+          if (req.body && req.body.libraryId === 'lib-a') {
+            return mockResponse(409, { code: 'COVER_JOB_START_FAILED', message: 'library is hidden' });
+          }
+          return mockResponse(409, { code: 'COVER_JOB_START_FAILED', message: 'database disk is full' });
+        }
+        return undefined;
+      },
+    }),
+  });
+  t.after(() => h.dispose());
+
+  await h.change('input[data-lib-select="lib-a"]', true);
+  await h.change('input[data-lib-select="lib-b"]', true);
+  await h.click('#lib-batch-standalone-btn');
+  await h.click('#lib-batch-cover');
+
+  const startBtn = h.assertNodePresent('#cover-start');
+  await h.click(startBtn);
+
+  // Modal must remain open, start button re-enabled, and error toast must report real failures (not "already queued").
+  h.assertNodePresent('#modal-backdrop');
+  assert.equal(startBtn.disabled, false);
+  const lastToast = h.toastHistory.at(-1);
+  assert.ok(lastToast, 'expected error toast on batch 409 failures');
+  assert.equal(lastToast.kind, 'error');
+  assert.match(lastToast.text, /批量启动首卷封面提取失败（2 个）/);
+  assert.match(lastToast.text, /library is hidden/);
+  assert.doesNotMatch(lastToast.text, /已在队列或运行中/);
+
+  // Explicit queued 409 (COVER_JOB_ALREADY_QUEUED or queued message) still counts as alreadyQueued.
+  const hQueued = await bootSpaHarness({
+    url: '/admin?tab=libraries',
+    onApi: defaultAdminApi({
+      libraries: [
+        { id: 'lib-q1', name: '队列库1', providerType: 'local', rootPath: '/comics/q1', enabled: true },
+        { id: 'lib-q2', name: '队列库2', providerType: 'local', rootPath: '/comics/q2', enabled: true },
+      ],
+      onApi(req) {
+        if (req.pathname === '/admin/api/cover-jobs' && req.method === 'POST') {
+          if (req.body && req.body.libraryId === 'lib-q1') {
+            return mockResponse(409, { code: 'COVER_JOB_ALREADY_QUEUED', message: 'busy' });
+          }
+          return mockResponse(409, { code: 'COVER_JOB_START_FAILED', message: 'thumbnail job is already queued or running for this library' });
+        }
+        return undefined;
+      },
+    }),
+  });
+  t.after(() => hQueued.dispose());
+  await hQueued.change('input[data-lib-select="lib-q1"]', true);
+  await hQueued.change('input[data-lib-select="lib-q2"]', true);
+  await hQueued.click('#lib-batch-standalone-btn');
+  await hQueued.click('#lib-batch-cover');
+  await hQueued.click('#cover-start');
+  const qToast = hQueued.toastHistory.at(-1);
+  assert.ok(qToast);
+  assert.match(qToast.text, /所选 2 个书库的首卷封面提取任务已在队列或运行中/);
+});
+
 // ---------------------------------------------------------------------------
 // 3. Cover Size Preset, Split Cache Card & SQLite Export Cover Quality (`45b`)
 // ---------------------------------------------------------------------------
@@ -481,9 +554,15 @@ test('45b-admin-cover-and-cache reads/saves cover_size_preset and splits derived
   await h.click('#confirm-ok-btn');
   assert.equal(findRequests(h, 'DELETE', '/admin/api/cache/thumbnail').length, 1);
 
-  // 5. bangumi clears directly via DELETE /admin/api/cache/bangumi
+  // 5. bangumi requires normal confirm modal before DELETE /admin/api/cache/bangumi
   await h.click('button[data-clear-cache="bangumi"]');
-  h.assertNodeAbsent('#confirm-backdrop');
+  const bgmConfirm = h.assertNodePresent('#confirm-backdrop');
+  assert.match(bgmConfirm.textContent, /bangumi/);
+  await h.click('#confirm-cancel-btn');
+  assert.equal(findRequests(h, 'DELETE', '/admin/api/cache/bangumi').length, 0);
+
+  await h.click('button[data-clear-cache="bangumi"]');
+  await h.click('#confirm-ok-btn');
   assert.equal(findRequests(h, 'DELETE', '/admin/api/cache/bangumi').length, 1);
 
   // 6. all requires double-confirm protecting custom covers & page favorites

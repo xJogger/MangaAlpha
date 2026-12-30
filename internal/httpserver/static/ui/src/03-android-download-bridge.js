@@ -1,5 +1,5 @@
 // Same-origin Android WebView download bridge (downloadGet / downloadPost / 384 KiB chunked Blob).
-// INVARIANT(§6.1)
+// INVARIANT(§6.1, §6.4)
 
 /** @param {MangaAlphaInternal} MA */
 (function (MA) {
@@ -8,6 +8,10 @@
   // 384 KiB raw slice (multiple of 3) encodes to exact 512 KiB Base64 without mid-stream padding.
   const BLOB_RAW_CHUNK_BYTES = 384 * 1024;
   const BASE64_CHAR_STEP = 0x8000;
+  const ALLOWED_DOWNLOAD_POST_PATHS = new Set([
+    '/admin/api/metadata/export-library-source',
+    '/admin/api/metadata/mappings/export',
+  ]);
 
   /** @returns {MangaAlphaAndroidBridge | null} */
   function getBridge() {
@@ -84,6 +88,8 @@
     if (!bridge || typeof bridge.downloadPost !== 'function') return false;
     const safePath = normalizeSameOriginPathOrUrl(path);
     if (!safePath) return false;
+    const pathname = safePath.split('?')[0].split('#')[0];
+    if (!ALLOWED_DOWNLOAD_POST_PATHS.has(pathname)) return false;
     let jsonBody = '{}';
     try {
       jsonBody = typeof payloadObj === 'string'
