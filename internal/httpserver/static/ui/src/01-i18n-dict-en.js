@@ -2,7 +2,6 @@
 /** @param {MangaAlphaInternal} MA */
 (function (MA) {
   'use strict';
-
   /** @returns {Record<string, string>} */
   function getCoreEnDict() {
     return {
@@ -1411,6 +1410,7 @@
       "COMICINFO_REFRESH_FAILED": "Failed to refresh ComicInfo metadata. Check archive accessibility and try again.",
       "CONN_REFUSED": "Connection refused by the target server. Verify the service and port.",
       "CONN_RESET": "The network connection was reset by the remote peer. Please retry.",
+      "COVER_JOBS_UNAVAILABLE": "The batch cover job service is not configured or temporarily unavailable.",
       "COVER_JOB_START_FAILED": "Failed to start the batch cover job. Another job may already be running.",
       "COVER_TOO_LARGE": "The uploaded cover image exceeds the maximum file size limit.",
       "COVER_WAIT_TIMEOUT": "Cover generation timed out in the foreground. Please retry shortly.",
