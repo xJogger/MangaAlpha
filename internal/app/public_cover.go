@@ -168,7 +168,6 @@ func (f *publicBangumiCoverFetcher) fetchCandidate(ctx context.Context, client *
 	if waitFn == nil {
 		waitFn = waitPublicCoverRetry
 	}
-	var lastErr error
 	for attempt := 0; ; attempt++ {
 		raw, retry, err := f.fetchCandidateAttempt(ctx, client, coverURL)
 		if err == nil {
@@ -177,12 +176,8 @@ func (f *publicBangumiCoverFetcher) fetchCandidate(ctx context.Context, client *
 		if !retry || attempt >= len(waits) {
 			return nil, err
 		}
-		lastErr = err
 		if wErr := waitFn(ctx, waits[attempt]); wErr != nil {
 			return nil, wErr
-		}
-		if lastErr == nil {
-			return nil, bangumi.ErrCoverUnavailable
 		}
 	}
 }

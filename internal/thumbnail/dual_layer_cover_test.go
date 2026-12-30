@@ -45,7 +45,7 @@ func makeNoisyJPEG(t *testing.T, w, h, quality int) []byte {
 	for y := 0; y < h; y++ {
 		for x := 0; x < w; x++ {
 			v := uint8((x*73 ^ y*151 ^ (x * y)) & 0xff)
-			img.SetRGBA(x, y, color.RGBA{R: v, G: uint8(v * 3), B: uint8(v * 7), A: 255})
+			img.SetRGBA(x, y, color.RGBA{R: v, G: v * 3, B: v * 7, A: 255})
 		}
 	}
 	var buf bytes.Buffer
