@@ -4,16 +4,156 @@
 package extmeta
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"fmt"
+	"image"
+	"image/color"
+	stddraw "image/draw"
+	"image/jpeg"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 
+	xdraw "golang.org/x/image/draw"
+
 	"github.com/xJogger/fake-komga-115/internal/database"
+	"github.com/xJogger/fake-komga-115/internal/einkimg"
 	"github.com/xJogger/fake-komga-115/internal/importedcover"
 )
+
+const (
+	CoverQualityDerived  = "derived"
+	CoverQualityOriginal = "original"
+
+	maxExportDerivedCoverBytes int64 = 1 << 20 // 1 MiB compact sharing cap
+)
+
+func initExportMetaV2SchemaWithQuality(ctx context.Context, db *sql.DB, coverMode, coverQuality string, includeProgress bool) error {
+	if err := initExportMetaV2Schema(ctx, db, coverMode, includeProgress); err != nil {
+		return err
+	}
+	if _, err := db.ExecContext(ctx, `INSERT OR REPLACE INTO meta(key, value) VALUES('cover_quality', ?)`, coverQuality); err != nil {
+		return fmt.Errorf("write export cover quality meta: %w", err)
+	}
+	return nil
+}
+
+// NormalizeExportCoverQuality validates and normalizes the SQLite export cover quality enum.
+func NormalizeExportCoverQuality(raw string) (string, error) {
+	q := strings.ToLower(strings.TrimSpace(raw))
+	if q == "" {
+		return CoverQualityDerived, nil
+	}
+	switch q {
+	case CoverQualityDerived, CoverQualityOriginal:
+		return q, nil
+	default:
+		return "", fmt.Errorf("%w: unsupported coverQuality %q", ErrInvalidConfig, raw)
+	}
+}
+
+type exportCoverConfig struct {
+	Quality     string
+	MaxEdge     int
+	JPEGQuality int
+}
+
+func (m *Manager) resolveExportCoverConfig(ctx context.Context, rawQuality string) exportCoverConfig {
+	quality, err := NormalizeExportCoverQuality(rawQuality)
+	if err != nil {
+		quality = CoverQualityDerived
+	}
+	preset := database.CoverSizePresetHD
+	if m != nil && m.store != nil {
+		if p, pErr := m.store.CoverSizePreset(ctx); pErr == nil {
+			preset = database.NormalizeCoverSizePreset(p)
+		}
+	}
+	maxEdge, jpegQ := exportDerivedSpecForPreset(preset)
+	return exportCoverConfig{Quality: quality, MaxEdge: maxEdge, JPEGQuality: jpegQ}
+}
+
+func exportDerivedSpecForPreset(preset string) (int, int) {
+	switch preset {
+	case database.CoverSizePresetCompact:
+		return 420, 78
+	case database.CoverSizePresetUHD:
+		return 800, 85
+	default:
+		return 600, 82
+	}
+}
+
+func finalizeExportCoverBlob(raw []byte, cfg exportCoverConfig) []byte {
+	if len(raw) == 0 || int64(len(raw)) > maxSQLiteBlobCoverBytes {
+		return nil
+	}
+	if cfg.Quality == CoverQualityOriginal {
+		return raw
+	}
+	return compactDerivedExportCover(raw, cfg.MaxEdge, cfg.JPEGQuality)
+}
+
+func compactDerivedExportCover(raw []byte, maxEdge, quality int) []byte {
+	if maxEdge <= 0 {
+		maxEdge = 600
+	}
+	if quality <= 0 || quality > 100 {
+		quality = 82
+	}
+	imgCfg, _, err := einkimg.CheckImageSafe(raw)
+	if err != nil {
+		return nil
+	}
+	if imgCfg.Width <= maxEdge && imgCfg.Height <= maxEdge && int64(len(raw)) <= maxExportDerivedCoverBytes {
+		return raw
+	}
+	src, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil
+	}
+	dstW, dstH := exportScaledDims(imgCfg.Width, imgCfg.Height, maxEdge)
+	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	stddraw.Draw(dst, dst.Bounds(), &image.Uniform{C: color.White}, image.Point{}, stddraw.Src)
+	if dstW != imgCfg.Width || dstH != imgCfg.Height {
+		xdraw.CatmullRom.Scale(dst, dst.Bounds(), src, src.Bounds(), stddraw.Over, nil)
+	} else {
+		stddraw.Draw(dst, dst.Bounds(), src, src.Bounds().Min, stddraw.Over)
+	}
+	return encodeExportJPEGWithinCap(dst, quality)
+}
+
+func exportScaledDims(width, height, maxEdge int) (int, int) {
+	if width <= 0 || height <= 0 || maxEdge <= 0 || (width <= maxEdge && height <= maxEdge) {
+		return width, height
+	}
+	if width >= height {
+		return maxEdge, max(1, (height*maxEdge+width/2)/width)
+	}
+	return max(1, (width*maxEdge+height/2)/height), maxEdge
+}
+
+func encodeExportJPEGWithinCap(dst image.Image, initialQuality int) []byte {
+	qualities := []int{initialQuality}
+	for _, fallback := range []int{70, 55, 42} {
+		if fallback < initialQuality {
+			qualities = append(qualities, fallback)
+		}
+	}
+	for _, q := range qualities {
+		var buf bytes.Buffer
+		if err := jpeg.Encode(&buf, dst, &jpeg.Options{Quality: q}); err != nil {
+			return nil
+		}
+		if int64(buf.Len()) <= maxExportDerivedCoverBytes {
+			return buf.Bytes()
+		}
+	}
+	return nil
+}
 
 var (
 	exportBangumiOrigTiers = []string{database.BangumiCoverTierLarge, database.BangumiCoverTierCommon}
@@ -32,15 +172,15 @@ type exportCoverCandidate struct {
 //  1. Custom / imported covers
 //  2. Scraped / Bangumi / extmeta disk-cached covers (zero network fetches)
 //  3. Local thumbnail cache directory already-extracted covers (originals first, legacy fallback; zero archive unpacking)
-func (m *Manager) readExportSeriesCover(ctx context.Context, s exportSeriesRow, sm exportSeriesMeta, books []exportBookRow) []byte {
+func (m *Manager) readExportSeriesCover(ctx context.Context, s exportSeriesRow, sm exportSeriesMeta, books []exportBookRow, cfg exportCoverConfig) []byte {
 	candidates := m.loadSeriesCoverCandidates(ctx, s.ID)
 	if raw := m.readExportSeriesTier1Cover(s, books, candidates); len(raw) > 0 {
-		return raw
+		return finalizeExportCoverBlob(raw, cfg)
 	}
 	if raw := m.readExportSeriesTier2Cover(sm, candidates); len(raw) > 0 {
-		return raw
+		return finalizeExportCoverBlob(raw, cfg)
 	}
-	return m.readExportSeriesTier3Cover(ctx, s.ID, books)
+	return finalizeExportCoverBlob(m.readExportSeriesTier3Cover(ctx, s.ID, books), cfg)
 }
 
 func (m *Manager) readExportSeriesTier1Cover(s exportSeriesRow, books []exportBookRow, candidates []exportCoverCandidate) []byte {
@@ -82,15 +222,15 @@ func (m *Manager) readExportSeriesTier3Cover(ctx context.Context, seriesID strin
 }
 
 // readExportBookCover strictly reads pre-cached single-volume covers on disk in 3-tier priority.
-func (m *Manager) readExportBookCover(ctx context.Context, b exportBookRow) []byte {
+func (m *Manager) readExportBookCover(ctx context.Context, b exportBookRow, cfg exportCoverConfig) []byte {
 	candidates := m.loadBookCoverCandidates(ctx, b.ID)
 	if raw := m.readExportBookTier1Cover(b, candidates); len(raw) > 0 {
-		return raw
+		return finalizeExportCoverBlob(raw, cfg)
 	}
 	if raw := m.readExportBookTier2Cover(b, candidates); len(raw) > 0 {
-		return raw
+		return finalizeExportCoverBlob(raw, cfg)
 	}
-	return m.readExportBookTier3Cover(ctx, b.ID)
+	return finalizeExportCoverBlob(m.readExportBookTier3Cover(ctx, b.ID), cfg)
 }
 
 func (m *Manager) readExportBookTier1Cover(b exportBookRow, candidates []exportCoverCandidate) []byte {

@@ -1017,6 +1017,7 @@ func (s *Server) exportLibraryMetadataSource(w http.ResponseWriter, r *http.Requ
 	var req struct {
 		LibraryIDs             []string `json:"libraryIds"`
 		CoverMode              string   `json:"coverMode"`
+		CoverQuality           string   `json:"coverQuality"`
 		IncludeReadingProgress bool     `json:"includeReadingProgress"`
 		SourceName             string   `json:"sourceName"`
 	}
@@ -1025,6 +1026,11 @@ func (s *Server) exportLibraryMetadataSource(w http.ResponseWriter, r *http.Requ
 	}
 	ctx := r.Context()
 	coverMode, err := extmeta.NormalizeExportCoverMode(req.CoverMode)
+	if err != nil {
+		s.metadataError(w, err)
+		return
+	}
+	coverQuality, err := extmeta.NormalizeExportCoverQuality(req.CoverQuality)
 	if err != nil {
 		s.metadataError(w, err)
 		return
@@ -1064,6 +1070,7 @@ func (s *Server) exportLibraryMetadataSource(w http.ResponseWriter, r *http.Requ
 	stats, err := s.metadata.ExportLibraryToSQLite(ctx, tmpPath, extmeta.LibraryExportOptions{
 		LibraryIDs:             req.LibraryIDs,
 		CoverMode:              coverMode,
+		CoverQuality:           coverQuality,
 		IncludeReadingProgress: req.IncludeReadingProgress,
 		ProgressUserID:         database.UserIDFromContext(ctx),
 	})
@@ -1094,6 +1101,7 @@ func (s *Server) convertLibraryMetadataSource(w http.ResponseWriter, r *http.Req
 	var req struct {
 		LibraryIDs             []string `json:"libraryIds"`
 		CoverMode              string   `json:"coverMode"`
+		CoverQuality           string   `json:"coverQuality"`
 		IncludeReadingProgress bool     `json:"includeReadingProgress"`
 		SourceName             string   `json:"sourceName"`
 		PinToTop               *bool    `json:"pinToTop"`
@@ -1104,6 +1112,11 @@ func (s *Server) convertLibraryMetadataSource(w http.ResponseWriter, r *http.Req
 	}
 	ctx := r.Context()
 	coverMode, err := extmeta.NormalizeExportCoverMode(req.CoverMode)
+	if err != nil {
+		s.metadataError(w, err)
+		return
+	}
+	coverQuality, err := extmeta.NormalizeExportCoverQuality(req.CoverQuality)
 	if err != nil {
 		s.metadataError(w, err)
 		return
@@ -1137,6 +1150,7 @@ func (s *Server) convertLibraryMetadataSource(w http.ResponseWriter, r *http.Req
 		LibraryExportOptions: extmeta.LibraryExportOptions{
 			LibraryIDs:             req.LibraryIDs,
 			CoverMode:              coverMode,
+			CoverQuality:           coverQuality,
 			IncludeReadingProgress: req.IncludeReadingProgress,
 			ProgressUserID:         database.UserIDFromContext(ctx),
 		},

@@ -14,6 +14,7 @@
     bindMetadataDataToolsCards, renderMetadataDataToolsCardsHTML,
   } = MA.shelf;
   const { runAdminSubRender } = MA.admin;
+  const renderLibraryExportCoverQualityHTML = (...a) => MA.admin.renderLibraryExportCoverQualityHTML(...a), syncLibraryExportCoverQuality = (...a) => MA.admin.syncLibraryExportCoverQuality(...a);
   // </shard-imports>
 
   // --- Admin Bangumi Scraper Center ---
@@ -276,19 +277,18 @@
     return 'https://github.com/BlackMuseCode/mangaalpha-metadata-repo';
   }
 
-  function extTriggerBlobDownload(filename, content) {
-    if (typeof Blob === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
-      return false;
+  async function extTriggerBlobDownload(filename, content, mimeType) {
+    const type = mimeType || 'application/x-ndjson;charset=utf-8';
+    const ad = typeof MA === 'object' && MA && MA.androidDownload;
+    if (ad && typeof ad.hasBlobBridge === 'function' && ad.hasBlobBridge()) {
+      const contentType = (content && typeof content === 'object' && content.type) || type;
+      return ad.downloadBlob(content, filename, contentType);
     }
-    const blob = content instanceof Blob ? content : new Blob([String(content || '')], { type: 'application/x-ndjson;charset=utf-8' });
+    if (typeof Blob === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return false;
+    const blob = content instanceof Blob ? content : new Blob([String(content || '')], { type });
     const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    a.style.display = 'none';
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+    const a = document.createElement('a'); a.href = url; a.download = filename; a.style.display = 'none';
+    document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => { try { URL.revokeObjectURL(url); } catch (_) {} }, 1500);
     return true;
   }
@@ -628,26 +628,36 @@
     return read;
   }
 
+  function extTryAndroidPost(url, payload, fallback) {
+    const ad = typeof MA === 'object' && MA && MA.androidDownload;
+    if (!ad || typeof ad.downloadPost !== 'function') return false;
+    const uid = (typeof currentUserId === 'function' ? currentUserId() : '') || (typeof state === 'object' && state && state.auth && state.auth.userId) || '';
+    return ad.downloadPost(url, payload, fallback, uid);
+  }
+  const extExportQualityHTML = (draft, saved) => (typeof renderLibraryExportCoverQualityHTML === 'function'
+    ? renderLibraryExportCoverQualityHTML({ coverMode: draft.coverMode, coverQuality: saved && saved.coverQuality })
+    : '');
+  const extReadExportQuality = (cEl, qEl) => (!qEl ? '' : (typeof syncLibraryExportCoverQuality === 'function' ? syncLibraryExportCoverQuality(cEl, qEl) : qEl.value));
+  const extWithExportQuality = (base, q, onlyOrig) => (q && (!onlyOrig || q === 'original') ? Object.assign({}, base, { coverQuality: q }) : base);
+
+  async function extFetchPostBlob(url, payload, failMsg) {
+    if (typeof fetchAuthenticatedBlob === 'function') return fetchAuthenticatedBlob(url, { method: 'POST', body: payload });
+    const uid = (typeof currentUserId === 'function' ? currentUserId() : '') || (typeof state === 'object' && state && state.auth && state.auth.userId) || '';
+    const headers = { 'Content-Type': 'application/json', 'X-FK115-UI': '1', ...(uid ? { 'X-FK115-User-Id': uid } : {}) };
+    const resp = await fetch(url, { method: 'POST', credentials: 'same-origin', headers, body: JSON.stringify(payload) });
+    if (!resp.ok) { let msg = failMsg(resp.status); try { const j = await resp.json(); if (j && j.message) msg = j.message; } catch (_) {} throw new Error(msg); }
+    return { blob: await resp.blob(), resp };
+  }
+
   async function extPostBlobDownload(url, payload, fallback, okMsg, setBusy) {
     const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     if (setBusy) setBusy(true);
     try {
-      let blob;
-      let resp;
-      if (typeof fetchAuthenticatedBlob === 'function') {
-        const res = await fetchAuthenticatedBlob(url, { method: 'POST', body: payload });
-        blob = res.blob;
-        resp = res.resp;
-      } else {
-        const uid = (typeof currentUserId === 'function' ? currentUserId() : '') || (typeof state === 'object' && state && state.auth && state.auth.userId) || '';
-        const headers = { 'Content-Type': 'application/json', 'X-FK115-UI': '1', ...(uid ? { 'X-FK115-User-Id': uid } : {}) };
-        resp = await fetch(url, { method: 'POST', credentials: 'same-origin', headers, body: JSON.stringify(payload) });
-        if (!resp.ok) { let msg = _t('导出失败 ({status})', { status: resp.status }); try { const j = await resp.json(); if (j && j.message) msg = j.message; } catch (_) {} throw new Error(msg); }
-        blob = await resp.blob();
-      }
+      if (extTryAndroidPost(url, payload, fallback)) { toast(okMsg); return; }
+      const { blob, resp } = await extFetchPostBlob(url, payload, (status) => _t('导出失败 ({status})', { status }));
       const cd = resp.headers && typeof resp.headers.get === 'function' ? (resp.headers.get('Content-Disposition') || '') : '';
       const m = cd.match(/filename="([^"]+)"/i);
-      if (!extTriggerBlobDownload(m ? m[1] : fallback, blob)) throw new Error(_t('当前环境不支持浏览器 Blob 下载'));
+      if (!(await extTriggerBlobDownload(m ? m[1] : fallback, blob, 'application/octet-stream'))) throw new Error(_t('当前环境不支持浏览器 Blob 下载'));
       toast(okMsg);
     } catch (err) {
       if ((typeof isAbortError === 'function' && isAbortError(err)) || (err && err.name === 'AbortError') || (err && err.recovered)) return;
@@ -658,12 +668,8 @@
   function renderLibrarySourceExportCardHTML(libs) {
     const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     const pLibs = (Array.isArray(libs) ? libs : []).filter((l) => Boolean(l && (typeof isPhysicalArchiveProvider === 'function' ? isPhysicalArchiveProvider(l.providerType) : (l.providerType !== 'union' && l.providerType !== 'remote_ma' && l.providerType !== 'suwayomi'))));
-    const prevCover = document.getElementById('extmeta-libexp-cover-mode');
-    const prevProg = document.getElementById('extmeta-libexp-progress');
-    const prevPin = document.getElementById('extmeta-libexp-pin');
-    const prevName = document.getElementById('extmeta-libexp-name');
-    const saved = (typeof state === 'object' && state && state.extMetaLibExportDraft) || {};
-    const libD = extReadPhysLibDraft('libexp', 'extMetaLibExportDraft');
+    const prevCover = document.getElementById('extmeta-libexp-cover-mode'), prevProg = document.getElementById('extmeta-libexp-progress'), prevPin = document.getElementById('extmeta-libexp-pin'), prevName = document.getElementById('extmeta-libexp-name');
+    const saved = (typeof state === 'object' && state && state.extMetaLibExportDraft) || {}, libD = extReadPhysLibDraft('libexp', 'extMetaLibExportDraft');
     const draft = {
       coverMode: prevCover ? prevCover.value : (saved.coverMode || 'all_covers'),
       includeReadingProgress: prevProg ? Boolean(prevProg.checked) : Boolean(saved.includeReadingProgress),
@@ -683,6 +689,7 @@
             <option value="none" ${draft.coverMode === 'none' ? 'selected' : ''}>${esc(_t('不含封面'))}</option>
           </select>
         </div>
+        ${extExportQualityHTML(draft, saved)}
         <div class="field" style="margin:0"><label for="extmeta-libexp-name">${esc(_t('离线源名称（可选）'))}</label><input type="text" id="extmeta-libexp-name" value="${esc(draft.sourceName)}" placeholder="${esc(_t('留空自动按日期命名'))}"></div>
       </div>
       <div class="field" style="margin-bottom:6px"><label class="check-row"><input type="checkbox" id="extmeta-libexp-progress" ${draft.includeReadingProgress ? 'checked' : ''}><span>${esc(_t('包含阅读进度记忆（自用迁移勾选；对外分享请保持不勾选）'))}</span></label></div>
@@ -1091,33 +1098,18 @@
           dlBtn.disabled = true;
           try {
             if (ndjsonText) {
-              if (!extTriggerBlobDownload('mangaalpha-mappings.ndjson', ndjsonText)) {
+              if (!(await extTriggerBlobDownload('mangaalpha-mappings.ndjson', ndjsonText, 'application/x-ndjson;charset=utf-8'))) {
                 throw new Error(_t('当前环境不支持浏览器 Blob 下载'));
               }
               toast(_t('已导出 {count} 条脱敏映射 (.ndjson)', { count }));
               return;
             }
-            let blob;
-            if (typeof fetchAuthenticatedBlob === 'function') {
-              const res = await fetchAuthenticatedBlob('/admin/api/metadata/mappings/export', {
-                method: 'POST',
-                body: Object.assign({}, exportPayload, { preview: false }),
-              });
-              blob = res.blob;
-            } else {
-              const uid = (typeof state === 'object' && state && state.auth && state.auth.userId) || '';
-              const headers = { 'Content-Type': 'application/json', 'X-FK115-UI': '1' };
-              if (uid) headers['X-FK115-User-Id'] = uid;
-              const resp = await fetch('/admin/api/metadata/mappings/export', {
-                method: 'POST',
-                credentials: 'same-origin',
-                headers,
-                body: JSON.stringify(Object.assign({}, exportPayload, { preview: false })),
-              });
-              if (!resp.ok) throw new Error(_t('导出下载失败 ({status})', { status: resp.status }));
-              blob = await resp.blob();
+            const bodyObj = Object.assign({}, exportPayload, { preview: false });
+            if (extTryAndroidPost('/admin/api/metadata/mappings/export', bodyObj, 'mangaalpha-mappings.ndjson')) {
+              toast(_t('脱敏映射包已开始下载')); return;
             }
-            if (!extTriggerBlobDownload('mangaalpha-mappings.ndjson', blob)) {
+            const { blob } = await extFetchPostBlob('/admin/api/metadata/mappings/export', bodyObj, (status) => _t('导出下载失败 ({status})', { status }));
+            if (!(await extTriggerBlobDownload('mangaalpha-mappings.ndjson', blob, 'application/x-ndjson;charset=utf-8'))) {
               throw new Error(_t('当前环境不支持浏览器 Blob 下载'));
             }
             toast(_t('脱敏映射包已开始下载'));
@@ -1135,42 +1127,40 @@
 
   function bindLibrarySourceExportCard(body, onConverted) {
     const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
-    const coverEl = document.getElementById('extmeta-libexp-cover-mode');
-    const progEl = document.getElementById('extmeta-libexp-progress');
-    const pinEl = document.getElementById('extmeta-libexp-pin');
-    const nameEl = document.getElementById('extmeta-libexp-name');
-    const convertBtn = document.getElementById('extmeta-libexp-convert-btn');
-    const downloadBtn = document.getElementById('extmeta-libexp-download-btn');
+    const coverEl = document.getElementById('extmeta-libexp-cover-mode'), qualityEl = document.getElementById('ext-lib-export-cover-quality');
+    const progEl = document.getElementById('extmeta-libexp-progress'), pinEl = document.getElementById('extmeta-libexp-pin'), nameEl = document.getElementById('extmeta-libexp-name');
+    const convertBtn = document.getElementById('extmeta-libexp-convert-btn'), downloadBtn = document.getElementById('extmeta-libexp-download-btn');
     if (!convertBtn && !downloadBtn) return;
     const readDraft = extBindPhysLibChecks(body, 'libexp', 'extMetaLibExportDraft', () => ({
       coverMode: coverEl ? coverEl.value : 'all_covers',
+      coverQuality: extReadExportQuality(coverEl, qualityEl),
       includeReadingProgress: progEl ? Boolean(progEl.checked) : false,
       pinToTop: pinEl ? Boolean(pinEl.checked) : true,
       sourceName: nameEl ? nameEl.value.trim() : '',
     }));
+    extReadExportQuality(coverEl, qualityEl);
     const setBusy = (busy) => { if (convertBtn && convertBtn.isConnected) convertBtn.disabled = busy; if (downloadBtn && downloadBtn.isConnected) downloadBtn.disabled = busy; };
-    [coverEl, progEl, pinEl, nameEl].forEach((el) => { if (el) el.onchange = readDraft; });
+    [coverEl, qualityEl, progEl, pinEl, nameEl].forEach((el) => { if (el) el.onchange = readDraft; });
     if (nameEl) nameEl.oninput = readDraft;
     if (convertBtn) convertBtn.onclick = async () => {
       const d = readDraft();
       setBusy(true);
       try {
-        const res = await api('/admin/api/metadata/convert-library-source', { method: 'POST', body: { libraryIds: d.libraryIds, coverMode: d.coverMode, includeReadingProgress: d.includeReadingProgress, pinToTop: d.pinToTop, sourceName: d.sourceName } });
+        const res = await api('/admin/api/metadata/convert-library-source', { method: 'POST', body: extWithExportQuality({ libraryIds: d.libraryIds, coverMode: d.coverMode, includeReadingProgress: d.includeReadingProgress, pinToTop: d.pinToTop, sourceName: d.sourceName }, d.coverQuality, true) });
         const progPart = Number(res.progressCount || 0) > 0 ? _t(' · {count} 条阅读进度', { count: Number(res.progressCount).toLocaleString() }) : '';
         const pinPart = res.pinnedToTop ? _t('（已置顶第 1 优先级）') : '';
         toast(_t('已转为离线源「{name}」：{series} 部作品 · {covers} 张封面{progress}{pinned}', {
           name: res.sourceName || d.sourceName || _t('书库离线源'),
           series: Number(res.seriesCount || 0).toLocaleString(),
           covers: Number(res.coverCount || 0).toLocaleString(),
-          progress: progPart,
-          pinned: pinPart,
+          progress: progPart, pinned: pinPart,
         }));
         if (onConverted) onConverted();
       } catch (err) { toast(err.message, 'error'); } finally { setBusy(false); }
     };
     if (downloadBtn) downloadBtn.onclick = () => {
       const d = readDraft();
-      return extPostBlobDownload('/admin/api/metadata/export-library-source', { libraryIds: d.libraryIds, coverMode: d.coverMode, includeReadingProgress: d.includeReadingProgress, sourceName: d.sourceName }, 'mangaalpha-library-meta.sqlite', _t('离线元数据 .sqlite 文件已开始下载'), setBusy);
+      return extPostBlobDownload('/admin/api/metadata/export-library-source', extWithExportQuality({ libraryIds: d.libraryIds, coverMode: d.coverMode, includeReadingProgress: d.includeReadingProgress, sourceName: d.sourceName }, d.coverQuality, false), 'mangaalpha-library-meta.sqlite', _t('离线元数据 .sqlite 文件已开始下载'), setBusy);
     };
   }
 

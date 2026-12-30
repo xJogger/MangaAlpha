@@ -1838,10 +1838,8 @@
     clearPendingProgressForBooks, clearPendingProgressForSeries, replayPendingProgressQueue,
   });
   try { delete window.__MA_INTERNAL__; } catch (_) { window.__MA_INTERNAL__ = undefined; }
-  Object.freeze(MA.core);
-  Object.freeze(MA.i18n);
-  Object.freeze(MA.shelf);
-  Object.freeze(MA.admin);
+  Object.freeze(MA.core); Object.freeze(MA.i18n); Object.freeze(MA.shelf);
+  Object.freeze(MA.admin); if (MA.androidDownload) Object.freeze(MA.androidDownload);
   Object.freeze(MA);
   // </shard-exports>
 

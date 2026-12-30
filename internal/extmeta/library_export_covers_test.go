@@ -3,9 +3,18 @@ package extmeta
 import (
 	"bytes"
 	"database/sql"
+	"errors"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
+	"net/http"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+
+	"github.com/xJogger/fake-komga-115/internal/database"
 )
 
 func TestLibraryExportDualLayerCoversPreferOriginalsWithLegacyFallback(t *testing.T) {
@@ -188,5 +197,254 @@ WHERE e.title = ?`, seriesTitle).Scan(&got); err != nil {
 		if !bytes.Equal(got, wantBytes) {
 			t.Fatalf("book cover in %q mismatch: got %d bytes, want %d bytes", seriesTitle, len(got), len(wantBytes))
 		}
+	}
+}
+
+type failNetworkRoundTripper struct {
+	calls atomic.Int64
+}
+
+func (f *failNetworkRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	f.calls.Add(1)
+	return nil, errors.New("unexpected outbound network fetch during offline export")
+}
+
+func makeSizedTestImage(t *testing.T, w, h int, asPNG bool) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, color.RGBA{
+				R: uint8((x * 255) / max(1, w)),
+				G: uint8((y * 255) / max(1, h)),
+				B: uint8(((x + y) * 127) / max(1, w+h)),
+				A: 255,
+			})
+		}
+	}
+	var buf bytes.Buffer
+	if asPNG {
+		if err := png.Encode(&buf, img); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 92}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return buf.Bytes()
+}
+
+func TestLibraryExportCoverQualityDerivedVsOriginalZeroUnpackZeroNetwork(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// Verify NormalizeExportCoverQuality enum validation.
+	for _, tc := range []struct {
+		in      string
+		want    string
+		wantErr bool
+	}{
+		{"", CoverQualityDerived, false},
+		{"derived", CoverQualityDerived, false},
+		{"ORIGINAL", CoverQualityOriginal, false},
+		{"4k", "", true},
+		{"raw", "", true},
+	} {
+		got, err := NormalizeExportCoverQuality(tc.in)
+		if tc.wantErr {
+			if !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("NormalizeExportCoverQuality(%q) err=%v, want ErrInvalidConfig", tc.in, err)
+			}
+		} else if err != nil || got != tc.want {
+			t.Fatalf("NormalizeExportCoverQuality(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+
+	netTrap := &failNetworkRoundTripper{}
+	store, manager, dataDir := newTestManager(t, ManagerOptions{
+		HTTPClient: &http.Client{Transport: netTrap},
+	})
+
+	// High-res masters: 1200x1800 PNG local series master, 1000x1500 JPEG custom book cover, 900x1200 JPEG Bangumi large master.
+	hiResSeriesMaster := makeSizedTestImage(t, 1200, 1800, true)
+	hiResCustomBook := makeSizedTestImage(t, 1000, 1500, false)
+	hiResBgmLarge := makeSizedTestImage(t, 900, 1200, false)
+
+	origSeriesDir := filepath.Join(dataDir, "thumbnails", "originals", "series")
+	bookCoversDir := filepath.Join(dataDir, "book-covers")
+	bgmOrigDir := filepath.Join(dataDir, "thumbnails", "bangumi", "originals")
+	for _, dir := range []string{origSeriesDir, bookCoversDir, bgmOrigDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(origSeriesDir, "s_hi.png"), hiResSeriesMaster, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bookCoversDir, "custom_hi.jpg"), hiResCustomBook, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bgmOrigDir, "bgm_9001.large.jpg"), hiResBgmLarge, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Point library root at a nonexistent path (zero archive files on disk -> proves zero unpacking).
+	missingRoot := filepath.Join(t.TempDir(), "nonexistent-archives")
+	now := "2026-12-30T10:00:00Z"
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO libraries(id,name,root_cid,provider_type,root_path,enabled,created_at,updated_at) VALUES
+  ('lib_q','QualityLib','root_q','local',?,1,?,?);
+
+INSERT INTO series(id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id) VALUES
+  ('s_hi_local','lib_q','c1','HiResLocal','HiResLocal',2,?,?,'scan1'),
+  ('s_hi_bgm','lib_q','c2','HiResBgm','HiResBgm',1,?,?,'scan1');
+
+INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code,number_sort,created_at,updated_at,seen_scan_id) VALUES
+  ('b_hi_1','s_hi_local','lib_q','f1','c1','Vol01.cbz',100,'',1,?,?,'scan1'),
+  ('b_hi_1b','s_hi_local','lib_q','f1b','c1','Vol02.cbz',100,'',2,?,?,'scan1'),
+  ('b_hi_2','s_hi_bgm','lib_q','f2','c2','Vol01.cbz',100,'',1,?,?,'scan1');
+
+INSERT INTO series_metadata(series_id,title,bgm_subject_id,updated_at) VALUES
+  ('s_hi_local','HiResLocalTitle',0,?),
+  ('s_hi_bgm','HiResBgmTitle',9001,?);
+
+INSERT INTO series_thumbnails(series_id,source_book_id,source_version,path,media_type,width,height,size,created_at,updated_at) VALUES
+  ('s_hi_local','b_hi_1','v1','s_hi.png','image/png',1200,1800,?, ?, ?);
+
+INSERT INTO book_metadata(book_id,title,custom_cover_path,updated_at) VALUES
+  ('b_hi_1','Vol 1','custom_hi.jpg',?);
+`,
+		missingRoot, now, now,
+		now, now, now, now,
+		now, now, now, now, now, now,
+		now, now,
+		len(hiResSeriesMaster), now, now,
+		now,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. coverQuality="original" preserves exact master bytes & full dimensions.
+	origDBPath := filepath.Join(t.TempDir(), "export-original.sqlite")
+	origStats, err := manager.ExportLibraryToSQLite(ctx, origDBPath, LibraryExportOptions{
+		LibraryIDs:   []string{"lib_q"},
+		CoverMode:    ExportCoverModeAll,
+		CoverQuality: CoverQualityOriginal,
+	})
+	if err != nil {
+		t.Fatalf("ExportLibraryToSQLite(original): %v", err)
+	}
+	if origStats.CoverCount != 3 {
+		t.Fatalf("original CoverCount = %d, want 3", origStats.CoverCount)
+	}
+	origDB, err := sql.Open("sqlite", origDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer origDB.Close()
+
+	var metaQuality string
+	if err := origDB.QueryRowContext(ctx, `SELECT value FROM meta WHERE key='cover_quality'`).Scan(&metaQuality); err != nil || metaQuality != CoverQualityOriginal {
+		t.Fatalf("original meta.cover_quality = %q err=%v, want %q", metaQuality, err, CoverQualityOriginal)
+	}
+	var gotLocalOrig, gotBgmOrig, gotBookOrig []byte
+	if err := origDB.QueryRowContext(ctx, `SELECT cover_blob FROM entries WHERE title='HiResLocalTitle'`).Scan(&gotLocalOrig); err != nil {
+		t.Fatal(err)
+	}
+	if err := origDB.QueryRowContext(ctx, `SELECT cover_blob FROM entries WHERE title='HiResBgmTitle'`).Scan(&gotBgmOrig); err != nil {
+		t.Fatal(err)
+	}
+	if err := origDB.QueryRowContext(ctx, `SELECT cover_blob FROM books WHERE title='Vol 1'`).Scan(&gotBookOrig); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotLocalOrig, hiResSeriesMaster) {
+		t.Fatalf("original local series cover was altered: got %d bytes, want %d", len(gotLocalOrig), len(hiResSeriesMaster))
+	}
+	if !bytes.Equal(gotBgmOrig, hiResBgmLarge) {
+		t.Fatalf("original bangumi cover was altered: got %d bytes, want %d", len(gotBgmOrig), len(hiResBgmLarge))
+	}
+	if !bytes.Equal(gotBookOrig, hiResCustomBook) {
+		t.Fatalf("original custom book cover was altered: got %d bytes, want %d", len(gotBookOrig), len(hiResCustomBook))
+	}
+
+	// 2. coverQuality="derived" (default) downscales high-res masters to active hd preset (600px) JPEG <= 1 MiB.
+	derivedDBPath := filepath.Join(t.TempDir(), "export-derived.sqlite")
+	derivedStats, err := manager.ExportLibraryToSQLite(ctx, derivedDBPath, LibraryExportOptions{
+		LibraryIDs: []string{"lib_q"},
+		CoverMode:  ExportCoverModeAll,
+	})
+	if err != nil {
+		t.Fatalf("ExportLibraryToSQLite(derived): %v", err)
+	}
+	if derivedStats.CoverCount != 3 {
+		t.Fatalf("derived CoverCount = %d, want 3", derivedStats.CoverCount)
+	}
+	derivedDB, err := sql.Open("sqlite", derivedDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer derivedDB.Close()
+
+	if err := derivedDB.QueryRowContext(ctx, `SELECT value FROM meta WHERE key='cover_quality'`).Scan(&metaQuality); err != nil || metaQuality != CoverQualityDerived {
+		t.Fatalf("derived meta.cover_quality = %q err=%v, want %q", metaQuality, err, CoverQualityDerived)
+	}
+	checkDerivedDims := func(label string, blob []byte, wantW, wantH int) {
+		t.Helper()
+		if int64(len(blob)) == 0 || int64(len(blob)) > maxExportDerivedCoverBytes {
+			t.Fatalf("%s derived blob size = %d, want (0, %d]", label, len(blob), maxExportDerivedCoverBytes)
+		}
+		cfg, format, err := image.DecodeConfig(bytes.NewReader(blob))
+		if err != nil || format != "jpeg" || cfg.Width != wantW || cfg.Height != wantH {
+			t.Fatalf("%s derived image = %s %dx%d err=%v, want jpeg %dx%d", label, format, cfg.Width, cfg.Height, err, wantW, wantH)
+		}
+	}
+	var gotLocalDer, gotBgmDer, gotBookDer []byte
+	if err := derivedDB.QueryRowContext(ctx, `SELECT cover_blob FROM entries WHERE title='HiResLocalTitle'`).Scan(&gotLocalDer); err != nil {
+		t.Fatal(err)
+	}
+	if err := derivedDB.QueryRowContext(ctx, `SELECT cover_blob FROM entries WHERE title='HiResBgmTitle'`).Scan(&gotBgmDer); err != nil {
+		t.Fatal(err)
+	}
+	if err := derivedDB.QueryRowContext(ctx, `SELECT cover_blob FROM books WHERE title='Vol 1'`).Scan(&gotBookDer); err != nil {
+		t.Fatal(err)
+	}
+	checkDerivedDims("local series", gotLocalDer, 400, 600)
+	checkDerivedDims("bangumi series", gotBgmDer, 450, 600)
+	checkDerivedDims("custom book", gotBookDer, 400, 600)
+
+	// 3. Switching active preset to compact (420px) is respected by coverQuality="derived".
+	if _, _, err := store.SetCoverSizePreset(ctx, database.CoverSizePresetCompact); err != nil {
+		t.Fatal(err)
+	}
+	compactDBPath := filepath.Join(t.TempDir(), "export-compact.sqlite")
+	if _, err := manager.ExportLibraryToSQLite(ctx, compactDBPath, LibraryExportOptions{
+		LibraryIDs:   []string{"lib_q"},
+		CoverMode:    ExportCoverModeSeriesOnly,
+		CoverQuality: CoverQualityDerived,
+	}); err != nil {
+		t.Fatalf("ExportLibraryToSQLite(compact derived): %v", err)
+	}
+	compactDB, err := sql.Open("sqlite", compactDBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer compactDB.Close()
+	var gotCompactLocal []byte
+	if err := compactDB.QueryRowContext(ctx, `SELECT cover_blob FROM entries WHERE title='HiResLocalTitle'`).Scan(&gotCompactLocal); err != nil {
+		t.Fatal(err)
+	}
+	checkDerivedDims("compact local series", gotCompactLocal, 280, 420)
+
+	// 4. Invalid coverQuality fails closed with ErrInvalidConfig.
+	if _, err := manager.ExportLibraryToSQLite(ctx, filepath.Join(t.TempDir(), "bad.sqlite"), LibraryExportOptions{
+		CoverQuality: "ultra",
+	}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("invalid coverQuality err=%v, want ErrInvalidConfig", err)
+	}
+
+	// 5. Prove 0 outbound network requests across all exports.
+	if calls := netTrap.calls.Load(); calls != 0 {
+		t.Fatalf("expected 0 outbound network fetches during offline export, got %d", calls)
 	}
 }

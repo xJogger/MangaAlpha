@@ -2396,6 +2396,12 @@
     return query ? `${baseUrl}?${query}` : baseUrl;
   }
 
+  function extDispatchNativeGetDownload(downloadUrl, fname) {
+    if (typeof MA === 'object' && MA && MA.androidDownload && MA.androidDownload.downloadGet(downloadUrl, fname)) return;
+    const a = document.createElement('a'); a.href = downloadUrl; a.download = fname; a.rel = 'noopener'; a.style.display = 'none';
+    document.body.appendChild(a); a.click(); a.remove();
+  }
+
   async function extNativeStreamDownload(baseUrl, params, fallback, okMsg, setBusy) {
     const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     if (setBusy) setBusy(true);
@@ -2418,14 +2424,7 @@
       }
       const cd = resp.headers && typeof resp.headers.get === 'function' ? (resp.headers.get('Content-Disposition') || '') : '';
       const m = cd.match(/filename="([^"]+)"/i);
-      const a = document.createElement('a');
-      a.href = downloadUrl;
-      a.download = m ? m[1] : fallback;
-      a.rel = 'noopener';
-      a.style.display = 'none';
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
+      extDispatchNativeGetDownload(downloadUrl, m ? m[1] : fallback);
       toast(okMsg);
     } catch (err) {
       if (!(err && err.recovered)) toast((err && err.message) || _t('导出失败'), 'error');

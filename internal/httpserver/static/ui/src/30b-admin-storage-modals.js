@@ -12,6 +12,14 @@
   const { bumpCoverVersion } = MA.shelf;
   /** @type {MAAdminNamespace['openLibraryChainModal']} */
   const openLibraryChainModal = (...args) => MA.admin.openLibraryChainModal(...args);
+  /** @type {MAAdminNamespace['openLibraryCoverModal']} */
+  const openLibraryCoverModal = (...args) => MA.admin.openLibraryCoverModal(...args);
+  /** @type {MAAdminNamespace['openBatchLibraryCoverModal']} */
+  const openBatchLibraryCoverModal = (...args) => MA.admin.openBatchLibraryCoverModal(...args);
+  /** @type {MAAdminNamespace['syncBatchCoverButton']} */
+  const syncBatchCoverButton = (...args) => MA.admin.syncBatchCoverButton(...args);
+  /** @type {MAAdminNamespace['bindBatchCoverButton']} */
+  const bindBatchCoverButton = (...args) => MA.admin.bindBatchCoverButton(...args);
   // </shard-imports>
 
   // Shared library action controller kept as a sibling of renderAdminLibraries before
@@ -898,59 +906,19 @@
     const openCoverModal = (libOrID, providerOverride = '') => {
       const lib = resolveLib(libOrID);
       const libID = typeof libOrID === 'string' ? libOrID : (lib && lib.id);
-      if (!libID) return;
-      const isRemote = hasCloudArchiveCoverSource(lib, { providerOverride, libByID });
-      const local = !isRemote;
-      openModal({
-        title: _t('提取首卷作为系列封面'),
-        maxWidth: '520px',
-        bodyHTML: `<p style="margin:0 0 12px;font-size:13px;color:var(--text-secondary);line-height:1.6">${esc(_t('显式读取系列首卷归档第 1 页生成系列缩略图，默认跳过已有数据库封面或缓存的系列（供书架与第 1 卷展示，并同步缓存第 1 卷单卷封面；如需逐卷补提未匹配分卷，请使用「提取归档卷封面」）；不改变元数据绑定或封面显示偏好。'))}</p>
-          <label class="check-row"><input id="cover-unbound" type="checkbox" checked><span>${esc(_t('仅提取未匹配元数据且缺有效封面的系列（跳过已有数据库封面或缓存）'))}</span></label>
-          <label class="check-row"><input id="cover-all" type="checkbox" ${local ? 'checked' : ''}><span>${esc(_t('全库处理'))}</span></label>
-          <div class="field"><label for="cover-limit">${esc(_t('最多处理最近更新的系列数'))}</label>
-            <input id="cover-limit" type="number" min="1" max="10000" value="${local ? 50 : 5}" ${local ? 'disabled' : ''}></div>`,
-        footHTML: `<button type="button" class="btn btn-primary" id="cover-start">${esc(_t('开始提取'))}</button>`,
-        onMount: () => {
-          const all = document.getElementById('cover-all');
-          const limit = document.getElementById('cover-limit');
-          const start = document.getElementById('cover-start');
-          const syncLimit = () => { limit.disabled = all.checked; };
-          all.onchange = syncLimit;
-          syncLimit();
-          start.onclick = async () => {
-            if (start.disabled) return;
-            if (!all.checked && (!limit.value || !limit.checkValidity())) {
-              limit.reportValidity();
-              return;
-            }
-            if (isRemote) {
-              const confirmed = await confirmModal(_t('网盘库批量提取第 1 页需要按需拉取归档分片，可能消耗网盘流量或触发限速，确认继续？'), {
-                title: _t('确认网盘库提取封面'),
-                confirmText: _t('确认继续'),
-              });
-              if (!confirmed || !start.isConnected || start.disabled) return;
-            }
-            start.disabled = true;
-            const missingUnbound = Boolean(document.getElementById('cover-unbound')?.checked);
-            try {
-              await api('/admin/api/cover-jobs', { method: 'POST', body: {
-                libraryId: libID,
-                missingUnbound,
-                ...(missingUnbound ? {} : { includeMatched: true }),
-                all: all.checked,
-                limit: all.checked ? 0 : Number(limit.value),
-              } });
-              toast(_t('首卷封面提取任务已启动'));
-              if (navigateOnTaskStart) {
-                navigate('/admin?tab=jobs&section=covers');
-              } else {
-                closeModal();
-                onMutated({ kind: 'cover', libraryId: libID });
-              }
-            } catch (err) { start.disabled = false; toast(err.message, 'error'); }
-          };
-        },
-      });
+      if (!libID || typeof openLibraryCoverModal !== 'function') return;
+      openLibraryCoverModal({ lib, libID, providerOverride, libByID, navigateOnTaskStart, onMutated });
+    };
+    const openBatchCoverModal = (libs) => {
+      if (typeof openBatchLibraryCoverModal === 'function') {
+        openBatchLibraryCoverModal({ libraries: libs, libByID, navigateOnTaskStart, onMutated });
+      }
+    };
+    const syncBatchCoverBtn = (btn, libs, busy) => {
+      if (typeof syncBatchCoverButton === 'function') syncBatchCoverButton(btn, libs, busy);
+    };
+    const bindBatchCoverBtn = (btn, getLibs) => {
+      if (typeof bindBatchCoverButton === 'function') bindBatchCoverButton(btn, getLibs, openBatchCoverModal);
     };
     const openChainModal = (libOrID) => {
       const lib = resolveLib(libOrID);
@@ -965,7 +933,7 @@
       submitSweep, openSweepModal, triggerSweepForLibraries,
       openScheduleModal, openEditUnionModal, openEditLibraryModal,
       toggleHideLibrary, scanLibrary, refreshUnionLibrary,
-      triggerLibScrape, openCoverModal, openChainModal,
+      triggerLibScrape, openCoverModal, openBatchCoverModal, syncBatchCoverBtn, bindBatchCoverBtn, openChainModal,
     };
   }
 

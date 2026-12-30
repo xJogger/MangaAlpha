@@ -44,6 +44,7 @@ const (
 type LibraryExportOptions struct {
 	LibraryIDs             []string
 	CoverMode              string
+	CoverQuality           string
 	IncludeReadingProgress bool
 	ProgressUserID         string
 }
@@ -115,11 +116,7 @@ func (m *Manager) tryAcquireLibraryExport() (func(), bool) {
 // Zero-unpack guarantee: this method ONLY reads from main SQLite metadata tables and
 // already-cached cover files on disk; it NEVER opens any comic archive or performs any
 // remote HTTP fetch.
-func (m *Manager) ExportLibraryToSQLite(
-	ctx context.Context,
-	destPath string,
-	opts LibraryExportOptions,
-) (LibraryExportStats, error) {
+func (m *Manager) ExportLibraryToSQLite(ctx context.Context, destPath string, opts LibraryExportOptions) (LibraryExportStats, error) {
 	if m == nil || m.store == nil {
 		return LibraryExportStats{}, ErrUnavailable
 	}
@@ -127,6 +124,11 @@ func (m *Manager) ExportLibraryToSQLite(
 	if err != nil {
 		return LibraryExportStats{}, err
 	}
+	coverQuality, err := NormalizeExportCoverQuality(opts.CoverQuality)
+	if err != nil {
+		return LibraryExportStats{}, err
+	}
+	opts.CoverQuality = coverQuality
 	destPath = strings.TrimSpace(destPath)
 	if destPath == "" {
 		return LibraryExportStats{}, ErrInvalidConfig
@@ -139,12 +141,7 @@ func (m *Manager) ExportLibraryToSQLite(
 	return m.exportLibraryToSQLiteLocked(ctx, destPath, coverMode, opts)
 }
 
-func (m *Manager) exportLibraryToSQLiteLocked(
-	ctx context.Context,
-	destPath string,
-	coverMode string,
-	opts LibraryExportOptions,
-) (LibraryExportStats, error) {
+func (m *Manager) exportLibraryToSQLiteLocked(ctx context.Context, destPath, coverMode string, opts LibraryExportOptions) (LibraryExportStats, error) {
 	m.mu.RLock()
 	hook := m.exportHookForTest
 	m.mu.RUnlock()
@@ -209,7 +206,8 @@ func (m *Manager) exportLibraryToSQLiteLocked(
 		}
 	}()
 
-	if err := initExportMetaV2Schema(ctx, outDB, coverMode, opts.IncludeReadingProgress); err != nil {
+	coverCfg := m.resolveExportCoverConfig(ctx, opts.CoverQuality)
+	if err := initExportMetaV2SchemaWithQuality(ctx, outDB, coverMode, coverCfg.Quality, opts.IncludeReadingProgress); err != nil {
 		return LibraryExportStats{}, err
 	}
 	if opts.IncludeReadingProgress {
@@ -363,7 +361,7 @@ INSERT INTO book_progress(
 
 				var seriesCover []byte
 				if coverMode != ExportCoverModeNone {
-					seriesCover = m.readExportSeriesCover(ctx, s, sm, books)
+					seriesCover = m.readExportSeriesCover(ctx, s, sm, books, coverCfg)
 				}
 
 				// Inspect whether books have metadata, progress, or (when all_covers) disk covers.
@@ -387,7 +385,7 @@ INSERT INTO book_progress(
 					// peak memory strictly O(1) cover blob at a time.
 					if !hasSeriesMeta && !hasBookMeta && !hasSeriesCover && !hasProgress {
 						for i, b := range books {
-							if blob := m.readExportBookCover(ctx, b); len(blob) > 0 {
+							if blob := m.readExportBookCover(ctx, b, coverCfg); len(blob) > 0 {
 								bookCovers[i] = blob
 								hasAnyBookCover = true
 								break
@@ -535,7 +533,7 @@ INSERT INTO book_progress(
 							bCover = bookCovers[i]
 							bookCovers[i] = nil
 						} else {
-							bCover = m.readExportBookCover(ctx, b)
+							bCover = m.readExportBookCover(ctx, b, coverCfg)
 						}
 					}
 					var bookCoverBlob any
@@ -663,10 +661,7 @@ PRAGMA journal_mode = DELETE;`); err != nil {
 // ConvertLibraryToSource exports eligible physical libraries into a mangaalpha_meta_v2
 // SQLite database, builds its sidecar index, registers it atomically as an enabled local
 // offline_sqlite metadata source, and (when PinToTop is true) pins it to priority #1.
-func (m *Manager) ConvertLibraryToSource(
-	ctx context.Context,
-	opts ConvertLibrarySourceOptions,
-) (ConvertLibrarySourceResult, error) {
+func (m *Manager) ConvertLibraryToSource(ctx context.Context, opts ConvertLibrarySourceOptions) (ConvertLibrarySourceResult, error) {
 	if m == nil || m.store == nil {
 		return ConvertLibrarySourceResult{}, ErrUnavailable
 	}
@@ -674,7 +669,11 @@ func (m *Manager) ConvertLibraryToSource(
 	if err != nil {
 		return ConvertLibrarySourceResult{}, err
 	}
-	opts.CoverMode = coverMode
+	coverQuality, err := NormalizeExportCoverQuality(opts.CoverQuality)
+	if err != nil {
+		return ConvertLibrarySourceResult{}, err
+	}
+	opts.CoverMode, opts.CoverQuality = coverMode, coverQuality
 
 	m.mu.RLock()
 	closed := m.closed

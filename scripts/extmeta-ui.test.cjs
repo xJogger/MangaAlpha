@@ -8,7 +8,7 @@ const appSource = readAppJSSource();
 const cssSource = readFileSync('internal/httpserver/static/ui/app.css', 'utf8');
 const htmlSource = readFileSync('internal/httpserver/static/ui/app.html', 'utf8');
 const actionMenuSource = extractAppJSSlice('  // --- Action Menus ---', '  // --- Navigation ---', appSource);
-
+const coverReextractSource = extractAppJSSlice('  // --- Library Cover Re-extract & Batch Cover Modals ---', '  // --- Admin Remote Mount Accounts', appSource);
 const librariesSource = extractAppJSSlice('  async function renderAdminLibraries(', '  async function browse115Drawer(', appSource);
 const chainSource = extractAppJSSlice('  function extNormalizeChain(', '  function extDeriveRepoPRURL(', appSource);
 
@@ -499,7 +499,7 @@ function loadAdminScraperContext({ apiImpl, fetchImpl, confirmResult = true, sta
   const downloadSource = extractAppJSSlice('  async function startOfflineDownload(', '  function recoverUserContext(', appSource);
   const bangumiJobsSource = extractAppJSSlice('  // --- Admin Bangumi Scraper Center ---', '  // --- Admin Cache & Settings Tab ---', appSource);
   const exports = vm.runInContext(
-    actionMenuSource + librariesSource + dataToolsSource + downloadSource + bangumiJobsSource + '\n({ renderAdminLibraries, renderAdminBangumi, paintAdminBangumi, renderAdminJobs, paintAdminJobs, openExtMetaSourceModal, openExtMetaAddSourceModal, openLibraryChainModal, openMappingExportPreviewModal });',
+    actionMenuSource + coverReextractSource + librariesSource + dataToolsSource + downloadSource + bangumiJobsSource + '\n({ renderAdminLibraries, renderAdminBangumi, paintAdminBangumi, renderAdminJobs, paintAdminJobs, openExtMetaSourceModal, openExtMetaAddSourceModal, openLibraryChainModal, openMappingExportPreviewModal });',
     ctx,
   );
   return {
@@ -1763,7 +1763,7 @@ test('library cards group batch actions, offer metadata scraping, and run from t
   });
 
   const renderAdminLibraries = vm.runInContext(
-    actionMenuSource + chainSource + extractAppJSSlice('  async function renderAdminLibraries(', '  async function browse115Drawer(', appSource) + '\nrenderAdminLibraries;',
+    actionMenuSource + chainSource + coverReextractSource + extractAppJSSlice('  async function renderAdminLibraries(', '  async function browse115Drawer(', appSource) + '\nrenderAdminLibraries;',
     ctx,
   );
   await renderAdminLibraries(body);

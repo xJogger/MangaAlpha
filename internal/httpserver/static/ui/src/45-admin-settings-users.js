@@ -15,6 +15,14 @@
     bindAdminRetainedRecordsCard, renderAdminRetainedRecordsCardHTML,
   } = MA.shelf;
   const { paintAdminUpdateBanner, runAdminSubRender, jumpToSection } = MA.admin;
+  /** @type {MAAdminNamespace['normalizeCoverSizePreset']} */
+  const normalizeCoverSizePreset = (...a) => MA.admin.normalizeCoverSizePreset(...a);
+  /** @type {MAAdminNamespace['renderCoverSizePresetFieldHTML']} */
+  const renderCoverSizePresetFieldHTML = (...a) => MA.admin.renderCoverSizePresetFieldHTML(...a);
+  /** @type {MAAdminNamespace['renderAdminCacheStatsCardHTML']} */
+  const renderAdminCacheStatsCardHTML = (...a) => MA.admin.renderAdminCacheStatsCardHTML(...a);
+  /** @type {MAAdminNamespace['bindAdminCacheClearButtons']} */
+  const bindAdminCacheClearButtons = (...a) => MA.admin.bindAdminCacheClearButtons(...a);
   // </shard-imports>
 
   // --- Admin Cache & Settings Tab ---
@@ -80,6 +88,30 @@
     return fallbackName;
   }
 
+  async function triggerAdminPprofBlobDownload(blob, filename, failMsg) {
+    const ad = typeof MA === 'object' && MA && MA.androidDownload;
+    if (ad && typeof ad.hasBlobBridge === 'function' && ad.hasBlobBridge()) {
+      const ok = await ad.downloadBlob(blob, filename, (blob && blob.type) || 'application/octet-stream');
+      if (!ok) throw new Error(failMsg);
+      return;
+    }
+    const urlApi = typeof URL !== 'undefined' && URL && typeof URL.createObjectURL === 'function' ? URL : null;
+    if (!urlApi || typeof document === 'undefined' || typeof document.createElement !== 'function') return;
+    const objectUrl = urlApi.createObjectURL(blob);
+    try {
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = filename;
+      link.style.display = 'none';
+      if (document.body && typeof document.body.appendChild === 'function') document.body.appendChild(link);
+      if (typeof link.click === 'function') link.click();
+      if (typeof link.remove === 'function') link.remove();
+    } finally {
+      const timer = setTimeout(() => { try { urlApi.revokeObjectURL(objectUrl); } catch (_) {} }, 1000);
+      if (timer && typeof timer.unref === 'function') timer.unref();
+    }
+  }
+
   async function downloadAdminPprofSnapshot(profile, triggerBtn) {
     const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     const normalized = profile === 'goroutine' ? 'goroutine' : (profile === 'heap' ? 'heap' : '');
@@ -100,26 +132,7 @@
       );
       const cd = resp.headers && typeof resp.headers.get === 'function' ? resp.headers.get('content-disposition') : '';
       const filename = extractDownloadFilename(cd, `mangaalpha-${normalized}.pprof`);
-      const urlApi = typeof URL !== 'undefined' && URL && typeof URL.createObjectURL === 'function' ? URL : null;
-      if (urlApi && typeof document !== 'undefined' && typeof document.createElement === 'function') {
-        const objectUrl = urlApi.createObjectURL(blob);
-        try {
-          const link = document.createElement('a');
-          link.href = objectUrl;
-          link.download = filename;
-          link.style.display = 'none';
-          if (document.body && typeof document.body.appendChild === 'function') {
-            document.body.appendChild(link);
-          }
-          if (typeof link.click === 'function') link.click();
-          if (typeof link.remove === 'function') link.remove();
-        } finally {
-          const timer = setTimeout(() => {
-            try { urlApi.revokeObjectURL(objectUrl); } catch (_) {}
-          }, 1000);
-          if (timer && typeof timer.unref === 'function') timer.unref();
-        }
-      }
+      await triggerAdminPprofBlobDownload(blob, filename, _t('导出性能快照失败'));
       toast(_t('已开始下载 {name}', { name: filename }));
       return true;
     } catch (err) {
@@ -521,13 +534,6 @@
     const isAndroidUA = navigator.userAgent.includes('FK115Android/');
     const selfUpdateBusy = isSelfUpdateBusyState(upd.selfUpdateState) || Boolean(state.selfUpdateTracker && state.selfUpdateTracker.active);
     const canSelfUpdate = !isAndroidUA && Boolean(upd.selfUpdateSupported) && Boolean(upd.hasUpdate) && !upd.checksumsUnavailable;
-    const entries = cache.entries || {};
-    const pickCacheStat = (t) => (Array.isArray(entries) ? entries.find((e) => e && e.type === t) : entries[t]) || {};
-    const rangeStat = pickCacheStat('range');
-    const pageStat = pickCacheStat('page');
-    const thumbStat = cache.seriesThumbnails || {};
-    const bgmThumb = cache.bangumiCovers || {};
-    const koboCache = cache.koboCache;
     const diagStatus = (diagData && diagData.status) || {};
     const diagEvents = (diagData && diagData.events) || [];
     const listenPortRaw = settings.listenPort || settings.listen_port || settings.port || '';
@@ -644,44 +650,7 @@
         ${upd.releaseNotes ? `<details style="margin-top:10px" ${upd.hasUpdate ? 'open' : ''}><summary style="cursor:pointer;font-size:12.5px;color:var(--text-secondary)">${esc(_t('查看 {ver} 更新日志', { ver: upd.latestVersion || _t('最新') }))}</summary><pre class="diag-log-view" style="max-height:220px">${esc(upd.releaseNotes)}</pre></details>` : ''}
       </div>
 
-      <div class="card">
-        <div class="section-head">
-          <h3>${esc(_t('磁盘与数据库缓存统计'))}</h3>
-          <button type="button" class="btn btn-sm" data-clear-cache="all">${esc(_t('清空全部缓存'))}</button>
-        </div>
-        <div class="stat-grid">
-          <div class="stat-box">
-            <div class="k">${esc(_t('Range 分块缓存（115 / WebDAV）'))}</div>
-            <div class="v" style="font-size:17px">${esc(_t('{size} · {count} 块', { size: fmtMiB(rangeStat.bytes), count: rangeStat.files ?? rangeStat.count ?? 0 }))}</div>
-            <button type="button" class="btn btn-sm" style="margin-top:8px" data-clear-cache="range">${esc(_t('清理 Range'))}</button>
-          </div>
-          <div class="stat-box">
-            <div class="k">${esc(_t('解压页面缓存'))}</div>
-            <div class="v" style="font-size:17px">${esc(_t('{size} · {count} 页', { size: fmtMiB(pageStat.bytes), count: pageStat.files ?? pageStat.count ?? 0 }))}</div>
-            <button type="button" class="btn btn-sm" style="margin-top:8px" data-clear-cache="page">${esc(_t('清理页面缓存'))}</button>
-          </div>
-          <div class="stat-box">
-            <div class="k">${esc(_t('归档目录索引 (ZIP/RAR)'))}</div>
-            <div class="v" style="font-size:17px">${esc(_t('{count} 本', { count: Number(cache.archiveIndexes || 0).toLocaleString() }))}</div>
-            <button type="button" class="btn btn-sm" style="margin-top:8px" data-clear-cache="archive">${esc(_t('清理索引'))}</button>
-          </div>
-          <div class="stat-box">
-            <div class="k">${esc(_t('首卷缩略图缓存'))}</div>
-            <div class="v" style="font-size:17px">${esc(_t('{size} · {count} 张', { size: fmtMiB(thumbStat.bytes), count: thumbStat.files ?? thumbStat.count ?? 0 }))}</div>
-            <button type="button" class="btn btn-sm" style="margin-top:8px" data-clear-cache="thumbnail">${esc(_t('清理首卷封面'))}</button>
-          </div>
-          ${koboCache ? `<div class="stat-box">
-            <div class="k">${esc(_t('Kobo KePub 缓存'))}</div>
-            <div class="v">${esc(_t('{used} / {max} GiB · {count} 本', { used: fmtBytes(koboCache.sizeBytes), max: koboCache.maxBytes / 1024 ** 3, count: koboCache.count }))}</div>
-            <button type="button" class="btn btn-sm" data-clear-cache="kobo">${esc(_t('清理 Kobo 缓存'))}</button>
-          </div>` : ''}
-          <div class="stat-box">
-            <div class="k">${esc(_t('Bangumi 懒加载封面缓存'))}</div>
-            <div class="v" style="font-size:17px">${esc(_t('{size} · {count} 张', { size: fmtMiB(bgmThumb.bytes), count: bgmThumb.files ?? bgmThumb.count ?? 0 }))}</div>
-            <button type="button" class="btn btn-sm" style="margin-top:8px" data-clear-cache="bangumi">${esc(_t('清理 Bgm 封面'))}</button>
-          </div>
-        </div>
-      </div>
+      ${renderAdminCacheStatsCardHTML(cache)}
 
       <form class="card kobo-form" id="kobo-settings">
         <h3>${esc(_t('Kobo 转换与上传设置'))}</h3>
@@ -735,6 +704,7 @@
             </select>
             <div class="field-hint">${esc(_t('未提取第 1 页时自动用外源封面兜底，绝不扫库拆包。'))}</div>
           </div>
+          ${renderCoverSizePresetFieldHTML(settings)}
         </div>
         <div style="display:flex;flex-direction:column;gap:10px;margin:10px 0 16px">
           <label class="check-row"><input type="checkbox" name="volume_index_prefetch_enabled" ${settings.volume_index_prefetch_enabled === 'true' ? 'checked' : ''}><span>${esc(_t('启用下一卷目录索引自动预热'))}</span></label>
@@ -911,19 +881,7 @@
       };
     }
 
-    body.querySelectorAll('button[data-clear-cache]').forEach((btn) => {
-      btn.onclick = async () => {
-        const ct = btn.getAttribute('data-clear-cache');
-        if (!(await confirmModal(_t('确认清理缓存 ({type})？', { type: ct }), { title: _t('清理缓存'), confirmText: _t('确认清理') }))) return;
-        if (!btn.isConnected) return;
-        try {
-          await api(`/admin/api/cache/${encodeURIComponent(ct)}`, { method: 'DELETE' });
-          bumpCoverVersion();
-          toast(_t('缓存清理完成'));
-          void refreshSettings();
-        } catch (err) { toast(err.message, 'error'); }
-      };
-    });
+    bindAdminCacheClearButtons(body, refreshSettings);
 
     const bandwidthForm = body.querySelector('#admin-low-bandwidth-form');
     if (bandwidthForm) bandwidthForm.onsubmit = async (event) => {
@@ -1114,6 +1072,7 @@
       } else {
         payload.default_cover_policy = 'metadata_first';
       }
+      payload.cover_size_preset = normalizeCoverSizePreset(fd.get('cover_size_preset'));
       ['volume_index_prefetch_enabled']
         .forEach((k) => { payload[k] = e.target.elements[k].checked ? 'true' : 'false'; });
       const offloadEl = e.target.elements && e.target.elements.eink_server_offload_enabled;

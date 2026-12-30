@@ -49,7 +49,10 @@ const STRICT_TYPED_SHARDS = new Set([
   '01-i18n-dict-admin-en.js',
   '01-i18n-dict-en.js',
   '02-i18n-runtime.js',
+  '03-android-download-bridge.js',
+  '30c-library-cover-reextract.js',
   '31-admin-remote-mounts.js',
+  '45b-admin-cover-and-cache.js',
   '52-page-favorites.js',
   '90-cover-loader-and-init.js',
 ]);

@@ -836,6 +836,7 @@
                 <button type="button" class="btn btn-sm btn-primary" id="lib-batch-sweep" aria-describedby="lib-batch-hint" disabled>${esc(_t('扫库 ({count})', { count: 0 }))}</button>
                 ${renderActionMenu(_t('单独操作 ▾'), `
                   ${actionMenuItem(_t('批量扫描 ({count})', { count: 0 }), 'id="lib-batch-scan" aria-describedby="lib-batch-hint" disabled')}
+                  ${actionMenuItem(_t('批量提取首卷封面 ({count})…', { count: 0 }), 'id="lib-batch-cover" aria-describedby="lib-batch-hint" disabled')}
                   <div class="action-menu-divider"></div>
                   <div class="action-menu-group-label">${esc(_t('元数据刮削'))}</div>
                   ${renderScrapeMenuItems((mode) => `data-lib-batch-scrape="${mode}"`, 'disabled')}
@@ -1226,9 +1227,8 @@
     body.querySelectorAll('button[data-lib-scan]').forEach((btn) => {
       btn.onclick = () => ctl.scanLibrary(btn.getAttribute('data-lib-scan'), btn);
     });
-    const batchSweep = document.getElementById('lib-batch-sweep');
-    const batchStandaloneBtn = document.getElementById('lib-batch-standalone-btn');
-    const batchScan = document.getElementById('lib-batch-scan');
+    const batchSweep = document.getElementById('lib-batch-sweep'), batchStandaloneBtn = document.getElementById('lib-batch-standalone-btn');
+    const batchScan = document.getElementById('lib-batch-scan'), batchCover = document.getElementById('lib-batch-cover');
     const batchScrapeButtons = Array.from(body.querySelectorAll('button[data-lib-batch-scrape]'));
     const libraryScrapeButtons = Array.from(body.querySelectorAll('button[data-lib-scrape]'));
     const librarySweepButtons = Array.from(body.querySelectorAll('button[data-lib-sweep]'));
@@ -1246,19 +1246,18 @@
     const selectedTopLevelIDs = () => selectedLibraries().filter((lib) => !lib.unionParentId).map((lib) => lib.id);
     const syncLibBatch = () => {
       if (!batchScan) return;
-      const selected = selectedLibraries();
-      const scrapeCount = selectedTopLevelIDs().length;
+      const selected = selectedLibraries(), scrapeCount = selectedTopLevelIDs().length;
       batchCount.textContent = _t('已选 {count} 个', { count: selected.length });
       batchScan.textContent = _t('批量扫描 ({count})', { count: selected.length });
       if (batchSweep) batchSweep.textContent = _t('扫库 ({count})', { count: selected.length });
-      const busy = scanning || ctl.isSweeping() || Boolean(state.extMetaBatchSubmitting);
-      const standaloneDisabled = busy || selected.length === 0;
+      const busy = scanning || ctl.isSweeping() || Boolean(state.extMetaBatchSubmitting), standaloneDisabled = busy || selected.length === 0;
       if (batchSweep) batchSweep.disabled = standaloneDisabled;
       if (batchStandaloneBtn) {
         batchStandaloneBtn.disabled = standaloneDisabled;
         if (standaloneDisabled && state.activeActionMenu && state.activeActionMenu.trigger === batchStandaloneBtn) closeActionMenu();
       }
       batchScan.disabled = standaloneDisabled;
+      ctl.syncBatchCoverBtn(batchCover, selected, busy);
       batchScrapeButtons.forEach((btn) => { btn.disabled = busy || scrapeCount === 0; });
       libraryScrapeButtons.forEach((btn) => { btn.disabled = busy; });
       librarySweepButtons.forEach((btn) => { btn.disabled = busy; });
@@ -1290,12 +1289,8 @@
         return ctl.triggerSweepForLibraries([lib]);
       };
     });
-    if (batchSweep) {
-      batchSweep.onclick = () => {
-        if (batchSweep.disabled) return;
-        return ctl.triggerSweepForLibraries(selectedLibraries());
-      };
-    }
+    ctl.bindBatchCoverBtn(batchCover, selectedLibraries);
+    if (batchSweep) batchSweep.onclick = () => { if (!batchSweep.disabled) return ctl.triggerSweepForLibraries(selectedLibraries()); };
     libraryBoxes.forEach((box) => {
       box.onchange = () => {
         if (box.disabled) return;

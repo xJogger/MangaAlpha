@@ -16,9 +16,11 @@ const {
 const ADMIN_SHARDS = [
   '30-admin-libraries-sources.js',
   '30b-admin-storage-modals.js',
+  '30c-library-cover-reextract.js',
   '31-admin-remote-mounts.js',
   '40-admin-scrape-jobs-settings-users.js',
   '45-admin-settings-users.js',
+  '45b-admin-cover-and-cache.js',
 ];
 
 const ADMIN_EN_DICT_FILE = '01-i18n-dict-admin-en.js';
@@ -666,11 +668,11 @@ test('EN runtime rendering: renderAdminSettings and renderAdminUsers render zero
     encodeURIComponent,
   });
 
-  const shard45 = readShard('45-admin-settings-users.js')
+  const stripShard = (name) => readShard(name)
     .replace(/^\/\/.*$/gm, '')
     .replace(/\(function\s*\(MA\)\s*\{[\s\S]*?\/\/\s*<\/shard-imports>/, '')
     .replace(/\/\/\s*<shard-exports>[\s\S]*$/, '');
-  vm.runInContext(`${shard45}\nthis.renderAdminSettings = renderAdminSettings;\nthis.renderAdminUsers = renderAdminUsers;`, ctx);
+  vm.runInContext(`${stripShard('45b-admin-cover-and-cache.js')}\n${stripShard('45-admin-settings-users.js')}\nthis.renderAdminSettings = renderAdminSettings;\nthis.renderAdminUsers = renderAdminUsers;`, ctx);
 
   await ctx.renderAdminSettings(body);
   assert.match(body.innerHTML, /Global Low-Bandwidth Policy/);

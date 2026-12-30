@@ -15,6 +15,20 @@ interface MangaAlphaAndroidBridge {
   isEinkMode?: () => boolean;
   getUiLang?: () => string;
   setUiLang?: (lang: string) => void;
+  downloadGet?: (pathOrUrl: string, fallbackFilename?: string) => boolean;
+  downloadPost?: (path: string, jsonBody: string, fallbackFilename?: string, userId?: string) => boolean;
+  beginBlobDownload?: (filename: string, mimeType?: string) => string;
+  appendBlobChunk?: (token: string, base64Chunk: string) => boolean;
+  finishBlobDownload?: (token: string) => boolean;
+  abortBlobDownload?: (token: string) => void;
+}
+
+interface MAAndroidDownloadNamespace {
+  isAvailable: () => boolean;
+  hasBlobBridge: () => boolean;
+  downloadGet: (pathOrUrl: string, fallbackFilename?: string) => boolean;
+  downloadPost: (path: string, payloadObj: any, fallbackFilename?: string, userId?: string) => boolean;
+  downloadBlob: (blobOrContent: Blob | Uint8Array | string, filename: string, mimeType?: string) => Promise<boolean>;
 }
 
 interface MARawHtml {
@@ -403,6 +417,24 @@ interface MAAdminNamespace {
   browseLocalDrawer: (dirPath: string) => Promise<void>;
   browseWebDAVDrawer: (accountID: string, remotePath: string) => Promise<void>;
   browseGDriveDrawer: (accountID: string, parentID: string, crumbs: any) => Promise<void>;
+  // 30c-library-cover-reextract.js
+  countEligibleCoverLibraries: (libs: any[]) => number;
+  syncBatchCoverButton: (batchBtn: any, selectedLibs: any[], busy: boolean) => void;
+  bindBatchCoverButton: (batchBtn: any, getSelectedLibs: () => any[], openBatchFn: (libs: any[]) => void) => void;
+  openLibraryCoverModal: (opts: {
+    lib: any;
+    libID: string;
+    providerOverride?: string;
+    libByID?: Map<string, any>;
+    navigateOnTaskStart?: boolean;
+    onMutated?: (info: any) => void;
+  }) => void;
+  openBatchLibraryCoverModal: (opts: {
+    libraries: any[];
+    libByID?: Map<string, any>;
+    navigateOnTaskStart?: boolean;
+    onMutated?: (info: any) => void;
+  }) => void;
   // 31-admin-remote-mounts.js
   renderRemoteAccountsCardHTML: (remoteAccounts: any) => string;
   bindRemoteAccountsCard: (body: any, remoteAccounts: any, refreshSources?: any) => void;
@@ -425,6 +457,14 @@ interface MAAdminNamespace {
   downloadAdminPprofSnapshot: (profile: string, triggerBtn?: any) => Promise<boolean>;
   renderAdminSettings: (body: any) => Promise<void>;
   renderAdminUsers: (body: any) => Promise<void>;
+  // 45b-admin-cover-and-cache.js
+  normalizeCoverSizePreset: (raw: any) => 'compact' | 'hd' | 'uhd';
+  renderCoverSizePresetFieldHTML: (settings?: Record<string, any>) => string;
+  renderAdminCacheStatsCardHTML: (cache?: Record<string, any>) => string;
+  bindAdminCacheClearButtons: (body: any, refreshSettings?: () => Promise<any> | void) => void;
+  normalizeExportCoverQuality: (raw: any) => 'derived' | 'original';
+  renderLibraryExportCoverQualityHTML: (draft?: { coverMode?: string; coverQuality?: string }) => string;
+  syncLibraryExportCoverQuality: (coverEl: any, qualityEl: any) => 'derived' | 'original';
 }
 
 interface MangaAlphaInternal {
@@ -433,6 +473,7 @@ interface MangaAlphaInternal {
   i18n: MAI18nNamespace;
   shelf: MAShelfNamespace;
   admin: MAAdminNamespace;
+  androidDownload?: MAAndroidDownloadNamespace;
 }
 
 interface WindowEventMap {

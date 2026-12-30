@@ -18,6 +18,7 @@ const ERROR_CODES_PATH = path.join(ROOT_DIR, 'tests/contracts/error_codes/error_
 
 const USER_SHARDS = [
   '00-core.js',
+  '03-android-download-bridge.js',
   '10-bookshelf.js',
   '20-detail-series.js',
   '25-detail-modals-book.js',

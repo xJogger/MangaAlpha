@@ -2063,17 +2063,32 @@ class MockBlob {
     }
     this.size = options.size !== undefined ? Number(options.size) : total;
   }
+  _toBuffer() {
+    const chunks = [];
+    for (const p of this._parts) {
+      if (typeof p === 'string') chunks.push(Buffer.from(p, 'utf8'));
+      else if (Buffer.isBuffer(p)) chunks.push(p);
+      else if (ArrayBuffer.isView(p)) chunks.push(Buffer.from(p.buffer, p.byteOffset, p.byteLength));
+      else if (p instanceof ArrayBuffer) chunks.push(Buffer.from(p));
+      else if (p instanceof MockBlob) chunks.push(p._toBuffer());
+    }
+    return Buffer.concat(chunks);
+  }
   slice(start = 0, end = this.size, contentType = '') {
     const s = Math.max(0, Math.min(this.size, Number(start) || 0));
     const e = Math.max(s, Math.min(this.size, Number(end ?? this.size)));
-    return new MockBlob([], { type: contentType || this.type, size: e - s });
+    if (this._parts.length === 0) {
+      return new MockBlob([], { type: contentType || this.type, size: e - s });
+    }
+    const buf = this._toBuffer();
+    const sliced = buf.subarray(Math.min(s, buf.length), Math.min(e, buf.length));
+    return new MockBlob([sliced], { type: contentType || this.type, size: e - s });
   }
   async text() {
-    return this._parts.map((p) => (typeof p === 'string' ? p : Buffer.from(p || []).toString('utf8'))).join('');
+    return this._toBuffer().toString('utf8');
   }
   async arrayBuffer() {
-    const txt = await this.text();
-    const buf = Buffer.from(txt, 'utf8');
+    const buf = this._toBuffer();
     return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
   }
 }
