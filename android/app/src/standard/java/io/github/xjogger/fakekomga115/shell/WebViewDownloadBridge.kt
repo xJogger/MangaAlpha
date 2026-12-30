@@ -12,14 +12,13 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -31,24 +30,29 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Security & threading contracts:
  * - Never calls `WebView.getUrl()` from `JavaBridge`; reads `@Volatile` [currentPageUrl] and
  *   [currentSession] snapshots updated by `MainActivity` on the main thread.
- * - Rejects cross-origin pages, cross-origin targets, and non-HTTP(S) schemes before I/O;
- *   reconciles `CookieManager` before every same-origin HTTP download.
- * - Cross-origin `DownloadListener` triggers delegate to `onExternalFallback` with zero cookies.
- * - Stages chunked Blobs in `cacheDir/downloads_staging/` (`.part` files, `<= 512 KiB`/chunk,
- *   `<= 64 MiB`/file, `<= 4` concurrent sessions) and deletes `.part` on abort, overflow, or [cleanup].
+ * - Rejects cross-origin pages/targets, non-HTTP(S) schemes, and non-allowlisted `downloadPost`
+ *   paths before I/O; reconciles `CookieManager` before same-origin HTTP downloads.
+ * - Dispatches HTTP downloads and finished Blob commits via [DetachedDownloadRunner] on the
+ *   process-level [downloadScope] (`applicationContext` only), surviving `MainActivity` config
+ *   recreation without leaking `Activity` references; `onMainFramePageStarted` and [cleanup]
+ *   abort only unfinished Blob sessions.
+ * - Logs only sanitized extension/byte/MIME telemetry to [DiagnosticsLog] (never comic titles).
  */
 class WebViewDownloadBridge @JvmOverloads constructor(
     context: Context,
-    private val requestStoragePermission: () -> Unit,
+    requestStoragePermission: () -> Unit,
     private val engine: AppDownloadEngine = AppDownloadEngine.shared,
-    private val presenter: DownloadNotificationPresenter = DownloadNotificationPresenter(context),
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val presenter: DownloadNotificationPresenter =
+        DownloadNotificationPresenter(context.applicationContext ?: context),
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val requiresLegacyStoragePermission: (Context) -> Boolean =
         PublicDownloadStore::requiresLegacyStoragePermission,
     private val cookieReconciler: (String) -> Unit = PlatformCookieStore::reconcileWithCookieManager,
+    downloadScope: CoroutineScope = processDownloadScope,
 ) {
     private val appContext: Context = context.applicationContext ?: context
-    private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
+    private val runner = DetachedDownloadRunner(downloadScope, ioDispatcher, appContext, engine, presenter)
+    @Volatile private var requestStoragePermissionCallback: (() -> Unit)? = requestStoragePermission
     private val closed = AtomicBoolean(false)
 
     @Volatile private var currentPageUrl: String? = null
@@ -56,18 +60,79 @@ class WebViewDownloadBridge @JvmOverloads constructor(
     @Volatile private var currentDeviceId: String? = null
 
     private class BlobSession(
-        val file: File,
-        val output: BufferedOutputStream,
-        val fileName: String?,
-        val mimeType: String?,
-        var totalBytes: Long = 0L,
-        var closed: Boolean = false,
+        val file: File, val output: BufferedOutputStream, val fileName: String?, val mimeType: String?,
+        var totalBytes: Long = 0L, var closed: Boolean = false,
     )
 
     private sealed interface PendingDownload {
         data class Get(val session: EndpointSession, val resolvedUrl: String, val fallbackFilename: String?, val fallbackMimeType: String?, val deviceId: String?, val source: String) : PendingDownload
         data class Post(val session: EndpointSession, val resolvedUrl: String, val jsonBody: String, val fallbackFilename: String?, val deviceId: String?, val userId: String?) : PendingDownload
         data class CommitBlob(val stagedFile: File, val fallbackFilename: String?, val mimeType: String?) : PendingDownload
+    }
+
+    /** Non-inner runner holding only application-scoped references so coroutines never retain Activity. */
+    private class DetachedDownloadRunner(
+        private val downloadScope: CoroutineScope,
+        private val ioDispatcher: CoroutineDispatcher,
+        private val appContext: Context,
+        private val engine: AppDownloadEngine,
+        private val presenter: DownloadNotificationPresenter,
+    ) {
+        fun launch(item: PendingDownload) = when (item) {
+            is PendingDownload.Get -> {
+                val label = initialDisplayLabel(item.fallbackFilename, item.resolvedUrl, item.fallbackMimeType)
+                launchTracked(item.source, label, announceStart = true) { id ->
+                    engine.downloadGet(appContext, item.session, item.resolvedUrl, item.fallbackFilename, item.fallbackMimeType, item.deviceId) { l, t ->
+                        presenter.onProgress(id, label, l, t)
+                    }
+                }
+            }
+            is PendingDownload.Post -> {
+                val label = initialDisplayLabel(item.fallbackFilename, item.resolvedUrl, null)
+                launchTracked("js_post", label, announceStart = true) { id ->
+                    engine.downloadPost(appContext, item.session, item.resolvedUrl, item.jsonBody, item.fallbackFilename, null, item.deviceId, item.userId) { l, t ->
+                        presenter.onProgress(id, label, l, t)
+                    }
+                }
+            }
+            is PendingDownload.CommitBlob -> {
+                val stagedFile = item.stagedFile
+                launchTracked("blob", item.fallbackFilename, announceStart = false, onFailureCleanup = { runCatching { stagedFile.delete() } }) {
+                    engine.commitStagedFile(appContext, stagedFile, item.fallbackFilename, item.mimeType, allowEmptyBody = true)
+                }
+            }
+        }
+
+        private fun launchTracked(
+            action: String, label: String?, announceStart: Boolean,
+            onFailureCleanup: (() -> Unit)? = null,
+            execute: suspend (downloadId: Int) -> SavedDownload,
+        ) {
+            val downloadId = presenter.nextDownloadId()
+            if (announceStart) presenter.onStart(downloadId, label)
+            downloadScope.launch(ioDispatcher) {
+                try {
+                    val saved = execute(downloadId)
+                    presenter.onCompleted(downloadId, saved)
+                    DiagnosticsLog.append(
+                        appContext, "info", "android_download", action, "OK",
+                        "ext=${safeExtension(saved.displayName)} bytes=${saved.bytesWritten} mime=${saved.mimeType}",
+                    )
+                } catch (ce: CancellationException) {
+                    onFailureCleanup?.invoke()
+                    presenter.onCancelled(downloadId, notifyUser = false)
+                    throw ce
+                } catch (error: Throwable) {
+                    onFailureCleanup?.invoke()
+                    presenter.onFailed(downloadId, error)
+                    val code = if (error is DownloadHttpException) "HTTP_${error.statusCode}" else error.javaClass.simpleName
+                    DiagnosticsLog.append(
+                        appContext, "warn", "android_download", action, code,
+                        "ext=${safeExtension(label)} err=${error.javaClass.simpleName}",
+                    )
+                }
+            }
+        }
     }
 
     private val blobLock = Any()
@@ -81,8 +146,11 @@ class WebViewDownloadBridge @JvmOverloads constructor(
         currentDeviceId = cleanOptional(deviceId)
     }
 
-    fun updateCurrentPageUrl(url: String?) {
+    fun updateCurrentPageUrl(url: String?) { currentPageUrl = url }
+
+    fun onMainFramePageStarted(url: String?) {
         currentPageUrl = url
+        abortAllBlobSessions()
     }
 
     fun clearSession() {
@@ -104,7 +172,7 @@ class WebViewDownloadBridge @JvmOverloads constructor(
     fun downloadPost(path: String?, jsonBody: String?, fallbackFilename: String?, userId: String?): Boolean {
         if (closed.get()) return false
         val session = validatedSessionForCurrentPage() ?: return false
-        val resolvedUrl = resolveSameOriginUrl(session, path) ?: return false
+        val resolvedUrl = resolveAllowedPostUrl(session, path) ?: return false
         val body = jsonBody?.takeIf { it.isNotEmpty() } ?: "{}"
         reconcileCookiesSafely(session.origin.url)
         return dispatchOrQueueForPermission(
@@ -176,8 +244,7 @@ class WebViewDownloadBridge @JvmOverloads constructor(
                 continue
             }
             if (padCount > 0) return null
-            val ok = (ch in 'A'..'Z') || (ch in 'a'..'z') || (ch in '0'..'9') || ch == '+' || ch == '/'
-            if (!ok) return null
+            if (ch !in 'A'..'Z' && ch !in 'a'..'z' && ch !in '0'..'9' && ch != '+' && ch != '/') return null
         }
         return runCatching { Base64.decode(raw, Base64.DEFAULT) }.getOrNull()
     }
@@ -191,29 +258,16 @@ class WebViewDownloadBridge @JvmOverloads constructor(
             return false
         }
         if (!flushAndCloseBlobSession(session)) return false
-        if (requiresLegacyStoragePermission(appContext)) {
-            val queued = queuePendingForPermission(PendingDownload.CommitBlob(session.file, session.fileName, session.mimeType))
-            if (!queued) runCatching { session.file.delete() }
-            return queued
-        }
-        val downloadId = presenter.nextDownloadId()
-        return try {
-            val saved = runBlocking(ioDispatcher) {
-                engine.commitStagedFile(appContext, session.file, session.fileName, session.mimeType, allowEmptyBody = true)
-            }
-            presenter.onCompleted(downloadId, saved)
-            logSuccess("blob", saved)
-            true
-        } catch (error: Throwable) {
-            runCatching { session.file.delete() }
-            presenter.onFailed(downloadId, error)
-            logFailure("blob", session.fileName, error)
-            false
-        }
+        val accepted = dispatchOrQueueForPermission(PendingDownload.CommitBlob(session.file, session.fileName, session.mimeType))
+        if (!accepted) runCatching { session.file.delete() }
+        return accepted
     }
 
-    fun abortBlobDownload(token: String?) {
-        if (!token.isNullOrBlank()) abortBlobSession(token, null)
+    fun abortBlobDownload(token: String?) { if (!token.isNullOrBlank()) abortBlobSession(token, null) }
+
+    fun abortAllBlobSessions() {
+        val sessions = synchronized(blobLock) { ArrayList(blobSessions.values).also { blobSessions.clear() } }
+        for (session in sessions) closeAndDeleteBlobSession(session)
     }
 
     fun createDownloadListener(onExternalFallback: (String) -> Unit): DownloadListener =
@@ -244,26 +298,25 @@ class WebViewDownloadBridge @JvmOverloads constructor(
             if (!granted) presenter.showToast(AppStrings.tr("未授予存储写入权限，无法保存到 Download/MangaAlpha/"))
             return
         }
-        for (item in drained) launchPending(item)
+        for (item in drained) runner.launch(item)
     }
 
     fun cleanup() {
         if (!closed.compareAndSet(false, true)) return
         currentSession = null
         currentPageUrl = null
+        requestStoragePermissionCallback = null
         abortAllBlobSessions()
         val drained = synchronized(pendingLock) {
             permissionRequestInFlight = false
             ArrayList(pendingDownloads).also { pendingDownloads.clear() }
         }
         cleanupPendingBlobFiles(drained)
-        presenter.cancelAllActive()
-        scope.cancel()
     }
 
     private fun dispatchOrQueueForPermission(item: PendingDownload): Boolean {
         if (requiresLegacyStoragePermission(appContext)) return queuePendingForPermission(item)
-        launchPending(item)
+        runner.launch(item)
         return true
     }
 
@@ -277,61 +330,9 @@ class WebViewDownloadBridge @JvmOverloads constructor(
         }
         if (shouldRequest) {
             presenter.showToast(AppStrings.tr("请授予存储写入权限以保存到 Download/MangaAlpha/"))
-            requestStoragePermission()
+            requestStoragePermissionCallback?.invoke()
         }
         return true
-    }
-
-    private fun launchPending(item: PendingDownload) = when (item) {
-        is PendingDownload.Get -> {
-            val label = initialDisplayLabel(item.fallbackFilename, item.resolvedUrl, item.fallbackMimeType)
-            launchTracked(item.source, label, announceStart = true) { id ->
-                engine.downloadGet(
-                    appContext, item.session, item.resolvedUrl, item.fallbackFilename, item.fallbackMimeType, item.deviceId,
-                ) { loaded, total -> presenter.onProgress(id, label, loaded, total) }
-            }
-        }
-        is PendingDownload.Post -> {
-            val label = initialDisplayLabel(item.fallbackFilename, item.resolvedUrl, null)
-            launchTracked("js_post", label, announceStart = true) { id ->
-                engine.downloadPost(
-                    appContext, item.session, item.resolvedUrl, item.jsonBody, item.fallbackFilename, null, item.deviceId, item.userId,
-                ) { loaded, total -> presenter.onProgress(id, label, loaded, total) }
-            }
-        }
-        is PendingDownload.CommitBlob -> {
-            launchTracked("blob", item.fallbackFilename, announceStart = false, onFailureCleanup = {
-                runCatching { item.stagedFile.delete() }
-            }) {
-                engine.commitStagedFile(appContext, item.stagedFile, item.fallbackFilename, item.mimeType, allowEmptyBody = true)
-            }
-        }
-    }
-
-    private fun launchTracked(
-        action: String,
-        label: String?,
-        announceStart: Boolean,
-        onFailureCleanup: (() -> Unit)? = null,
-        execute: suspend (downloadId: Int) -> SavedDownload,
-    ) {
-        val downloadId = presenter.nextDownloadId()
-        if (announceStart) presenter.onStart(downloadId, label)
-        scope.launch {
-            try {
-                val saved = execute(downloadId)
-                presenter.onCompleted(downloadId, saved)
-                logSuccess(action, saved)
-            } catch (ce: CancellationException) {
-                onFailureCleanup?.invoke()
-                presenter.onCancelled(downloadId, notifyUser = false)
-                throw ce
-            } catch (error: Throwable) {
-                onFailureCleanup?.invoke()
-                presenter.onFailed(downloadId, error)
-                logFailure(action, label, error)
-            }
-        }
     }
 
     private fun flushAndCloseBlobSession(session: BlobSession): Boolean = synchronized(session) {
@@ -354,9 +355,7 @@ class WebViewDownloadBridge @JvmOverloads constructor(
         return if (pageUrl.isNotBlank() && session.origin.contains(pageUrl)) session else null
     }
 
-    private fun reconcileCookiesSafely(originUrl: String) {
-        runCatching { cookieReconciler(originUrl) }
-    }
+    private fun reconcileCookiesSafely(originUrl: String) { runCatching { cookieReconciler(originUrl) } }
 
     private fun abortBlobSession(token: String, reasonCode: String?) {
         val session = synchronized(blobLock) { blobSessions.remove(token) } ?: return
@@ -372,51 +371,20 @@ class WebViewDownloadBridge @JvmOverloads constructor(
         logBlobAbort(session, reasonCode)
     }
 
-    private fun logBlobAbort(session: BlobSession, reasonCode: String) {
-        DiagnosticsLog.append(appContext, "warn", "android_download", "blob_abort", reasonCode, "file=${safeLogName(session.fileName)} bytes=${session.totalBytes}")
-    }
+    private fun logBlobAbort(session: BlobSession, reasonCode: String) = DiagnosticsLog.append(
+        appContext, "warn", "android_download", "blob_abort", reasonCode,
+        "ext=${safeExtension(session.fileName)} bytes=${session.totalBytes}",
+    )
 
-    private fun abortAllBlobSessions() {
-        val sessions = synchronized(blobLock) {
-            ArrayList(blobSessions.values).also { blobSessions.clear() }
-        }
-        for (session in sessions) closeAndDeleteBlobSession(session)
-    }
-
-    private fun closeAndDeleteBlobSession(session: BlobSession) {
-        synchronized(session) {
-            session.closed = true
-            runCatching { session.output.close() }
-            runCatching { session.file.delete() }
-        }
+    private fun closeAndDeleteBlobSession(session: BlobSession) = synchronized(session) {
+        session.closed = true
+        runCatching { session.output.close() }
+        runCatching { session.file.delete() }
     }
 
     private fun cleanupPendingBlobFiles(items: List<PendingDownload>) {
-        for (item in items) {
-            if (item is PendingDownload.CommitBlob) runCatching { item.stagedFile.delete() }
-        }
+        for (item in items) if (item is PendingDownload.CommitBlob) runCatching { item.stagedFile.delete() }
     }
-
-    private fun initialDisplayLabel(fallbackName: String?, resolvedUrl: String, mimeType: String?): String =
-        DownloadFileNameResolver.resolveFileName(null, fallbackName, resolvedUrl.toHttpUrlOrNull()?.encodedPath, mimeType)
-
-    private fun logSuccess(action: String, saved: SavedDownload) {
-        DiagnosticsLog.append(
-            appContext, "info", "android_download", action, "OK",
-            "file=${safeLogName(saved.displayName)} bytes=${saved.bytesWritten} mime=${saved.mimeType}",
-        )
-    }
-
-    private fun logFailure(action: String, fileName: String?, error: Throwable) {
-        val code = if (error is DownloadHttpException) "HTTP_${error.statusCode}" else error.javaClass.simpleName
-        DiagnosticsLog.append(
-            appContext, "warn", "android_download", action, code,
-            "file=${safeLogName(fileName)} err=${error.javaClass.simpleName}",
-        )
-    }
-
-    private fun safeLogName(raw: String?): String =
-        raw?.replace('\\', '/')?.substringAfterLast('/')?.trim().orEmpty().take(120).ifEmpty { "unknown" }
 
     private fun cleanOptional(raw: String?): String? = raw?.trim()?.takeIf { it.isNotEmpty() }
 
@@ -429,6 +397,19 @@ class WebViewDownloadBridge @JvmOverloads constructor(
         private const val BLOB_WRITE_BUFFER_BYTES = 32 * 1024
         private const val MAX_BASE64_CHUNK_CHARS = 800_000
 
+        private val processDownloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        private val ALLOWED_POST_PATHS = setOf(
+            "/admin/api/metadata/export-library-source",
+            "/admin/api/metadata/mappings/export",
+        )
+        private val SAFE_MULTI_EXTENSIONS = listOf("kepub.epub", "tar.gz", "tar.xz", "tar.bz2")
+        private val SAFE_SINGLE_EXTENSIONS = setOf(
+            "jpg", "jpeg", "png", "webp", "gif", "bmp", "avif", "epub", "zip", "cbz", "cbr", "cb7",
+            "rar", "7z", "pdf", "txt", "log", "json", "ndjson", "jsonl", "csv", "md", "sqlite",
+            "sqlite3", "db", "pprof", "pb", "gz", "bin", "apk",
+        )
+
         @JvmStatic
         internal fun resolveSameOriginUrl(session: EndpointSession, pathOrUrl: String?): String? {
             val raw = pathOrUrl?.trim().orEmpty()
@@ -437,5 +418,26 @@ class WebViewDownloadBridge @JvmOverloads constructor(
             val resolved = originUrl.resolve(raw)?.toString() ?: return null
             return if (session.origin.contains(resolved)) resolved else null
         }
+
+        @JvmStatic
+        internal fun resolveAllowedPostUrl(session: EndpointSession, path: String?): String? {
+            val trimmed = path?.trim().orEmpty()
+            return if (trimmed in ALLOWED_POST_PATHS) resolveSameOriginUrl(session, trimmed) else null
+        }
+
+        internal fun safeExtension(raw: String?): String {
+            val base = raw?.replace('\\', '/')?.substringAfterLast('/')?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            if (base.isEmpty()) return "none"
+            for (multi in SAFE_MULTI_EXTENSIONS) {
+                if (base.endsWith(".$multi") && base.length > multi.length + 1) return multi
+            }
+            val dot = base.lastIndexOf('.')
+            if (dot <= 0 || dot >= base.length - 1) return "none"
+            val ext = base.substring(dot + 1)
+            return if (ext in SAFE_SINGLE_EXTENSIONS) ext else "other"
+        }
+
+        private fun initialDisplayLabel(fallbackName: String?, resolvedUrl: String, mimeType: String?): String =
+            DownloadFileNameResolver.resolveFileName(null, fallbackName, resolvedUrl.toHttpUrlOrNull()?.encodedPath, mimeType)
     }
 }

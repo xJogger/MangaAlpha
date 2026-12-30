@@ -979,7 +979,7 @@ public final class MainActivity extends Activity {
                 mainFramePageFinished = false;
                 lastSyncedWebLang = null;
                 mainFrameUrl = url;
-                if (downloadBridge != null) downloadBridge.updateCurrentPageUrl(url);
+                if (downloadBridge != null) downloadBridge.onMainFramePageStarted(url);
                 syncUpdateBannerAttachment();
             }
 

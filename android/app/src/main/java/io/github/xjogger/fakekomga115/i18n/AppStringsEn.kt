@@ -972,7 +972,6 @@ object AppStringsEn {
         m["开始下载：%s"] = "Downloading: %s"
         m["已保存到 Download/MangaAlpha/%s"] = "Saved to Download/MangaAlpha/%s"
         m["已保存到 Download/MangaAlpha/%s（请在文件管理器中查看）"] = "Saved to Download/MangaAlpha/%s (open in Files)"
-        m["未找到可打开此文件的应用，已保存到 Download/MangaAlpha/%s"] = "No app available to open this file; saved to Download/MangaAlpha/%s"
         m["下载失败：%s"] = "Download failed: %s"
         m["下载已取消"] = "Download cancelled"
         m["服务器证书尚未受信任，请重新连接后核对证书"] = "Server certificate is not trusted yet; reconnect to verify"

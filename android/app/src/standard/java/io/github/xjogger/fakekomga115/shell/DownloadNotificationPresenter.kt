@@ -7,7 +7,6 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
@@ -39,17 +38,14 @@ class DownloadNotificationPresenter @JvmOverloads constructor(
     private val appContext: Context = context.applicationContext ?: context
     private val notificationManager: NotificationManager? =
         appContext.getSystemService(NotificationManager::class.java)
-    private val nextId = AtomicInteger(NOTIFICATION_ID_BASE)
     private val lastProgressNs = ConcurrentHashMap<Int, Long>()
     private val activeProgressIds = ConcurrentHashMap.newKeySet<Int>()
 
     fun nextDownloadId(): Int {
-        val candidate = nextId.getAndIncrement()
-        return if (candidate >= NOTIFICATION_ID_CEILING) {
-            nextId.set(NOTIFICATION_ID_BASE)
-            NOTIFICATION_ID_BASE
-        } else {
-            candidate
+        while (true) {
+            val current = nextNotificationId.get()
+            val next = if (current >= NOTIFICATION_ID_CEILING) NOTIFICATION_ID_BASE else current + 1
+            if (nextNotificationId.compareAndSet(current, next)) return current
         }
     }
 
@@ -169,28 +165,6 @@ class DownloadNotificationPresenter @JvmOverloads constructor(
         for (id in ids) cancelNotification(id)
     }
 
-    fun openSavedDownload(saved: SavedDownload): Boolean {
-        val viewIntent = buildViewIntent(saved)
-        if (viewIntent == null) {
-            showToast(AppStrings.trf("已保存到 Download/MangaAlpha/%s", saved.displayName), Toast.LENGTH_LONG)
-            return false
-        }
-        if (!hasExternalViewer(viewIntent)) {
-            showNoViewerToast(saved.displayName)
-            return false
-        }
-        return try {
-            appContext.startActivity(viewIntent)
-            true
-        } catch (_: ActivityNotFoundException) {
-            showNoViewerToast(saved.displayName)
-            false
-        } catch (_: SecurityException) {
-            showNoViewerToast(saved.displayName)
-            false
-        }
-    }
-
     fun showToast(message: String, duration: Int = Toast.LENGTH_LONG) {
         if (message.isBlank()) return
         runOnMain { runCatching { Toast.makeText(appContext, message, duration).show() } }
@@ -205,10 +179,6 @@ class DownloadNotificationPresenter @JvmOverloads constructor(
             clipData = ClipData.newUri(appContext.contentResolver, saved.displayName, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-    }
-
-    private fun showNoViewerToast(displayName: String) {
-        showToast(AppStrings.trf("未找到可打开此文件的应用，已保存到 Download/MangaAlpha/%s", displayName), Toast.LENGTH_LONG)
     }
 
     private fun hasExternalViewer(intent: Intent): Boolean {
@@ -283,6 +253,7 @@ class DownloadNotificationPresenter @JvmOverloads constructor(
         const val PROGRESS_MIN_INTERVAL_NS = AppDownloadEngine.PROGRESS_MIN_INTERVAL_NS
         private const val NOTIFICATION_ID_BASE = 20_001
         private const val NOTIFICATION_ID_CEILING = 29_999
+        private val nextNotificationId = AtomicInteger(NOTIFICATION_ID_BASE)
 
         internal fun formatBytes(bytes: Long): String {
             val safe = bytes.coerceAtLeast(0L)

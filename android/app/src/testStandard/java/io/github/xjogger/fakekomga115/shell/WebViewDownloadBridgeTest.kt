@@ -46,12 +46,14 @@ import org.robolectric.shadows.ShadowEnvironment
 import org.robolectric.shadows.ShadowToast
 import org.robolectric.shadows.ShadowWebView
 import java.io.File
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -223,12 +225,16 @@ class WebViewDownloadBridgeTest {
             assertEquals("content", savedIntent.data?.scheme)
             assertTrue((savedIntent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0)
 
-            // Verify sanitized diagnostic log records event without leaking cookies/tokens.
+            // Verify sanitized diagnostic log records event without leaking cookies/tokens or comic titles.
             val diag = DiagnosticsLog.buildAndroidExportText(app)
             assertTrue(diag.contains("android_download"))
             assertTrue(diag.contains("js_get"))
+            assertTrue(diag.contains("ext=epub"))
             assertTrue(diag.contains("bytes=${payload.size}"))
             assertFalse("Diagnostics must never leak session cookie", diag.contains("web-sess-42"))
+            assertFalse("Diagnostics must never leak comic title", diag.contains("迷宫饭"))
+            assertFalse("Diagnostics must never leak volume name", diag.contains("第01卷"))
+            assertFalse("Diagnostics must not log raw file= field", diag.contains("file="))
         } finally {
             bridge.cleanup()
         }
@@ -335,11 +341,12 @@ class WebViewDownloadBridgeTest {
             bridge.updateCurrentPageUrl("${origin.url}/admin")
 
             val jsonBody = """{"libraryId":"lib-42","coverMode":"inline","coverQuality":"original"}"""
-            assertTrue(bridge.downloadPost("/admin/api/extmeta/export", jsonBody, "export.sqlite", "u-admin"))
+            assertTrue(bridge.downloadPost("/admin/api/metadata/export-library-source", jsonBody, "export.sqlite", "u-admin"))
             dest.awaitCount(1)
 
             val req = requireNotNull(capturedReq)
             assertEquals("POST", req.method)
+            assertEquals("/admin/api/metadata/export-library-source", req.path)
             assertTrue(req.header("Content-Type").orEmpty().startsWith("application/json"))
             assertEquals(origin.url, req.header("Origin"))
             assertEquals("1", req.header("X-FK115-UI"))
@@ -352,8 +359,110 @@ class WebViewDownloadBridgeTest {
             assertEquals(sha256Hex(sqlitePayload), sha256Hex(dest.commits[0].bytes))
             assertTrue(stagingPartFiles().isEmpty())
 
-            // Cross-origin POST is rejected immediately.
-            assertFalse(bridge.downloadPost("https://evil.example.com/export", jsonBody, "bad.sqlite", "u-admin"))
+            // Second allowlisted export path (ignoring surrounding whitespace) also succeeds.
+            assertTrue(bridge.downloadPost("  /admin/api/metadata/mappings/export  ", "{}", "mappings.ndjson", "u-admin"))
+            dest.awaitCount(2)
+            assertEquals("/admin/api/metadata/mappings/export", requireNotNull(capturedReq).path)
+        } finally {
+            bridge.cleanup()
+        }
+    }
+
+    @Test
+    fun downloadPostRejectsNonAllowlistedSameOriginRoutesAndQueryInjection() {
+        val serverHits = AtomicInteger(0)
+        val server = startServer {
+            serverHits.incrementAndGet()
+            LocalTestHttpServer.Response(200, "OK").body("unexpected")
+        }
+        val origin = ServerOrigin.parse(server.url())
+        val dest = RecordingDestination()
+        val bridge = WebViewDownloadBridge(
+            context = app,
+            requestStoragePermission = {},
+            engine = AppDownloadEngine(httpClient = OkHttpClient(), destination = dest),
+            presenter = DownloadNotificationPresenter(app, viewerChecker = { true }),
+            requiresLegacyStoragePermission = { false },
+        )
+        try {
+            bridge.updateSession(EndpointSession.remote(origin), "dev-post-sec")
+            bridge.updateCurrentPageUrl("${origin.url}/admin")
+
+            val disallowedPaths = listOf(
+                "/admin/api/users",
+                "/admin/api/libraries",
+                "/admin/api/extmeta/export",
+                "/admin/api/metadata/export-library-source?debug=1",
+                "/admin/api/metadata/mappings/export?preview=1",
+                "/admin/api/metadata/export-library-source#frag",
+                "/admin/api/metadata/export-library-source/",
+                "/admin/api/metadata/../users",
+                "${origin.url}/admin/api/metadata/export-library-source",
+                "https://evil.example.com/admin/api/metadata/export-library-source",
+                "",
+                "   ",
+            )
+            for (path in disallowedPaths) {
+                assertFalse("downloadPost must reject '$path'", bridge.downloadPost(path, "{}", "x.bin", "u-admin"))
+            }
+            assertEquals("Rejected POST routes must trigger 0 HTTP requests", 0, serverHits.get())
+            assertEquals(0, dest.commits.size)
+        } finally {
+            bridge.cleanup()
+        }
+    }
+
+    @Test
+    fun diagnosticsLogNeverRecordsRealComicTitleOnSuccessFailureOrBlobAbort() {
+        val payload = "cbz-bytes".toByteArray(StandardCharsets.UTF_8)
+        val server = startServer { req ->
+            if (req.path == "/api/v1/books/ok/file") {
+                LocalTestHttpServer.Response(200, "OK")
+                    .setHeader("Content-Type", "application/vnd.comicbook+zip")
+                    .setHeader(
+                        "Content-Disposition",
+                        """attachment; filename*=UTF-8''%E7%BB%9D%E5%AF%86NSFW%E6%BC%AB%E7%94%BB.cbz""",
+                    )
+                    .body(payload)
+            } else {
+                LocalTestHttpServer.Response(404, "Not Found")
+                    .setHeader("Content-Type", "application/json")
+                    .body("""{"code":"NOT_FOUND","message":"不存在"}""")
+            }
+        }
+        val origin = ServerOrigin.parse(server.url())
+        val dest = RecordingDestination()
+        val bridge = WebViewDownloadBridge(
+            context = app,
+            requestStoragePermission = {},
+            engine = AppDownloadEngine(httpClient = OkHttpClient(), destination = dest),
+            presenter = DownloadNotificationPresenter(app, viewerChecker = { true }),
+            requiresLegacyStoragePermission = { false },
+        )
+        try {
+            bridge.updateSession(EndpointSession.remote(origin), "dev-priv")
+            bridge.updateCurrentPageUrl("${origin.url}/series/s1")
+
+            assertTrue(bridge.downloadGet("/api/v1/books/ok/file", "绝密NSFW漫画.cbz"))
+            dest.awaitCount(1)
+            awaitCondition { DiagnosticsLog.buildAndroidExportText(app).contains("ext=cbz") }
+
+            assertTrue(bridge.downloadGet("/api/v1/books/missing/file", "私密作品标题.SecretTag"))
+            awaitCondition { DiagnosticsLog.buildAndroidExportText(app).contains("HTTP_404") }
+
+            val tok = bridge.beginBlobDownload("隐藏同人志-第02话.kepub.epub", "application/epub+zip")
+            assertTrue(tok.isNotEmpty())
+            val oversizeB64 = Base64.encodeToString(ByteArray(WebViewDownloadBridge.MAX_BLOB_CHUNK_BYTES + 1) { 1 }, Base64.NO_WRAP)
+            assertFalse(bridge.appendBlobChunk(tok, oversizeB64))
+
+            val diag = DiagnosticsLog.buildAndroidExportText(app)
+            assertTrue(diag.contains("ext=cbz"))
+            assertTrue(diag.contains("ext=other"))
+            assertTrue(diag.contains("ext=kepub.epub"))
+            assertFalse("Diagnostics must never contain raw file= field", diag.contains("file="))
+            for (secret in listOf("绝密", "NSFW", "私密", "SecretTag", "隐藏同人志")) {
+                assertFalse("Diagnostics must never leak '$secret'", diag.contains(secret))
+            }
         } finally {
             bridge.cleanup()
         }
@@ -388,7 +497,11 @@ class WebViewDownloadBridgeTest {
             assertTrue(bridge.appendBlobChunk(token, Base64.encodeToString(part1.toByteArray(), Base64.NO_WRAP)))
             assertTrue(bridge.appendBlobChunk(token, Base64.encodeToString(part2.toByteArray(), Base64.NO_WRAP)))
             assertTrue(bridge.finishBlobDownload(token))
-            shadowOf(Looper.getMainLooper()).idle()
+            dest.awaitCount(1)
+            awaitCondition {
+                ShadowToast.getTextOfLatestToast() == "已保存到 Download/MangaAlpha/diagnostics.ndjson" &&
+                    stagingPartFiles().isEmpty()
+            }
 
             assertEquals(1, dest.commits.size)
             assertEquals("diagnostics.ndjson", dest.commits[0].displayName)
@@ -439,6 +552,166 @@ class WebViewDownloadBridgeTest {
             bridge.cleanup()
         }
         assertTrue("cleanup() must delete all remaining .part files", stagingPartFiles().isEmpty())
+    }
+
+    @Test
+    fun onMainFramePageStartedAbortsOrphanBlobSessionsAndFreesAllSlots() {
+        val origin = ServerOrigin.parse("https://manga.example.com")
+        val dest = RecordingDestination()
+        val bridge = WebViewDownloadBridge(
+            context = app,
+            requestStoragePermission = {},
+            engine = AppDownloadEngine(httpClient = OkHttpClient(), destination = dest),
+            presenter = DownloadNotificationPresenter(app, viewerChecker = { true }),
+            requiresLegacyStoragePermission = { false },
+        )
+        try {
+            bridge.updateSession(EndpointSession.remote(origin), "dev-reload")
+            bridge.updateCurrentPageUrl("${origin.url}/admin")
+
+            val tokens = (1..WebViewDownloadBridge.MAX_ACTIVE_BLOB_SESSIONS).map { idx ->
+                bridge.beginBlobDownload("orphan-$idx.ndjson", "application/x-ndjson").also { assertTrue(it.isNotEmpty()) }
+            }
+            assertEquals("", bridge.beginBlobDownload("blocked-5th.ndjson", "application/x-ndjson"))
+            assertEquals(WebViewDownloadBridge.MAX_ACTIVE_BLOB_SESSIONS, stagingPartFiles().size)
+
+            // Full document navigation / reload (e.g. redirect to /login) must abort all orphan Blob sessions.
+            bridge.onMainFramePageStarted("${origin.url}/login")
+            assertTrue("onMainFramePageStarted must delete all unfinished .part files", stagingPartFiles().isEmpty())
+            val tinyB64 = Base64.encodeToString("x".toByteArray(), Base64.NO_WRAP)
+            for (tok in tokens) {
+                assertFalse(bridge.appendBlobChunk(tok, tinyB64))
+                assertFalse(bridge.finishBlobDownload(tok))
+            }
+
+            // All 4 concurrent Blob slots are freed for the new document.
+            val freshTokens = (1..WebViewDownloadBridge.MAX_ACTIVE_BLOB_SESSIONS).map { idx ->
+                bridge.beginBlobDownload("fresh-$idx.ndjson", "application/x-ndjson").also { assertTrue(it.isNotEmpty()) }
+            }
+            assertEquals(WebViewDownloadBridge.MAX_ACTIVE_BLOB_SESSIONS, freshTokens.size)
+            assertEquals(WebViewDownloadBridge.MAX_ACTIVE_BLOB_SESSIONS, stagingPartFiles().size)
+        } finally {
+            bridge.cleanup()
+        }
+        assertTrue(stagingPartFiles().isEmpty())
+    }
+
+    @Test
+    fun finishBlobDownloadIsNonBlockingAndInFlightDownloadsSurviveBridgeCleanup() {
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val httpPayload = "http-download-survives-config-change".toByteArray(StandardCharsets.UTF_8)
+        val blobPayload = "blob-commit-survives-config-change".toByteArray(StandardCharsets.UTF_8)
+        val httpStarted = CountDownLatch(1)
+        val releaseHttp = CountDownLatch(1)
+        val blobCommitStarted = CountDownLatch(1)
+        val releaseBlobCommit = CountDownLatch(1)
+        val failBlobCommit = AtomicBoolean(false)
+        val commits = CopyOnWriteArrayList<SavedCommit>()
+
+        val blockingDest = object : DownloadDestination {
+            override suspend fun commit(
+                context: Context,
+                stagedFile: File,
+                displayName: String,
+                mimeType: String,
+            ): SavedDownload {
+                val bytes = stagedFile.readBytes()
+                if (displayName.endsWith(".ndjson")) {
+                    blobCommitStarted.countDown()
+                    releaseBlobCommit.await(5, TimeUnit.SECONDS)
+                    if (failBlobCommit.get()) throw IOException("simulated media store write error")
+                }
+                val idx = commits.size + 1
+                val uri = Uri.parse("content://test.downloads/$idx")
+                commits.add(SavedCommit(displayName, mimeType, bytes, uri))
+                return SavedDownload(uri, displayName, mimeType, bytes.size.toLong())
+            }
+        }
+
+        val server = startServer {
+            httpStarted.countDown()
+            releaseHttp.await(5, TimeUnit.SECONDS)
+            LocalTestHttpServer.Response(200, "OK")
+                .setHeader("Content-Type", "application/pdf")
+                .setHeader("Content-Disposition", """attachment; filename="book-survive.pdf"""")
+                .body(httpPayload)
+        }
+        val origin = ServerOrigin.parse(server.url())
+        val bridge = WebViewDownloadBridge(
+            context = app,
+            requestStoragePermission = {},
+            engine = AppDownloadEngine(httpClient = OkHttpClient(), destination = blockingDest),
+            presenter = DownloadNotificationPresenter(app, viewerChecker = { true }),
+            requiresLegacyStoragePermission = { false },
+        )
+        try {
+            bridge.updateSession(EndpointSession.remote(origin), "dev-async")
+            bridge.updateCurrentPageUrl("${origin.url}/admin")
+
+            // 1. Start slow HTTP download + committed Blob + unfinished orphan Blob.
+            assertTrue(bridge.downloadGet("/api/v1/books/b1/file", "book-survive.pdf"))
+            assertTrue("HTTP download must start promptly", httpStarted.await(3, TimeUnit.SECONDS))
+
+            val commitToken = bridge.beginBlobDownload("async-export.ndjson", "application/x-ndjson")
+            assertTrue(commitToken.isNotEmpty())
+            assertTrue(bridge.appendBlobChunk(commitToken, Base64.encodeToString(blobPayload, Base64.NO_WRAP)))
+            // Must return true IMMEDIATELY without blocking while blockingDest.commit() is parked on releaseBlobCommit!
+            assertTrue(bridge.finishBlobDownload(commitToken))
+            assertTrue("Async Blob commit must run on background IO scope", blobCommitStarted.await(3, TimeUnit.SECONDS))
+
+            val orphanToken = bridge.beginBlobDownload("unfinished-orphan.txt", "text/plain")
+            assertTrue(orphanToken.isNotEmpty())
+            assertTrue(bridge.appendBlobChunk(orphanToken, Base64.encodeToString("partial".toByteArray(), Base64.NO_WRAP)))
+
+            val nm = shadowOf(app.getSystemService(NotificationManager::class.java))
+            assertTrue("Expected active progress notification before Activity recreation", nm.allNotifications.isNotEmpty())
+
+            // 2. Simulate MainActivity.onDestroy() (dark-mode / split-screen recreation):
+            //    unfinished orphan Blob is aborted, bridge refuses new work, yet active HTTP & finished Blob survive!
+            bridge.cleanup()
+            assertFalse(bridge.downloadGet("/api/v1/books/b2/file", "new.pdf"))
+            assertEquals("", bridge.beginBlobDownload("after-cleanup.txt", "text/plain"))
+            assertTrue("Active progress notification must NOT be cancelled on Activity recreation", nm.allNotifications.isNotEmpty())
+
+            // Release both in-flight operations and verify both complete cleanly.
+            releaseHttp.countDown()
+            releaseBlobCommit.countDown()
+            awaitCondition { commits.size == 2 && stagingPartFiles().isEmpty() }
+
+            val byName = commits.associateBy { it.displayName }
+            assertArrayEquals(httpPayload, requireNotNull(byName["book-survive.pdf"]).bytes)
+            assertArrayEquals(blobPayload, requireNotNull(byName["async-export.ndjson"]).bytes)
+            assertTrue("All staging .part files (including orphan) must be cleaned", stagingPartFiles().isEmpty())
+
+            // 3. Verify async Blob commit failure cleans .part and shows failure toast without blocking caller.
+            failBlobCommit.set(true)
+            ShadowToast.reset()
+            val bridge2 = WebViewDownloadBridge(
+                context = app,
+                requestStoragePermission = {},
+                engine = AppDownloadEngine(httpClient = OkHttpClient(), destination = blockingDest),
+                presenter = DownloadNotificationPresenter(app, viewerChecker = { true }),
+                requiresLegacyStoragePermission = { false },
+            )
+            try {
+                bridge2.updateSession(EndpointSession.remote(origin), "dev-async-2")
+                bridge2.updateCurrentPageUrl("${origin.url}/admin")
+                val errToken = bridge2.beginBlobDownload("fail-commit.ndjson", "application/x-ndjson")
+                assertTrue(errToken.isNotEmpty())
+                assertTrue(bridge2.appendBlobChunk(errToken, Base64.encodeToString("abc".toByteArray(), Base64.NO_WRAP)))
+                assertTrue(bridge2.finishBlobDownload(errToken))
+                awaitCondition {
+                    ShadowToast.getTextOfLatestToast()?.contains("simulated media store write error") == true &&
+                        stagingPartFiles().isEmpty()
+                }
+            } finally {
+                bridge2.cleanup()
+            }
+        } finally {
+            releaseHttp.countDown()
+            releaseBlobCommit.countDown()
+            bridge.cleanup()
+        }
     }
 
     @Test
@@ -642,11 +915,11 @@ class WebViewDownloadBridgeTest {
         // 3. contentUri == null and file:// URI never set contentIntent and degrade gracefully to Toast.
         val idNull = presenterWithPerm.nextDownloadId()
         val savedNullUri = SavedDownload(null, "detached.epub", "application/epub+zip", 512L)
+        assertNull("Must return null intent when contentUri is null", presenterWithPerm.buildViewIntent(savedNullUri))
         presenterWithPerm.onCompleted(idNull, savedNullUri)
         shadowOf(Looper.getMainLooper()).idle()
         assertNull(shadowNm.getNotification(idNull).contentIntent)
         assertEquals("已保存到 Download/MangaAlpha/detached.epub", ShadowToast.getTextOfLatestToast())
-        assertFalse(presenterWithPerm.openSavedDownload(savedNullUri))
 
         val idFileUri = presenterWithPerm.nextDownloadId()
         val savedFileUri = SavedDownload(Uri.parse("file:///sdcard/Download/MangaAlpha/evil.jpg"), "evil.jpg", "image/jpeg", 10L)
@@ -654,16 +927,21 @@ class WebViewDownloadBridgeTest {
         presenterWithPerm.onCompleted(idFileUri, savedFileUri)
         assertNull(shadowNm.getNotification(idFileUri).contentIntent)
 
-        // 4. Device without external viewer degrades gracefully with helpful hint & toast.
+        // 4. Device without external viewer omits contentIntent and degrades gracefully with helpful hint & toast.
         val presenterNoViewer = DownloadNotificationPresenter(app, viewerChecker = { false })
         val idNoViewer = presenterNoViewer.nextDownloadId()
         val savedSqlite = SavedDownload(Uri.parse("content://media/external/downloads/9"), "export.sqlite", "application/vnd.sqlite3", 2048L)
+        val sqliteViewIntent = presenterNoViewer.buildViewIntent(savedSqlite)
+        assertNotNull(sqliteViewIntent)
+        assertEquals(Intent.ACTION_VIEW, sqliteViewIntent!!.action)
+        assertEquals(savedSqlite.contentUri, sqliteViewIntent.data)
+        assertTrue((sqliteViewIntent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0)
         presenterNoViewer.onCompleted(idNoViewer, savedSqlite)
         shadowOf(Looper.getMainLooper()).idle()
-        assertNull(shadowNm.getNotification(idNoViewer).contentIntent)
-        assertFalse(presenterNoViewer.openSavedDownload(savedSqlite))
-        shadowOf(Looper.getMainLooper()).idle()
-        assertEquals("未找到可打开此文件的应用，已保存到 Download/MangaAlpha/export.sqlite", ShadowToast.getTextOfLatestToast())
+        val noViewerNotif = shadowNm.getNotification(idNoViewer)
+        assertNull(noViewerNotif.contentIntent)
+        assertTrue(noViewerNotif.extras.getCharSequence(Notification.EXTRA_TEXT).toString().contains("请在文件管理器中查看"))
+        assertEquals("已保存到 Download/MangaAlpha/export.sqlite", ShadowToast.getTextOfLatestToast())
 
         // 5. Failure cancels progress notification and shows sanitized error toast.
         val idFail = presenterWithPerm.nextDownloadId()
@@ -788,6 +1066,26 @@ class WebViewDownloadBridgeTest {
                 assertNull("Background JS bridge invocation threw: ${bgResult[0]}", bgResult[0])
                 assertNotEquals("", bgToken[0].orEmpty())
                 assertTrue(stagingPartFiles().isEmpty())
+
+                // Verify main-frame onPageStarted automatically aborts orphan Blob sessions and frees all slots.
+                val orphanTokens = (1..WebViewDownloadBridge.MAX_ACTIVE_BLOB_SESSIONS).map { idx ->
+                    (beginBlobM.invoke(bridgeObj, "page-orphan-$idx.ndjson", "application/x-ndjson") as String).also {
+                        assertTrue(it.isNotEmpty())
+                    }
+                }
+                assertEquals(WebViewDownloadBridge.MAX_ACTIVE_BLOB_SESSIONS, stagingPartFiles().size)
+                webView.webViewClient.onPageStarted(webView, "${server.url()}/login", null)
+                assertTrue("Main-frame onPageStarted must clean orphan .part files", stagingPartFiles().isEmpty())
+                assertEquals(false, finishBlobM.invoke(bridgeObj, orphanTokens[0]))
+                val recoveredToken = beginBlobM.invoke(bridgeObj, "after-reload.ndjson", "application/x-ndjson") as String
+                assertTrue("Blob slot must be reusable after onPageStarted cleanup", recoveredToken.isNotEmpty())
+                abortBlobM.invoke(bridgeObj, recoveredToken)
+                assertTrue(stagingPartFiles().isEmpty())
+
+                // Verify DownloadNotificationPresenter holds applicationContext rather than Activity.
+                val activityPresenter = DownloadNotificationPresenter(activity)
+                val appCtxField = DownloadNotificationPresenter::class.java.getDeclaredField("appContext").apply { isAccessible = true }
+                assertTrue(appCtxField.get(activityPresenter) === app)
             }
         } finally {
             app.getSharedPreferences("bootstrap", Context.MODE_PRIVATE).edit().clear().commit()
