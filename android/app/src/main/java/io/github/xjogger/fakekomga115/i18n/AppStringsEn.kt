@@ -964,5 +964,20 @@ object AppStringsEn {
         m["下载的文件不完整"] = "Downloaded file is incomplete"
         m["下载的文件为空"] = "Downloaded file is empty"
         m["下载文件体积超出限制"] = "Download file exceeds size limit"
+
+        // Standard WebView download bridge & low-distraction notification presenter
+        m["文件下载"] = "File Downloads"
+        m["正在下载文件"] = "Downloading file"
+        m["开始下载…"] = "Starting download…"
+        m["开始下载：%s"] = "Downloading: %s"
+        m["已保存到 Download/MangaAlpha/%s"] = "Saved to Download/MangaAlpha/%s"
+        m["已保存到 Download/MangaAlpha/%s（请在文件管理器中查看）"] = "Saved to Download/MangaAlpha/%s (open in Files)"
+        m["未找到可打开此文件的应用，已保存到 Download/MangaAlpha/%s"] = "No app available to open this file; saved to Download/MangaAlpha/%s"
+        m["下载失败：%s"] = "Download failed: %s"
+        m["下载已取消"] = "Download cancelled"
+        m["服务器证书尚未受信任，请重新连接后核对证书"] = "Server certificate is not trusted yet; reconnect to verify"
+        m["请检查网络连接后重试"] = "Check network connection and retry"
+        m["未授予存储写入权限，无法保存到 Download/MangaAlpha/"] = "Storage permission denied; cannot save to Download/MangaAlpha/"
+        m["请授予存储写入权限以保存到 Download/MangaAlpha/"] = "Grant storage permission to save to Download/MangaAlpha/"
     }
 }

@@ -56,6 +56,7 @@ import io.github.xjogger.fakekomga115.reader.data.ReaderProgressReplayer;
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs;
 import io.github.xjogger.fakekomga115.shell.DiagnosticsLog;
 import io.github.xjogger.fakekomga115.shell.EmbeddedServerBinding;
+import io.github.xjogger.fakekomga115.shell.EndpointSession;
 import io.github.xjogger.fakekomga115.shell.OriginWebRequests;
 import io.github.xjogger.fakekomga115.shell.PlatformCookieStore;
 import io.github.xjogger.fakekomga115.shell.ReaderLaunchInterceptor;
@@ -63,6 +64,7 @@ import io.github.xjogger.fakekomga115.shell.ReaderPreferences;
 import io.github.xjogger.fakekomga115.shell.ServerHttp;
 import io.github.xjogger.fakekomga115.shell.ServerOrigin;
 import io.github.xjogger.fakekomga115.shell.WebViewCompat;
+import io.github.xjogger.fakekomga115.shell.WebViewDownloadBridge;
 import io.github.xjogger.fakekomga115.updater.AutoUpdateChecker;
 import io.github.xjogger.fakekomga115.updater.UpdateInstaller;
 
@@ -126,6 +128,7 @@ public final class MainActivity extends Activity {
     private boolean mainFramePageFinished;
     private String lastSyncedWebLang;
     private final ReaderLaunchInterceptor reader = new ReaderLaunchInterceptor();
+    private WebViewDownloadBridge downloadBridge;
     private String readerReturnScript;
     private final ExecutorService preferencesIO = Executors.newSingleThreadExecutor();
     private final SharedPreferences.OnSharedPreferenceChangeListener bootstrapListener = (prefs, key) -> {
@@ -206,6 +209,12 @@ public final class MainActivity extends Activity {
         @JavascriptInterface public boolean isEinkMode() { return bootstrap.isEinkMode(); }
         @JavascriptInterface public String getUiLang() { return currentNativeUiLang(); }
         @JavascriptInterface public void setUiLang(String rawCode) { handleJsSetUiLang(rawCode); }
+        @JavascriptInterface public boolean downloadGet(String pathOrUrl, String fallbackFilename) { return downloadBridge != null && downloadBridge.downloadGet(pathOrUrl, fallbackFilename); }
+        @JavascriptInterface public boolean downloadPost(String path, String jsonBody, String fallbackFilename, String userId) { return downloadBridge != null && downloadBridge.downloadPost(path, jsonBody, fallbackFilename, userId); }
+        @JavascriptInterface public String beginBlobDownload(String filename, String mimeType) { return downloadBridge != null ? downloadBridge.beginBlobDownload(filename, mimeType) : ""; }
+        @JavascriptInterface public boolean appendBlobChunk(String token, String base64Chunk) { return downloadBridge != null && downloadBridge.appendBlobChunk(token, base64Chunk); }
+        @JavascriptInterface public boolean finishBlobDownload(String token) { return downloadBridge != null && downloadBridge.finishBlobDownload(token); }
+        @JavascriptInterface public void abortBlobDownload(String token) { if (downloadBridge != null) downloadBridge.abortBlobDownload(token); }
     }
 
     private String currentNativeUiLang() {
@@ -269,6 +278,12 @@ public final class MainActivity extends Activity {
         } catch (java.io.IOException ignored) {}
         bootstrap = new AppBootstrapPrefs(this);
         AppStrings.init(this);
+        downloadBridge = new WebViewDownloadBridge(this, () -> {
+            runOnUiThread(() -> requestPermissions(
+                    new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE},
+                    WebViewDownloadBridge.REQUEST_CODE_STORAGE_PERMISSION));
+            return kotlin.Unit.INSTANCE;
+        });
         final Context appCtx = getApplicationContext();
         preferencesIO.execute(() -> UpdateInstaller.cleanupStaleApks(appCtx, null));
         boolean sysDark = isSystemNightMode();
@@ -860,6 +875,13 @@ public final class MainActivity extends Activity {
         origin = target;
         redirects = 0;
         web = view;
+        if (downloadBridge != null) {
+            downloadBridge.updateSession(new EndpointSession(target, local), bootstrap.deviceId());
+            view.setDownloadListener(downloadBridge.createDownloadListener(url -> {
+                openExternal(Uri.parse(url));
+                return kotlin.Unit.INSTANCE;
+            }));
+        }
         boolean night = isSystemNightMode();
         applySystemBarStyle(night ? COLOR_DARK_BG : COLOR_LIGHT_BG, !night);
         attachViewer(view);
@@ -957,11 +979,13 @@ public final class MainActivity extends Activity {
                 mainFramePageFinished = false;
                 lastSyncedWebLang = null;
                 mainFrameUrl = url;
+                if (downloadBridge != null) downloadBridge.updateCurrentPageUrl(url);
                 syncUpdateBannerAttachment();
             }
 
             @Override public void doUpdateVisitedHistory(WebView current, String url, boolean isReload) {
                 if (web != current || !target.contains(url)) return;
+                if (downloadBridge != null) downloadBridge.updateCurrentPageUrl(url);
                 PlatformCookieStore.reconcileWithCookieManager(target.url);
                 if (isAuthPage(url)) {
                     if (!local) OriginWebRequests.syncRemoteCacheOwner(MainActivity.this, target, false);
@@ -987,6 +1011,7 @@ public final class MainActivity extends Activity {
             @Override public void onPageFinished(WebView current, String url) {
                 if (web == current && url.equals(mainFrameUrl) && !url.equals(failedUrl)) {
                     mainFramePageFinished = true;
+                    if (downloadBridge != null) downloadBridge.updateCurrentPageUrl(url);
                     if (!uiScriptSyntaxError || syntaxErrorOverlayDismissed || legacyWebViewBypassed) {
                         frame.removeView(statusPane);
                     } else if (!isWebReaderPage(url)) {
@@ -1062,64 +1087,11 @@ public final class MainActivity extends Activity {
             }
 
             @Override public boolean onJsAlert(WebView view, String url, String message, JsResult result) {
-                if (!isInsideUrl(url) || isFinishing() || isDestroyed()) {
-                    result.cancel();
-                    return true;
-                }
-                dismissActiveJsDialog();
-                AtomicBoolean settled = new AtomicBoolean(false);
-                Runnable cancelResult = () -> {
-                    if (settled.compareAndSet(false, true)) result.cancel();
-                };
-                AlertDialog dialog = new AlertDialog.Builder(MainActivity.this)
-                        .setMessage(message == null ? "" : message)
-                        .setPositiveButton(AppStrings.tr("确定"), (d, which) -> {
-                            if (settled.compareAndSet(false, true)) result.confirm();
-                        })
-                        .setOnCancelListener(d -> cancelResult.run())
-                        .create();
-                dialog.setOnDismissListener(d -> {
-                    if (activeJsDialog == dialog) {
-                        activeJsDialog = null;
-                        activeJsCancel = null;
-                    }
-                    cancelResult.run();
-                });
-                activeJsDialog = dialog;
-                activeJsCancel = cancelResult;
-                dialog.show();
-                return true;
+                return showJsDialog(url, result, message, null, false, result::confirm);
             }
 
             @Override public boolean onJsConfirm(WebView view, String url, String message, JsResult result) {
-                if (!isInsideUrl(url) || isFinishing() || isDestroyed()) {
-                    result.cancel();
-                    return true;
-                }
-                dismissActiveJsDialog();
-                AtomicBoolean settled = new AtomicBoolean(false);
-                Runnable cancelResult = () -> {
-                    if (settled.compareAndSet(false, true)) result.cancel();
-                };
-                AlertDialog dialog = new AlertDialog.Builder(MainActivity.this)
-                        .setMessage(message == null ? "" : message)
-                        .setPositiveButton(AppStrings.tr("确定"), (d, which) -> {
-                            if (settled.compareAndSet(false, true)) result.confirm();
-                        })
-                        .setNegativeButton(AppStrings.tr("取消"), (d, which) -> cancelResult.run())
-                        .setOnCancelListener(d -> cancelResult.run())
-                        .create();
-                dialog.setOnDismissListener(d -> {
-                    if (activeJsDialog == dialog) {
-                        activeJsDialog = null;
-                        activeJsCancel = null;
-                    }
-                    cancelResult.run();
-                });
-                activeJsDialog = dialog;
-                activeJsCancel = cancelResult;
-                dialog.show();
-                return true;
+                return showJsDialog(url, result, message, null, true, result::confirm);
             }
 
             @Override public boolean onJsPrompt(WebView view, String url, String message, String defaultValue, JsPromptResult result) {
@@ -1131,41 +1103,13 @@ public final class MainActivity extends Activity {
                     result.confirm(handled ? "handled" : "");
                     return true;
                 }
-                if (!isInsideUrl(url) || isFinishing() || isDestroyed()) {
-                    result.cancel();
-                    return true;
-                }
-                dismissActiveJsDialog();
-                AtomicBoolean settled = new AtomicBoolean(false);
-                Runnable cancelResult = () -> {
-                    if (settled.compareAndSet(false, true)) result.cancel();
-                };
                 EditText input = new EditText(MainActivity.this);
                 input.setText(defaultValue == null ? "" : defaultValue);
                 int pad = Math.round(20 * getResources().getDisplayMetrics().density);
                 FrameLayout wrapper = new FrameLayout(MainActivity.this);
                 wrapper.setPadding(pad, pad / 2, pad, 0);
                 wrapper.addView(input);
-                AlertDialog dialog = new AlertDialog.Builder(MainActivity.this)
-                        .setMessage(message == null ? "" : message)
-                        .setView(wrapper)
-                        .setPositiveButton(AppStrings.tr("确定"), (d, which) -> {
-                            if (settled.compareAndSet(false, true)) result.confirm(input.getText().toString());
-                        })
-                        .setNegativeButton(AppStrings.tr("取消"), (d, which) -> cancelResult.run())
-                        .setOnCancelListener(d -> cancelResult.run())
-                        .create();
-                dialog.setOnDismissListener(d -> {
-                    if (activeJsDialog == dialog) {
-                        activeJsDialog = null;
-                        activeJsCancel = null;
-                    }
-                    cancelResult.run();
-                });
-                activeJsDialog = dialog;
-                activeJsCancel = cancelResult;
-                dialog.show();
-                return true;
+                return showJsDialog(url, result, message, wrapper, true, () -> result.confirm(input.getText().toString()));
             }
         });
         Runnable load = () -> {
@@ -1376,6 +1320,7 @@ public final class MainActivity extends Activity {
         syntaxErrorOverlayDismissed = false;
         mainFramePageFinished = false;
         mainFrameUrl = url;
+        if (downloadBridge != null) downloadBridge.updateCurrentPageUrl(url);
         view.loadUrl(url, Collections.singletonMap(ServerHttp.DEVICE_ID_HEADER, bootstrap.deviceId()));
     }
 
@@ -1415,6 +1360,7 @@ public final class MainActivity extends Activity {
         lastSyncedWebLang = null;
         detectedChromiumMajor = WebViewCompat.UNKNOWN_CHROMIUM_MAJOR;
         origin = null;
+        if (downloadBridge != null) downloadBridge.clearSession();
         if (webRequests != null) webRequests.close();
         webRequests = null;
         if (viewerPane != null) frame.removeView(viewerPane);
@@ -1579,6 +1525,37 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private boolean showJsDialog(String url, JsResult result, String message,
+            View customView, boolean hasCancel, Runnable onConfirm) {
+        if (!isInsideUrl(url) || isFinishing() || isDestroyed()) {
+            result.cancel();
+            return true;
+        }
+        dismissActiveJsDialog();
+        AtomicBoolean settled = new AtomicBoolean(false);
+        Runnable cancelResult = () -> { if (settled.compareAndSet(false, true)) result.cancel(); };
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setMessage(message == null ? "" : message)
+                .setPositiveButton(AppStrings.tr("确定"), (d, which) -> {
+                    if (settled.compareAndSet(false, true)) onConfirm.run();
+                })
+                .setOnCancelListener(d -> cancelResult.run());
+        if (customView != null) builder.setView(customView);
+        if (hasCancel) builder.setNegativeButton(AppStrings.tr("取消"), (d, which) -> cancelResult.run());
+        AlertDialog dialog = builder.create();
+        dialog.setOnDismissListener(d -> {
+            if (activeJsDialog == dialog) {
+                activeJsDialog = null;
+                activeJsCancel = null;
+            }
+            cancelResult.run();
+        });
+        activeJsDialog = dialog;
+        activeJsCancel = cancelResult;
+        dialog.show();
+        return true;
+    }
+
     private void dismissActiveJsDialog() {
         AlertDialog dialog = activeJsDialog;
         Runnable cancel = activeJsCancel;
@@ -1637,6 +1614,15 @@ public final class MainActivity extends Activity {
         }
     }
 
+    @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == WebViewDownloadBridge.REQUEST_CODE_STORAGE_PERMISSION && downloadBridge != null) {
+            boolean granted = grantResults != null && grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            downloadBridge.onStoragePermissionResult(granted);
+        }
+    }
+
     @Override protected void onDestroy() {
         clearUpdateBanner();
         unregisterNetworkRecoveryCallback();
@@ -1644,6 +1630,7 @@ public final class MainActivity extends Activity {
         preferencesIO.shutdownNow();
         disconnectLocal();
         destroyWeb();
+        if (downloadBridge != null) downloadBridge.cleanup();
         super.onDestroy();
     }
 }
