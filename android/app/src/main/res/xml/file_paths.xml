@@ -3,4 +3,5 @@
     <cache-path name="shared_pages" path="shared_pages/" />
     <cache-path name="shared_books" path="shared_books/" />
     <cache-path name="updates" path="updates/" />
+    <external-path name="public_downloads" path="Download/MangaAlpha/" />
 </paths>

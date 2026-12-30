@@ -948,5 +948,22 @@ object AppStringsEn {
         m["已收藏第 %d 页"] = "Favorited page %d"
         m["已取消第 %d 页收藏"] = "Removed page %d from favorites"
         m["当前服务端版本暂不支持单页收藏"] = "Current server version does not support page favorites"
+
+        // Shared public download store & streaming download engine (standard + e-ink)
+        m["待保存的临时文件不存在"] = "Temporary file to save does not exist"
+        m["无法在系统下载目录创建文件"] = "Cannot create file in Downloads directory"
+        m["无法创建下载目录 Download/MangaAlpha"] = "Cannot create Download/MangaAlpha directory"
+        m["无法创建下载临时目录"] = "Cannot create download staging directory"
+        m["下载地址与当前服务器不一致"] = "Download URL does not match active server"
+        m["重定向地址无效"] = "Invalid redirect location"
+        m["已拦截跨源下载重定向"] = "Blocked cross-origin download redirect"
+        m["下载重定向次数过多"] = "Too many download redirects"
+        m["要下载的文件不存在"] = "Requested download file not found"
+        m["下载失败（HTTP %d）"] = "Download failed (HTTP %d)"
+        m["服务端未返回文件内容"] = "Server returned no file content"
+        m["服务器返回了网页而非下载文件，请检查登录状态"] = "Server returned a web page instead of a file. Check sign-in status."
+        m["下载的文件不完整"] = "Downloaded file is incomplete"
+        m["下载的文件为空"] = "Downloaded file is empty"
+        m["下载文件体积超出限制"] = "Download file exceeds size limit"
     }
 }

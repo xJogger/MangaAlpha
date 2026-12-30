@@ -3,15 +3,11 @@ package io.github.xjogger.fakekomga115.eink
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ClipData
-import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
-import android.provider.MediaStore
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -30,8 +26,9 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import io.github.xjogger.fakekomga115.i18n.AppStrings
 import io.github.xjogger.fakekomga115.i18n.ctr
-import io.github.xjogger.fakekomga115.reader.model.EpubExportHelper
+import io.github.xjogger.fakekomga115.shell.DownloadFileNameResolver
 import io.github.xjogger.fakekomga115.shell.EndpointSession
+import io.github.xjogger.fakekomga115.shell.PublicDownloadStore
 import io.github.xjogger.fakekomga115.shell.ServerHttp
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
 import io.github.xjogger.fakekomga115.shell.TofuCertificateUntrustedException
@@ -47,7 +44,6 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.net.URI
-import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
@@ -212,7 +208,7 @@ internal object EinkEpubExporter {
                 onProgress(downloaded, totalBytes)
 
                 val fallbackName = book.name.ifBlank { book.title.ifBlank { book.id } }
-                val safeName = EpubExportHelper.resolveEpubFileName(disposition, fallbackName)
+                val safeName = DownloadFileNameResolver.resolveEpubFileName(disposition, fallbackName)
                 val dest = File(dir, "${UUID.randomUUID()}-$safeName")
                 finalFile = dest
                 if (!tempFile.renameTo(dest)) {
@@ -329,62 +325,14 @@ internal object EinkEpubExporter {
     suspend fun exportToPublicDownloads(
         context: Context,
         downloaded: EinkDownloadedEpub,
-    ): String = withContext(Dispatchers.IO) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val resolver = context.contentResolver
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, downloaded.displayName)
-                put(MediaStore.Downloads.MIME_TYPE, EPUB_MIME_TYPE)
-                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/MangaAlpha")
-                put(MediaStore.Downloads.IS_PENDING, 1)
-            }
-            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: throw IOException(AppStrings.tr("无法在系统下载目录创建 EPUB 文件"))
-            try {
-                copyToContentUri(context, downloaded.file, uri)
-                val published = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
-                if (resolver.update(uri, published, null, null) != 1) {
-                    throw IOException(AppStrings.tr("无法完成系统下载目录文件发布"))
-                }
-                AppStrings.trf("已导出到 Downloads/MangaAlpha/%s", downloaded.displayName)
-            } catch (error: Throwable) {
-                runCatching { resolver.delete(uri, null, null) }
-                throw error
-            }
-        } else {
-            @Suppress("DEPRECATION")
-            val downloadsRoot = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            val targetDir = File(downloadsRoot, "MangaAlpha")
-            if (!targetDir.exists() && !targetDir.mkdirs()) {
-                throw IOException(AppStrings.tr("无法创建下载目录 Downloads/MangaAlpha"))
-            }
-            val targetFile = uniqueTargetFile(targetDir, downloaded.displayName)
-            try {
-                downloaded.file.inputStream().use { input ->
-                    targetFile.outputStream().buffered().use { output ->
-                        val buffer = ByteArray(32 * 1024)
-                        while (true) {
-                            coroutineContext.ensureActive()
-                            val count = input.read(buffer)
-                            if (count == -1) break
-                            output.write(buffer, 0, count)
-                        }
-                    }
-                }
-            } catch (error: Throwable) {
-                targetFile.delete()
-                throw error
-            }
-            runCatching {
-                MediaScannerConnection.scanFile(
-                    context.applicationContext ?: context,
-                    arrayOf(targetFile.absolutePath),
-                    arrayOf(EPUB_MIME_TYPE),
-                    null,
-                )
-            }
-            AppStrings.trf("已导出到 Downloads/MangaAlpha/%s", targetFile.name)
-        }
+    ): String {
+        val saved = PublicDownloadStore.saveFile(
+            context = context,
+            sourceFile = downloaded.file,
+            displayName = downloaded.displayName,
+            mimeType = EPUB_MIME_TYPE,
+        )
+        return AppStrings.trf("已导出到 Downloads/MangaAlpha/%s", saved.displayName)
     }
 
     @Synchronized
@@ -407,19 +355,6 @@ internal object EinkEpubExporter {
             if (count <= maxFiles) break
             if (file.delete()) count--
         }
-    }
-
-    private fun uniqueTargetFile(directory: File, displayName: String): File {
-        val initial = File(directory, displayName)
-        if (!initial.exists()) return initial
-        val lower = displayName.lowercase(Locale.ROOT)
-        val suffix = if (lower.endsWith(".kepub.epub")) ".kepub.epub" else ".epub"
-        val stem = displayName.dropLast(suffix.length)
-        for (index in 1..999) {
-            val candidate = File(directory, "$stem ($index)$suffix")
-            if (!candidate.exists()) return candidate
-        }
-        return File(directory, "${UUID.randomUUID()}-$displayName")
     }
 }
 
