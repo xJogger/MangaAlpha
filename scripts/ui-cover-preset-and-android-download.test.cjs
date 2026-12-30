@@ -47,7 +47,7 @@ function defaultAdminApi(overrides = {}) {
       }, overrides.cache || {});
     }
     if (p.startsWith('/admin/api/cache/') && req.method === 'DELETE') return mockResponse(204, null);
-    if (p === '/admin/api/update/status') return { currentVersion: 'v4.12.0', hasUpdate: false };
+    if (p === '/admin/api/update/status') return { currentVersion: 'v1.0.0', hasUpdate: false };
     if (p === '/admin/api/diagnostics') return { status: {}, events: [] };
     if (p === '/admin/api/archive-passwords') return { groups: [], totalBindings: 0 };
     if (p === '/admin/api/retained-records') return { items: [], total: 0 };

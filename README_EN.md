@@ -121,7 +121,7 @@ volumes:
   mangaalpha-data:
 ```
 
-Or with `docker run` (pinning a specific release tag such as `v4.11.0` is recommended for production):
+Or with `docker run` (pinning a specific release tag such as `v4.12.0` is recommended for production):
 
 ```bash
 docker run -d \
@@ -131,14 +131,14 @@ docker run -d \
   -v mangaalpha-data:/data \
   -v /path/to/manga:/manga:ro \
   -e TZ=Asia/Shanghai \
-  xjogger/mangaalpha:v4.11.0
+  xjogger/mangaalpha:v4.12.0
 ```
 
 > Official multi-arch (`linux/amd64`, `linux/arm64`) images are published to `xjogger/mangaalpha` (since `v3.8.0`) and mirrored identically to legacy `blacktal/fake-komga-115`. Open `http://<host>:25600/` to initialize the administrator account (or pre-seed `FK115_ADMIN_USERNAME` / `FK115_ADMIN_PASSWORD` for headless deployments).
 
 ### Option 2: Standalone Binary (Windows / Linux / macOS)
 
-- **Windows**: Download `_windows_amd64.zip` (e.g., `mangaalpha_v4.11.0_windows_amd64.zip`) from [GitHub Releases](https://github.com/xJogger/MangaAlpha/releases/latest) or the official accelerated mirror `dl.malpha.cc` (check the latest manifest [`SHA256SUMS`](https://dl.malpha.cc/releases/latest/SHA256SUMS) and offline `Ed25519` signature [`SHA256SUMS.sig`](https://dl.malpha.cc/releases/latest/SHA256SUMS.sig), then download the exact filename from `https://dl.malpha.cc/releases/latest/<filename>`), extract, and run `mangaalpha.exe` (runs in the system tray and opens `http://127.0.0.1:25600/`; pass `--no-tray` for headless/service mode). Fresh installs default to a portable `data` folder next to `mangaalpha.exe` (falling back to `%LOCALAPPDATA%\fake-komga-115\data` if unwritable).
+- **Windows**: Download `_windows_amd64.zip` (e.g., `mangaalpha_v4.12.0_windows_amd64.zip`) from [GitHub Releases](https://github.com/xJogger/MangaAlpha/releases/latest) or the official accelerated mirror `dl.malpha.cc` (check the latest manifest [`SHA256SUMS`](https://dl.malpha.cc/releases/latest/SHA256SUMS) and offline `Ed25519` signature [`SHA256SUMS.sig`](https://dl.malpha.cc/releases/latest/SHA256SUMS.sig), then download the exact filename from `https://dl.malpha.cc/releases/latest/<filename>`), extract, and run `mangaalpha.exe` (runs in the system tray and opens `http://127.0.0.1:25600/`; pass `--no-tray` for headless/service mode). Fresh installs default to a portable `data` folder next to `mangaalpha.exe` (falling back to `%LOCALAPPDATA%\fake-komga-115\data` if unwritable).
 - **Linux / macOS**:
 
 ```bash
