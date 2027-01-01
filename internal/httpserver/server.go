@@ -519,14 +519,7 @@ func (s *Server) routes() chi.Router {
 		r.Head("/instance-identity", s.getInstanceIdentity)
 		r.Post("/eink/probe", s.postEinkProbe)
 	})
-	r.Get("/api/v2/users/me", s.komgaMe)
-	r.Patch("/api/v2/users/me/password", s.komgaPatchMyPassword)
-	r.Get("/api/v2/users/me/api-keys", s.komgaListMyAPIKeys)
-	r.Post("/api/v2/users/me/api-keys", s.komgaCreateMyAPIKey)
-	r.Delete("/api/v2/users/me/api-keys/{keyID}", s.komgaDeleteMyAPIKey)
-	r.Get("/api/v2/authors", s.komgaAuthorsV2)
-	r.Get("/api/v2/series/{seriesID}/read-progress/tachiyomi", s.getSeriesProgress)
-	r.Put("/api/v2/series/{seriesID}/read-progress/tachiyomi", s.putSeriesProgress)
+	r.Route("/api/v2", s.komgaV2Routes)
 
 	r.NotFound(s.notFound)
 	return r

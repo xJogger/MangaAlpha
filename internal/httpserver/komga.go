@@ -122,8 +122,8 @@ func (s *Server) komgaRoutes(r chi.Router) {
 	r.Get("/publishers", s.komgaPublishers)
 	r.Get("/authors", s.komgaAuthors)
 	r.Get("/authors/names", s.komgaAuthorNames)
-	r.Get("/languages", s.emptyList)
 	r.Get("/age-ratings", s.komgaAgeRatings)
+	s.komgaV1ParityRoutes(r)
 }
 
 func (s *Server) komgaCapabilities(w http.ResponseWriter, _ *http.Request) {
