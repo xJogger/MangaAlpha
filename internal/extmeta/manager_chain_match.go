@@ -569,10 +569,48 @@ type alignedOfflineSource struct {
 	progress []matchedBookProgress
 }
 
+type offlineCoverImporter struct {
+	dir      string
+	tx       *sql.Tx
+	seriesID string
+	created  []string
+}
+
+func (ci *offlineCoverImporter) save(raw []byte) (string, error) {
+	ref, err := writeImportedCover(ci.dir, raw)
+	if err == nil {
+		ci.created = append(ci.created, ref)
+	}
+	return ref, err
+}
+
+func (ci *offlineCoverImporter) capture(raw []byte, err error) (string, error) {
+	var ref string
+	if err == nil {
+		ref, err = ci.save(raw)
+	}
+	if errors.Is(err, ErrEntryNotFound) || errors.Is(err, ErrInvalidImage) {
+		return "", nil
+	}
+	return ref, err
+}
+
+func (ci *offlineCoverImporter) importKomga(ctx context.Context, kind, id string) (string, error) {
+	raw, _, err := readKomgaThumbnailBLOB(ctx, ci.tx, kind, id)
+	if err != nil {
+		return "", err
+	}
+	return ci.save(raw)
+}
+
+func (ci *offlineCoverImporter) importOpen(ctx context.Context, kind, bookKey string) (string, error) {
+	raw, _, err := readOpenCoverBLOB(ctx, ci.tx, kind, ci.seriesID, bookKey)
+	return ci.capture(raw, err)
+}
+
 func (m *Manager) loadOfflineSourceMatch(ctx context.Context, hit offlineHit, locals []localBookCandidate) (database.SeriesCoverCandidate, alignedOfflineSource, []string, error) {
 	var aligned alignedOfflineSource
 	var cover database.SeriesCoverCandidate
-	var created []string
 	src, err := m.store.GetMetadataSource(ctx, hit.sourceID)
 	if err != nil {
 		return cover, aligned, nil, err
@@ -587,146 +625,173 @@ func (m *Manager) loadOfflineSourceMatch(ctx context.Context, hit offlineHit, lo
 		return cover, aligned, nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
 	entry := hit.entry
 	seriesID := entry.EntryID
+	importer := &offlineCoverImporter{dir: m.importedCovers, tx: tx, seriesID: seriesID}
 	var remotes []remoteBookEntry
 	var openProgress []OpenBookProgress
 	var openProgressOwner OpenBookProgressOwner
-	saveCover := func(raw []byte) (string, error) {
-		ref, err := writeImportedCover(m.importedCovers, raw)
-		if err == nil {
-			created = append(created, ref)
-		}
-		return ref, err
-	}
-	capture := func(raw []byte, err error) (string, error) {
-		var ref string
-		if err == nil {
-			ref, err = saveCover(raw)
-		}
-		if errors.Is(err, ErrEntryNotFound) || errors.Is(err, ErrInvalidImage) {
-			return "", nil
-		}
-		return ref, err
-	}
-	importKomga := func(kind, id string) (string, error) {
-		raw, _, err := readKomgaThumbnailBLOB(ctx, tx, kind, id)
-		if err != nil {
-			return "", err
-		}
-		return saveCover(raw)
-	}
-	importOpen := func(kind, bookKey string) (string, error) {
-		raw, _, err := readOpenCoverBLOB(ctx, tx, kind, seriesID, bookKey)
-		return capture(raw, err)
-	}
+
 	switch sidecar.Schema() {
 	case SchemaKomgaSQLiteV1:
-		info, err := DetectKomgaSchema(ctx, tx)
+		ks, coverRef, komgaRemotes, err := loadKomgaOfflineSeriesSnapshot(ctx, tx, seriesID, entry.IsNSFW, src.ImportCovers, importer)
 		if err != nil {
-			return cover, aligned, created, err
-		}
-		ks, err := readKomgaSeries(ctx, tx, info, seriesID, true, src.ImportCovers)
-		if err != nil {
-			return cover, aligned, created, err
-		}
-		if ks.NSFW != entry.IsNSFW {
-			return cover, aligned, created, ErrUnavailable
+			return cover, aligned, importer.created, err
 		}
 		aligned.komga = ks
-		if src.ImportCovers {
-			err := tryKomgaSeriesThumbnails(ks, func(kind, id string) error {
-				var err error
-				cover.CoverRef, err = importKomga(kind, id)
-				return err
-			})
-			if err != nil && !errors.Is(err, ErrEntryNotFound) && !errors.Is(err, ErrInvalidImage) {
-				return cover, aligned, created, err
-			}
-		}
-		for _, b := range ks.Books {
-			remotes = append(remotes, remoteBookEntry{EntryID: b.KomgaBookID, FileNames: []string{b.Name, komgaPathTail(b.URL)},
-				Title: b.Title, DefaultTitle: b.DefaultTitle, Summary: b.Summary, Number: b.Number, NumberSort: b.NumberSort,
-				ReleaseDate: b.ReleaseDate, ISBN: b.ISBN, Authors: komgaAuthors(b.Authors), Tags: b.Tags,
-				Links:        copyLinks(b.Links, func(l KomgaLink) database.Link { return database.Link{Label: l.Label, URL: l.URL} }),
-				ThumbnailIDs: b.ThumbnailIDs})
-		}
+		cover.CoverRef = coverRef
+		remotes = komgaRemotes
 	case SchemaMangaAlphaMetaV1, SchemaMangaAlphaMetaV2:
-		snapshot, err := getMangaAlphaMetaV1Entry(ctx, tx, src.ID, seriesID)
+		coverRef, openRemotes, progRows, owner, err := loadOpenOfflineSeriesSnapshot(ctx, tx, src, seriesID, entry.IsNSFW, importer)
 		if err != nil {
-			return cover, aligned, created, err
+			return cover, aligned, importer.created, err
 		}
-		if snapshot.IsNSFW != entry.IsNSFW {
-			return cover, aligned, created, ErrUnavailable
-		}
-		if src.ImportCovers && snapshot.HasCoverBlob {
-			cover.CoverRef, err = importOpen(SQLiteBlobKindOpenEntry, "")
-			if err != nil {
-				return cover, aligned, created, err
-			}
-		}
-		rows, err := ReadOpenOfflineBooks(ctx, tx, seriesID)
-		if err != nil {
-			return cover, aligned, created, err
-		}
-		for _, b := range rows {
-			authors := make([]database.Author, 0, len(b.Authors))
-			for _, a := range b.Authors {
-				authors = append(authors, database.Author(a))
-			}
-			remotes = append(remotes, remoteBookEntry{EntryID: b.BookKey, FileNames: []string{b.FileName, b.BookKey},
-				Title: b.Title, Summary: b.Summary, Number: b.Number, NumberSort: b.NumberSort, ReleaseDate: b.ReleaseDate, ISBN: b.ISBN,
-				Authors: authors, Tags: b.Tags, Links: copyLinks(b.Links, func(l OpenLink) database.Link { return database.Link(l) }),
-				CoverURL: b.CoverURL, HasCoverBlob: b.HasCoverBlob})
-		}
-		if progRows, pErr := ReadOpenBookProgress(ctx, tx, seriesID); pErr == nil {
-			openProgress = progRows
-			if len(openProgress) > 0 {
-				if owner, oErr := ReadOpenBookProgressOwner(ctx, tx); oErr == nil {
-					openProgressOwner = owner
-				} else {
-					return cover, aligned, created, oErr
-				}
-			}
-		} else {
-			return cover, aligned, created, pErr
-		}
+		cover.CoverRef = coverRef
+		remotes = openRemotes
+		openProgress = progRows
+		openProgressOwner = owner
 	case SchemaMangaBakaV2:
 		snapshot, err := getMangaBakaV2Entry(ctx, tx, src.ID, seriesID)
 		if err != nil {
-			return cover, aligned, created, err
+			return cover, aligned, importer.created, err
 		}
 		if snapshot.IsNSFW != entry.IsNSFW {
-			return cover, aligned, created, ErrUnavailable
+			return cover, aligned, importer.created, ErrUnavailable
 		}
 	}
+
 	seriesCoverURL := entry.CoverURL
 	if sidecar.Schema() == SchemaMangaBakaV2 && !src.ImportCovers {
 		seriesCoverURL = ""
 	}
 	cover.CoverKind, cover.CoverRef = offlineCoverRef(cover.CoverRef, seriesCoverURL)
 	cover.NSFWKnown = !sidecar.checkpointedOnly
+
 	dict := m.dictionaries[src.TagDictSourceID]
+	aligned.books, err = alignOfflineSeriesBooks(ctx, src, seriesID, hit, sidecar.checkpointedOnly, dict, locals, remotes, importer)
+	if err != nil {
+		return cover, aligned, importer.created, err
+	}
+	aligned.progress = alignOfflineBookProgress(locals, openProgress, openProgressOwner)
+	return cover, aligned, importer.created, nil
+}
+
+func loadKomgaOfflineSeriesSnapshot(
+	ctx context.Context,
+	tx *sql.Tx,
+	seriesID string,
+	expectedNSFW bool,
+	importCovers bool,
+	importer *offlineCoverImporter,
+) (*KomgaSeriesEntry, string, []remoteBookEntry, error) {
+	info, err := DetectKomgaSchema(ctx, tx)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	ks, err := readKomgaSeries(ctx, tx, info, seriesID, true, importCovers)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	if ks.NSFW != expectedNSFW {
+		return nil, "", nil, ErrUnavailable
+	}
+	var coverRef string
+	if importCovers {
+		err := tryKomgaSeriesThumbnails(ks, func(kind, id string) error {
+			var impErr error
+			coverRef, impErr = importer.importKomga(ctx, kind, id)
+			return impErr
+		})
+		if err != nil && !errors.Is(err, ErrEntryNotFound) && !errors.Is(err, ErrInvalidImage) {
+			return nil, "", nil, err
+		}
+	}
+	remotes := make([]remoteBookEntry, 0, len(ks.Books))
+	for _, b := range ks.Books {
+		remotes = append(remotes, remoteBookEntry{
+			EntryID: b.KomgaBookID, FileNames: []string{b.Name, komgaPathTail(b.URL)},
+			Title: b.Title, DefaultTitle: b.DefaultTitle, Summary: b.Summary, Number: b.Number, NumberSort: b.NumberSort,
+			ReleaseDate: b.ReleaseDate, ISBN: b.ISBN, Authors: komgaAuthors(b.Authors), Tags: b.Tags,
+			Links:        copyLinks(b.Links, func(l KomgaLink) database.Link { return database.Link{Label: l.Label, URL: l.URL} }),
+			ThumbnailIDs: b.ThumbnailIDs,
+		})
+	}
+	return ks, coverRef, remotes, nil
+}
+
+func loadOpenOfflineSeriesSnapshot(
+	ctx context.Context,
+	tx *sql.Tx,
+	src database.MetadataSource,
+	seriesID string,
+	expectedNSFW bool,
+	importer *offlineCoverImporter,
+) (string, []remoteBookEntry, []OpenBookProgress, OpenBookProgressOwner, error) {
+	snapshot, err := getMangaAlphaMetaV1Entry(ctx, tx, src.ID, seriesID)
+	if err != nil {
+		return "", nil, nil, OpenBookProgressOwner{}, err
+	}
+	if snapshot.IsNSFW != expectedNSFW {
+		return "", nil, nil, OpenBookProgressOwner{}, ErrUnavailable
+	}
+	var coverRef string
+	if src.ImportCovers && snapshot.HasCoverBlob {
+		coverRef, err = importer.importOpen(ctx, SQLiteBlobKindOpenEntry, "")
+		if err != nil {
+			return "", nil, nil, OpenBookProgressOwner{}, err
+		}
+	}
+	rows, err := ReadOpenOfflineBooks(ctx, tx, seriesID)
+	if err != nil {
+		return "", nil, nil, OpenBookProgressOwner{}, err
+	}
+	remotes := make([]remoteBookEntry, 0, len(rows))
+	for _, b := range rows {
+		authors := make([]database.Author, 0, len(b.Authors))
+		for _, a := range b.Authors {
+			authors = append(authors, database.Author(a))
+		}
+		remotes = append(remotes, remoteBookEntry{
+			EntryID: b.BookKey, FileNames: []string{b.FileName, b.BookKey},
+			Title: b.Title, Summary: b.Summary, Number: b.Number, NumberSort: b.NumberSort, ReleaseDate: b.ReleaseDate, ISBN: b.ISBN,
+			Authors: authors, Tags: b.Tags, Links: copyLinks(b.Links, func(l OpenLink) database.Link { return database.Link(l) }),
+			CoverURL: b.CoverURL, HasCoverBlob: b.HasCoverBlob,
+		})
+	}
+	openProgress, err := ReadOpenBookProgress(ctx, tx, seriesID)
+	if err != nil {
+		return "", nil, nil, OpenBookProgressOwner{}, err
+	}
+	var openProgressOwner OpenBookProgressOwner
+	if len(openProgress) > 0 {
+		openProgressOwner, err = ReadOpenBookProgressOwner(ctx, tx)
+		if err != nil {
+			return "", nil, nil, OpenBookProgressOwner{}, err
+		}
+	}
+	return coverRef, remotes, openProgress, openProgressOwner, nil
+}
+
+func alignOfflineSeriesBooks(
+	ctx context.Context,
+	src database.MetadataSource,
+	seriesID string,
+	hit offlineHit,
+	checkpointedOnly bool,
+	dict *TagDictionary,
+	locals []localBookCandidate,
+	remotes []remoteBookEntry,
+	importer *offlineCoverImporter,
+) ([]database.ChainBookMatch, error) {
+	entry := hit.entry
+	gen := sourceGeneration(src)
+	var books []database.ChainBookMatch
 	for _, pair := range alignSeriesBooks(locals, remotes) {
 		local, remote := locals[pair.localIdx], remotes[pair.remoteIdx]
-		var ref string
-		if src.ImportCovers {
-			switch {
-			case len(remote.ThumbnailIDs) > 0:
-				err = tryKomgaThumbnails(remote.ThumbnailIDs, func(id string) error {
-					var err error
-					ref, err = importKomga(SQLiteBlobKindKomgaBook, id)
-					return err
-				})
-				if errors.Is(err, ErrEntryNotFound) || errors.Is(err, ErrInvalidImage) {
-					err = nil
-				}
-			case remote.HasCoverBlob:
-				ref, err = importOpen(SQLiteBlobKindOpenBook, remote.EntryID)
-			}
-			if err != nil {
-				return cover, aligned, created, err
-			}
+		ref, err := importOfflineBookCover(ctx, src.ImportCovers, remote, importer)
+		if err != nil {
+			return nil, err
 		}
 		kind, ref := offlineCoverRef(ref, remote.CoverURL)
 		book := database.ChainBookMatch{BookID: local.ID, Metadata: database.BookScrapedMetadata{
@@ -743,36 +808,72 @@ func (m *Manager) loadOfflineSourceMatch(ctx context.Context, hit offlineHit, lo
 		if kind == database.CoverKindHTTPURL {
 			book.Metadata.ExtCoverURL = ref
 		}
-		gen := sourceGeneration(src)
 		book.Bindings = []database.BookSourceBinding{{BookID: local.ID, SourceID: src.ID, SeriesEntryID: seriesID, EntryID: remote.EntryID, MatchOrigin: hit.meta.MatchOrigin, Confidence: hit.meta.Confidence, SourceGeneration: gen}}
 		if ref != "" {
-			book.Covers = []database.BookCoverCandidate{{BookID: local.ID, SourceID: src.ID, SeriesEntryID: seriesID, EntryID: remote.EntryID, CoverKind: kind, CoverRef: ref, IsNSFW: entry.IsNSFW, NSFWKnown: !sidecar.checkpointedOnly, RankOrder: hit.rank, SourceGeneration: gen}}
+			book.Covers = []database.BookCoverCandidate{{BookID: local.ID, SourceID: src.ID, SeriesEntryID: seriesID, EntryID: remote.EntryID, CoverKind: kind, CoverRef: ref, IsNSFW: entry.IsNSFW, NSFWKnown: !checkpointedOnly, RankOrder: hit.rank, SourceGeneration: gen}}
 		}
-		aligned.books = append(aligned.books, book)
+		books = append(books, book)
 	}
-	if len(openProgress) > 0 && len(locals) > 0 {
-		progRemotes := make([]remoteBookEntry, 0, len(openProgress))
-		for i, p := range openProgress {
-			key := firstNonEmpty(p.BookKey, p.BookName, strconv.Itoa(i))
-			progRemotes = append(progRemotes, remoteBookEntry{
-				EntryID:   key,
-				FileNames: []string{p.BookName, p.BookKey},
-				Number:    p.BookNumber,
-			})
-		}
-		for _, pair := range alignSeriesBooks(locals, progRemotes) {
-			local := locals[pair.localIdx]
-			p := openProgress[pair.remoteIdx]
-			aligned.progress = append(aligned.progress, matchedBookProgress{
-				BookID:    local.ID,
-				Page:      p.Page,
-				Completed: p.Completed,
-				UpdatedAt: p.UpdatedAt,
-				Owner:     openProgressOwner,
-			})
-		}
+	return books, nil
+}
+
+func importOfflineBookCover(
+	ctx context.Context,
+	importCovers bool,
+	remote remoteBookEntry,
+	importer *offlineCoverImporter,
+) (string, error) {
+	if !importCovers {
+		return "", nil
 	}
-	return cover, aligned, created, nil
+	var ref string
+	var err error
+	switch {
+	case len(remote.ThumbnailIDs) > 0:
+		err = tryKomgaThumbnails(remote.ThumbnailIDs, func(id string) error {
+			var impErr error
+			ref, impErr = importer.importKomga(ctx, SQLiteBlobKindKomgaBook, id)
+			return impErr
+		})
+		if errors.Is(err, ErrEntryNotFound) || errors.Is(err, ErrInvalidImage) {
+			err = nil
+		}
+	case remote.HasCoverBlob:
+		ref, err = importer.importOpen(ctx, SQLiteBlobKindOpenBook, remote.EntryID)
+	}
+	return ref, err
+}
+
+func alignOfflineBookProgress(
+	locals []localBookCandidate,
+	openProgress []OpenBookProgress,
+	openProgressOwner OpenBookProgressOwner,
+) []matchedBookProgress {
+	if len(openProgress) == 0 || len(locals) == 0 {
+		return nil
+	}
+	progRemotes := make([]remoteBookEntry, 0, len(openProgress))
+	for i, p := range openProgress {
+		key := firstNonEmpty(p.BookKey, p.BookName, strconv.Itoa(i))
+		progRemotes = append(progRemotes, remoteBookEntry{
+			EntryID:   key,
+			FileNames: []string{p.BookName, p.BookKey},
+			Number:    p.BookNumber,
+		})
+	}
+	var out []matchedBookProgress
+	for _, pair := range alignSeriesBooks(locals, progRemotes) {
+		local := locals[pair.localIdx]
+		p := openProgress[pair.remoteIdx]
+		out = append(out, matchedBookProgress{
+			BookID:    local.ID,
+			Page:      p.Page,
+			Completed: p.Completed,
+			UpdatedAt: p.UpdatedAt,
+			Owner:     openProgressOwner,
+		})
+	}
+	return out
 }
 
 func offlineCoverRef(imported, rawURL string) (string, string) {

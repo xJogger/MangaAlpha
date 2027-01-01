@@ -763,49 +763,15 @@ func extractFirstSQLiteFromZipStream(
 	maxOutputBytes int64,
 	onProgress DownloadProgressFunc,
 ) (int64, error) {
-	zipTmp, err := os.CreateTemp(tempDir, ".extmeta-zip-*")
-	if err != nil {
-		return 0, err
-	}
-	zipTmpPath := zipTmp.Name()
-	defer func() {
-		_ = zipTmp.Close()
-		_ = os.Remove(zipTmpPath)
-	}()
-	if err := zipTmp.Chmod(0o600); err != nil {
-		return 0, err
-	}
-
-	buf := make([]byte, streamBufferSize)
 	maxCompressedZipBytes := maxOutputBytes + (16 << 20)
 	if maxCompressedZipBytes < maxOutputBytes {
 		maxCompressedZipBytes = maxOutputBytes
 	}
-	var zipBytes int64
-	for {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		n, rErr := tracker.Read(buf)
-		if n > 0 {
-			if zipBytes+int64(n) > maxCompressedZipBytes {
-				return 0, fmt.Errorf("downloaded zip exceeds %d bytes limit", maxCompressedZipBytes)
-			}
-			if _, wErr := zipTmp.Write(buf[:n]); wErr != nil {
-				return 0, wErr
-			}
-			zipBytes += int64(n)
-		}
-		if rErr == io.EOF {
-			break
-		}
-		if rErr != nil {
-			return 0, rErr
-		}
-	}
-	if err := zipTmp.Close(); err != nil {
+	zipTmpPath, err := spoolZipStreamToTemp(ctx, tempDir, tracker, maxCompressedZipBytes)
+	if err != nil {
 		return 0, err
 	}
+	defer os.Remove(zipTmpPath)
 
 	zr, err := zip.OpenReader(zipTmpPath)
 	if err != nil {
@@ -813,33 +779,9 @@ func extractFirstSQLiteFromZipStream(
 	}
 	defer zr.Close()
 
-	var target *zip.File
-	for _, f := range zr.File {
-		if f.FileInfo().IsDir() {
-			continue
-		}
-		cleanPath, pathErr := validateArchiveEntryPath(f.Name)
-		if pathErr != nil {
-			return 0, pathErr
-		}
-		isMatch, isPref := isSQLiteArchiveEntryName(cleanPath)
-		if f.Mode()&os.ModeSymlink != 0 {
-			if isMatch {
-				return 0, fmt.Errorf("symlink zip SQLite entry rejected: %q", f.Name)
-			}
-			continue
-		}
-		if isMatch {
-			if target == nil || isPref {
-				target = f
-				if isPref {
-					break
-				}
-			}
-		}
-	}
-	if target == nil {
-		return 0, errors.New("no .sqlite/.sqlite3/.db entry found in zip archive")
+	target, err := selectSQLiteZipEntry(zr.File)
+	if err != nil {
+		return 0, err
 	}
 	if target.UncompressedSize64 > uint64(maxOutputBytes) {
 		return 0, fmt.Errorf("zip entry %q uncompressed size (%d) exceeds %d bytes limit", target.Name, target.UncompressedSize64, maxOutputBytes)
@@ -852,6 +794,91 @@ func extractFirstSQLiteFromZipStream(
 	defer rc.Close()
 
 	return streamBoundedCopy(ctx, outTmp, outHasher, rc, maxOutputBytes, tracker, onProgress)
+}
+
+func spoolZipStreamToTemp(
+	ctx context.Context,
+	tempDir string,
+	tracker *progressStreamReader,
+	maxCompressedZipBytes int64,
+) (string, error) {
+	zipTmp, err := os.CreateTemp(tempDir, ".extmeta-zip-*")
+	if err != nil {
+		return "", err
+	}
+	zipTmpPath := zipTmp.Name()
+	success := false
+	defer func() {
+		if !success {
+			_ = zipTmp.Close()
+			_ = os.Remove(zipTmpPath)
+		}
+	}()
+	if err := zipTmp.Chmod(0o600); err != nil {
+		return "", err
+	}
+
+	buf := make([]byte, streamBufferSize)
+	var zipBytes int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		n, rErr := tracker.Read(buf)
+		if n > 0 {
+			if zipBytes+int64(n) > maxCompressedZipBytes {
+				return "", fmt.Errorf("downloaded zip exceeds %d bytes limit", maxCompressedZipBytes)
+			}
+			if _, wErr := zipTmp.Write(buf[:n]); wErr != nil {
+				return "", wErr
+			}
+			zipBytes += int64(n)
+		}
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
+			return "", rErr
+		}
+	}
+	if err := zipTmp.Close(); err != nil {
+		return "", err
+	}
+	success = true
+	return zipTmpPath, nil
+}
+
+func selectSQLiteZipEntry(files []*zip.File) (*zip.File, error) {
+	var target *zip.File
+	for _, f := range files {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		cleanPath, pathErr := validateArchiveEntryPath(f.Name)
+		if pathErr != nil {
+			return nil, pathErr
+		}
+		isMatch, isPref := isSQLiteArchiveEntryName(cleanPath)
+		if f.Mode()&os.ModeSymlink != 0 {
+			if isMatch {
+				return nil, fmt.Errorf("symlink zip SQLite entry rejected: %q", f.Name)
+			}
+			continue
+		}
+		if !isMatch {
+			continue
+		}
+		if target == nil || isPref {
+			target = f
+		}
+		if isPref {
+			break
+		}
+	}
+	if target == nil {
+		return nil, errors.New("no .sqlite/.sqlite3/.db entry found in zip archive")
+	}
+	return target, nil
 }
 
 // StreamUploadResult describes byte counts, SHA-256 checksum, and detected compression

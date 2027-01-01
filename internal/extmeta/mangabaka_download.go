@@ -202,6 +202,150 @@ func classifyMangaBakaAsset(c mangaBakaFileCandidate) (format string, priority i
 	return format, priority
 }
 
+type mangaBakaManifestDay struct {
+	Date        string          `json:"date"`
+	Day         string          `json:"day"`
+	CreatedAt   string          `json:"created_at"`
+	UpdatedAt   string          `json:"updated_at"`
+	Files       json.RawMessage `json:"files"`
+	Formats     json.RawMessage `json:"formats"`
+	TarZst      json.RawMessage `json:"tar_zst"`
+	TarZstDot   json.RawMessage `json:"tar.zst"`
+	Zstd        json.RawMessage `json:"zstd"`
+	Zip         json.RawMessage `json:"zip"`
+	SQLite      json.RawMessage `json:"sqlite"`
+	URL         string          `json:"url"`
+	DownloadURL string          `json:"download_url"`
+	SHA256      string          `json:"sha256"`
+	Digest      string          `json:"digest"`
+	Size        int64           `json:"size"`
+	Format      string          `json:"format"`
+}
+
+func inferMangaBakaFormatFromKey(key string) string {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "tar.zst", "tar_zst", "tar.zstd":
+		return "tar.zst"
+	case "zip":
+		return "zip"
+	case "zst", "zstd":
+		return "zstd"
+	default:
+		return ""
+	}
+}
+
+func appendMangaBakaRawCandidates(dst []mangaBakaFileCandidate, raw json.RawMessage) []mangaBakaFileCandidate {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return dst
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var arr []json.RawMessage
+		if json.Unmarshal(raw, &arr) == nil {
+			for _, item := range arr {
+				if c, ok := parseMangaBakaFileObject("", item); ok {
+					dst = append(dst, c)
+				}
+			}
+		}
+		return dst
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		return appendMangaBakaMapCandidates(dst, raw)
+	}
+	return dst
+}
+
+func appendMangaBakaMapCandidates(dst []mangaBakaFileCandidate, raw json.RawMessage) []mangaBakaFileCandidate {
+	var objMap map[string]json.RawMessage
+	if json.Unmarshal(raw, &objMap) != nil {
+		return dst
+	}
+	for k, v := range objMap {
+		c, ok := parseMangaBakaFileObject(k, v)
+		if !ok {
+			continue
+		}
+		if c.format == "" {
+			c.format = inferMangaBakaFormatFromKey(k)
+		}
+		dst = append(dst, c)
+	}
+	return dst
+}
+
+func collectMangaBakaDayCandidates(day mangaBakaManifestDay) []mangaBakaFileCandidate {
+	var candidates []mangaBakaFileCandidate
+	candidates = appendMangaBakaRawCandidates(candidates, day.Files)
+	candidates = appendMangaBakaRawCandidates(candidates, day.Formats)
+
+	namedFields := []struct {
+		hint string
+		raw  json.RawMessage
+	}{
+		{"tar.zst", day.TarZst},
+		{"tar_zst", day.TarZstDot},
+		{"zstd", day.Zstd},
+		{"zip", day.Zip},
+		{"sqlite", day.SQLite},
+	}
+	for _, nf := range namedFields {
+		if len(nf.raw) == 0 || string(nf.raw) == "null" {
+			continue
+		}
+		if c, ok := parseMangaBakaFileObject(nf.hint, nf.raw); ok {
+			if c.format == "" {
+				c.format = nf.hint
+			}
+			candidates = append(candidates, c)
+		}
+	}
+	if directURL := firstNonEmpty(day.URL, day.DownloadURL); directURL != "" {
+		candidates = append(candidates, mangaBakaFileCandidate{
+			format: day.Format,
+			rawURL: directURL,
+			sha256: firstNonEmpty(day.SHA256, day.Digest),
+			size:   day.Size,
+		})
+	}
+	return candidates
+}
+
+func selectBestMangaBakaCandidate(candidates []mangaBakaFileCandidate) (mangaBakaFileCandidate, string, bool) {
+	var (
+		best         mangaBakaFileCandidate
+		bestFormat   string
+		bestPriority int
+	)
+	for _, c := range candidates {
+		format, prio := classifyMangaBakaAsset(c)
+		if prio > bestPriority {
+			best, bestFormat, bestPriority = c, format, prio
+		}
+	}
+	return best, bestFormat, bestPriority > 0
+}
+
+func resolveMangaBakaAssetURL(baseStr, rawURL string) (string, error) {
+	resolvedURL := strings.TrimSpace(rawURL)
+	if baseStr != "" {
+		if baseU, err := url.Parse(baseStr); err == nil {
+			if refU, err := url.Parse(resolvedURL); err == nil {
+				resolvedURL = baseU.ResolveReference(refU).String()
+			}
+		}
+	}
+	parsedURL, err := validateHTTPURL(resolvedURL)
+	if err != nil || parsedURL.User != nil {
+		return "", fmt.Errorf("%w: invalid MangaBaka download URL", ErrInvalidManifest)
+	}
+	if isBlockedMangaBakaMirrorURL(resolvedURL) {
+		return "", fmt.Errorf("%w: MangaBaka must not use dl.malpha.cc mirror", ErrInvalidConfig)
+	}
+	return resolvedURL, nil
+}
+
 // ParseMangaBakaManifest parses a MangaBaka v2 database manifest.json and selects the
 // newest snapshot (days[0]), preferring .tar.zst over .zip to save bandwidth.
 func ParseMangaBakaManifest(data []byte, baseManifestURL string) (MangaBakaSnapshot, error) {
@@ -224,129 +368,21 @@ func ParseMangaBakaManifest(data []byte, baseManifestURL string) (MangaBakaSnaps
 		return MangaBakaSnapshot{}, fmt.Errorf("%w: MangaBaka manifest contains no days entries", ErrInvalidManifest)
 	}
 
-	var day struct {
-		Date        string          `json:"date"`
-		Day         string          `json:"day"`
-		CreatedAt   string          `json:"created_at"`
-		UpdatedAt   string          `json:"updated_at"`
-		Files       json.RawMessage `json:"files"`
-		Formats     json.RawMessage `json:"formats"`
-		TarZst      json.RawMessage `json:"tar_zst"`
-		TarZstDot   json.RawMessage `json:"tar.zst"`
-		Zstd        json.RawMessage `json:"zstd"`
-		Zip         json.RawMessage `json:"zip"`
-		SQLite      json.RawMessage `json:"sqlite"`
-		URL         string          `json:"url"`
-		DownloadURL string          `json:"download_url"`
-		SHA256      string          `json:"sha256"`
-		Digest      string          `json:"digest"`
-		Size        int64           `json:"size"`
-		Format      string          `json:"format"`
-	}
+	var day mangaBakaManifestDay
 	if err := json.Unmarshal(doc.Days[0], &day); err != nil {
 		return MangaBakaSnapshot{}, fmt.Errorf("%w: decode MangaBaka days[0]: %v", ErrInvalidManifest, err)
 	}
 
-	var candidates []mangaBakaFileCandidate
-	appendRawCollection := func(raw json.RawMessage) {
-		trimmed := strings.TrimSpace(string(raw))
-		if trimmed == "" || trimmed == "null" {
-			return
-		}
-		if strings.HasPrefix(trimmed, "[") {
-			var arr []json.RawMessage
-			if json.Unmarshal(raw, &arr) == nil {
-				for _, item := range arr {
-					if c, ok := parseMangaBakaFileObject("", item); ok {
-						candidates = append(candidates, c)
-					}
-				}
-			}
-			return
-		}
-		if strings.HasPrefix(trimmed, "{") {
-			var objMap map[string]json.RawMessage
-			if json.Unmarshal(raw, &objMap) == nil {
-				for k, v := range objMap {
-					if c, ok := parseMangaBakaFileObject(k, v); ok {
-						if c.format == "" {
-							switch strings.ToLower(strings.TrimSpace(k)) {
-							case "tar.zst", "tar_zst", "tar.zstd":
-								c.format = "tar.zst"
-							case "zip":
-								c.format = "zip"
-							case "zst", "zstd":
-								c.format = "zstd"
-							}
-						}
-						candidates = append(candidates, c)
-					}
-				}
-			}
-		}
-	}
-
-	appendRawCollection(day.Files)
-	appendRawCollection(day.Formats)
-	for hint, raw := range map[string]json.RawMessage{
-		"tar.zst": day.TarZst,
-		"tar_zst": day.TarZstDot,
-		"zstd":    day.Zstd,
-		"zip":     day.Zip,
-		"sqlite":  day.SQLite,
-	} {
-		if len(raw) == 0 || string(raw) == "null" {
-			continue
-		}
-		if c, ok := parseMangaBakaFileObject(hint, raw); ok {
-			if c.format == "" {
-				c.format = hint
-			}
-			candidates = append(candidates, c)
-		}
-	}
-	if directURL := firstNonEmpty(day.URL, day.DownloadURL); directURL != "" {
-		candidates = append(candidates, mangaBakaFileCandidate{
-			format: day.Format,
-			rawURL: directURL,
-			sha256: firstNonEmpty(day.SHA256, day.Digest),
-			size:   day.Size,
-		})
-	}
-
-	var (
-		best         mangaBakaFileCandidate
-		bestFormat   string
-		bestPriority int
-	)
-	for _, c := range candidates {
-		format, prio := classifyMangaBakaAsset(c)
-		if prio > bestPriority {
-			best, bestFormat, bestPriority = c, format, prio
-		}
-	}
-	if bestPriority == 0 {
+	best, bestFormat, ok := selectBestMangaBakaCandidate(collectMangaBakaDayCandidates(day))
+	if !ok {
 		return MangaBakaSnapshot{}, fmt.Errorf("%w: no downloadable SQLite asset found in MangaBaka manifest days[0]", ErrInvalidManifest)
-	}
-
-	baseStr := firstNonEmpty(doc.BaseURL, doc.BaseURLAlt, baseManifestURL)
-	resolvedURL := strings.TrimSpace(best.rawURL)
-	if baseStr != "" {
-		if baseU, err := url.Parse(baseStr); err == nil {
-			if refU, err := url.Parse(resolvedURL); err == nil {
-				resolvedURL = baseU.ResolveReference(refU).String()
-			}
-		}
-	}
-	parsedURL, err := validateHTTPURL(resolvedURL)
-	if err != nil || parsedURL.User != nil {
-		return MangaBakaSnapshot{}, fmt.Errorf("%w: invalid MangaBaka download URL", ErrInvalidManifest)
-	}
-	if isBlockedMangaBakaMirrorURL(resolvedURL) {
-		return MangaBakaSnapshot{}, fmt.Errorf("%w: MangaBaka must not use dl.malpha.cc mirror", ErrInvalidConfig)
 	}
 	if best.size < 0 {
 		return MangaBakaSnapshot{}, fmt.Errorf("%w: negative MangaBaka asset size", ErrInvalidManifest)
+	}
+	resolvedURL, err := resolveMangaBakaAssetURL(firstNonEmpty(doc.BaseURL, doc.BaseURLAlt, baseManifestURL), best.rawURL)
+	if err != nil {
+		return MangaBakaSnapshot{}, err
 	}
 
 	normSHA, err := normalizeHexSHA256(best.sha256)
@@ -436,6 +472,84 @@ func validateArchiveEntryPath(rawName string) (string, error) {
 	return cleaned, nil
 }
 
+func validateMangaBakaDownloadParams(snap MangaBakaSnapshot, destPath string, maxOutputBytes int64) (string, int64, error) {
+	if u, err := validateHTTPURL(snap.DownloadURL); err != nil || u.User != nil {
+		return "", 0, fmt.Errorf("invalid MangaBaka download URL: %w", ErrInvalidURL)
+	}
+	if isBlockedMangaBakaMirrorURL(snap.DownloadURL) {
+		return "", 0, fmt.Errorf("%w: MangaBaka must not use dl.malpha.cc mirror", ErrInvalidConfig)
+	}
+	if strings.TrimSpace(destPath) == "" {
+		return "", 0, errors.New("destPath must not be empty")
+	}
+	if maxOutputBytes <= 0 {
+		maxOutputBytes = mangaBakaMaxDecompressedBytes
+	}
+	if snap.Size > 0 && snap.Size > mangaBakaMaxDownloadBytes {
+		return "", 0, fmt.Errorf("MangaBaka archive size %d exceeds limit %d", snap.Size, mangaBakaMaxDownloadBytes)
+	}
+	expectedSHA, err := normalizeHexSHA256(snap.SHA256)
+	if err != nil {
+		return "", 0, err
+	}
+	return expectedSHA, maxOutputBytes, nil
+}
+
+func extractMangaBakaArchiveStream(
+	ctx context.Context,
+	format, destDir string,
+	outTmp io.Writer,
+	outHasher io.Writer,
+	tracker *progressStreamReader,
+	maxOutputBytes int64,
+	onProgress DownloadProgressFunc,
+) (int64, error) {
+	switch format {
+	case "tar.zst":
+		return extractSQLiteFromTarZstdStream(ctx, outTmp, outHasher, tracker, maxOutputBytes, onProgress)
+	case "zip":
+		return extractFirstSQLiteFromZipStream(ctx, destDir, outTmp, outHasher, tracker, maxOutputBytes, onProgress)
+	case "zstd":
+		dec, zErr := zstd.NewReader(tracker, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true), zstd.WithDecoderMaxWindow(128<<20))
+		if zErr != nil {
+			return 0, fmt.Errorf("open MangaBaka zstd stream: %w", zErr)
+		}
+		written, err := streamBoundedCopy(ctx, outTmp, outHasher, dec, maxOutputBytes, tracker, onProgress)
+		dec.Close()
+		if err == nil {
+			err = drainBoundedReader(ctx, tracker, mangaBakaMaxDownloadBytes-tracker.downloaded+1)
+		}
+		return written, err
+	case "none":
+		return streamBoundedCopy(ctx, outTmp, outHasher, tracker, maxOutputBytes, tracker, onProgress)
+	default:
+		return 0, fmt.Errorf("unsupported MangaBaka format %q", format)
+	}
+}
+
+func verifyAndCommitMangaBakaSQLite(outTmp *os.File, outTmpPath, destPath string, writtenBytes int64) error {
+	if writtenBytes < int64(len(sqliteFileMagic)) {
+		return fmt.Errorf("%w: extracted MangaBaka file is not a valid SQLite database", ErrUnsupportedSchema)
+	}
+	if _, err := outTmp.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	magic := make([]byte, len(sqliteFileMagic))
+	if _, err := io.ReadFull(outTmp, magic); err != nil {
+		return fmt.Errorf("%w: read MangaBaka SQLite header: %v", ErrUnsupportedSchema, err)
+	}
+	if string(magic) != sqliteFileMagic {
+		return fmt.Errorf("%w: invalid MangaBaka SQLite header", ErrUnsupportedSchema)
+	}
+	if err := outTmp.Sync(); err != nil {
+		return err
+	}
+	if err := outTmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(outTmpPath, destPath)
+}
+
 // DownloadAndExtractMangaBakaSQLite streams a MangaBaka .tar.zst (or fallback .zip/.sqlite)
 // snapshot to destPath, verifying the downloaded archive SHA-256 and SQLite3 header atomically.
 func DownloadAndExtractMangaBakaSQLite(
@@ -446,22 +560,7 @@ func DownloadAndExtractMangaBakaSQLite(
 	maxOutputBytes int64,
 	onProgress DownloadProgressFunc,
 ) (DownloadResult, error) {
-	if u, err := validateHTTPURL(snap.DownloadURL); err != nil || u.User != nil {
-		return DownloadResult{}, fmt.Errorf("invalid MangaBaka download URL: %w", ErrInvalidURL)
-	}
-	if isBlockedMangaBakaMirrorURL(snap.DownloadURL) {
-		return DownloadResult{}, fmt.Errorf("%w: MangaBaka must not use dl.malpha.cc mirror", ErrInvalidConfig)
-	}
-	if strings.TrimSpace(destPath) == "" {
-		return DownloadResult{}, errors.New("destPath must not be empty")
-	}
-	if maxOutputBytes <= 0 {
-		maxOutputBytes = mangaBakaMaxDecompressedBytes
-	}
-	if snap.Size > 0 && snap.Size > mangaBakaMaxDownloadBytes {
-		return DownloadResult{}, fmt.Errorf("MangaBaka archive size %d exceeds limit %d", snap.Size, mangaBakaMaxDownloadBytes)
-	}
-	expectedSHA, err := normalizeHexSHA256(snap.SHA256)
+	expectedSHA, maxOutputBytes, err := validateMangaBakaDownloadParams(snap, destPath, maxOutputBytes)
 	if err != nil {
 		return DownloadResult{}, err
 	}
@@ -530,28 +629,7 @@ func DownloadAndExtractMangaBakaSQLite(
 	}
 
 	outHasher := sha256.New()
-	var writtenBytes int64
-
-	switch snap.Format {
-	case "tar.zst":
-		writtenBytes, err = extractSQLiteFromTarZstdStream(ctx, outTmp, outHasher, tracker, maxOutputBytes, onProgress)
-	case "zip":
-		writtenBytes, err = extractFirstSQLiteFromZipStream(ctx, destDir, outTmp, outHasher, tracker, maxOutputBytes, onProgress)
-	case "zstd":
-		dec, zErr := zstd.NewReader(tracker, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true), zstd.WithDecoderMaxWindow(128<<20))
-		if zErr != nil {
-			return DownloadResult{}, fmt.Errorf("open MangaBaka zstd stream: %w", zErr)
-		}
-		writtenBytes, err = streamBoundedCopy(ctx, outTmp, outHasher, dec, maxOutputBytes, tracker, onProgress)
-		dec.Close()
-		if err == nil {
-			err = drainBoundedReader(ctx, tracker, mangaBakaMaxDownloadBytes-tracker.downloaded+1)
-		}
-	case "none":
-		writtenBytes, err = streamBoundedCopy(ctx, outTmp, outHasher, tracker, maxOutputBytes, tracker, onProgress)
-	default:
-		return DownloadResult{}, fmt.Errorf("unsupported MangaBaka format %q", snap.Format)
-	}
+	writtenBytes, err := extractMangaBakaArchiveStream(ctx, snap.Format, destDir, outTmp, outHasher, tracker, maxOutputBytes, onProgress)
 	if err != nil {
 		return DownloadResult{}, err
 	}
@@ -563,28 +641,7 @@ func DownloadAndExtractMangaBakaSQLite(
 	if expectedSHA != "" && actualDownloadSHA != expectedSHA {
 		return DownloadResult{}, fmt.Errorf("MangaBaka download checksum mismatch: got %s, expected %s", actualDownloadSHA, expectedSHA)
 	}
-
-	if writtenBytes < int64(len(sqliteFileMagic)) {
-		return DownloadResult{}, fmt.Errorf("%w: extracted MangaBaka file is not a valid SQLite database", ErrUnsupportedSchema)
-	}
-	if _, err := outTmp.Seek(0, io.SeekStart); err != nil {
-		return DownloadResult{}, err
-	}
-	magic := make([]byte, len(sqliteFileMagic))
-	if _, err := io.ReadFull(outTmp, magic); err != nil {
-		return DownloadResult{}, fmt.Errorf("%w: read MangaBaka SQLite header: %v", ErrUnsupportedSchema, err)
-	}
-	if string(magic) != sqliteFileMagic {
-		return DownloadResult{}, fmt.Errorf("%w: invalid MangaBaka SQLite header", ErrUnsupportedSchema)
-	}
-
-	if err := outTmp.Sync(); err != nil {
-		return DownloadResult{}, err
-	}
-	if err := outTmp.Close(); err != nil {
-		return DownloadResult{}, err
-	}
-	if err := os.Rename(outTmpPath, destPath); err != nil {
+	if err := verifyAndCommitMangaBakaSQLite(outTmp, outTmpPath, destPath, writtenBytes); err != nil {
 		return DownloadResult{}, err
 	}
 	cleanupOut = false
@@ -614,6 +671,27 @@ func isSQLiteArchiveEntryName(cleanPath string) (isMatch bool, isPreferred bool)
 	}
 	ext := strings.ToLower(path.Ext(lower))
 	return ext == ".sqlite" || ext == ".sqlite3" || ext == ".db", false
+}
+
+func classifyTarSQLiteEntry(hdr *tar.Header, maxOutputBytes int64) (bool, error) {
+	cleanPath, pathErr := validateArchiveEntryPath(hdr.Name)
+	if pathErr != nil {
+		return false, pathErr
+	}
+	isMatch, _ := isSQLiteArchiveEntryName(cleanPath)
+	if hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink {
+		if isMatch {
+			return false, fmt.Errorf("symlink SQLite entry rejected: %q", hdr.Name)
+		}
+		return false, nil
+	}
+	if (hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA) || !isMatch {
+		return false, nil
+	}
+	if hdr.Size < 0 || hdr.Size > maxOutputBytes {
+		return false, fmt.Errorf("tar entry %q size (%d) exceeds %d bytes limit", cleanPath, hdr.Size, maxOutputBytes)
+	}
+	return true, nil
 }
 
 func extractSQLiteFromTarZstdStream(
@@ -651,25 +729,12 @@ func extractSQLiteFromTarZstdStream(
 		if nextErr != nil {
 			return writtenBytes, fmt.Errorf("read MangaBaka tar entry: %w", nextErr)
 		}
-		cleanPath, pathErr := validateArchiveEntryPath(hdr.Name)
-		if pathErr != nil {
-			return writtenBytes, pathErr
+		extract, clsErr := classifyTarSQLiteEntry(hdr, maxOutputBytes)
+		if clsErr != nil {
+			return writtenBytes, clsErr
 		}
-		isMatch, _ := isSQLiteArchiveEntryName(cleanPath)
-		if hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink {
-			if isMatch {
-				return writtenBytes, fmt.Errorf("symlink SQLite entry rejected: %q", hdr.Name)
-			}
+		if !extract {
 			continue
-		}
-		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
-			continue
-		}
-		if !isMatch {
-			continue
-		}
-		if hdr.Size < 0 || hdr.Size > maxOutputBytes {
-			return writtenBytes, fmt.Errorf("tar entry %q size (%d) exceeds %d bytes limit", cleanPath, hdr.Size, maxOutputBytes)
 		}
 		n, copyErr := streamBoundedCopy(ctx, outTmp, outHasher, tr, maxOutputBytes, tracker, onProgress)
 		if copyErr != nil {

@@ -331,6 +331,45 @@ func (a *ArchiveIndex) fetchAndDownloadArchiveZip(
 	metaTimeout time.Duration,
 	zipTemp string,
 ) (meta latestDumpMeta, remoteDigest string, upToDate bool, err error) {
+	meta, expectedSHA256, hasDigest, err := fetchArchiveLatestMeta(ctx, client, metaURL, metaTimeout)
+	if err != nil {
+		return meta, "", false, err
+	}
+	if hasDigest {
+		remoteDigest = "sha256:" + expectedSHA256
+	}
+	dumpName := strings.TrimSpace(meta.Name)
+	if !force && a.isArchiveUpToDate(dumpName, remoteDigest) {
+		return meta, remoteDigest, true, nil
+	}
+	if !hasDigest {
+		a.warnMissingCustomDigest(metaURL, dumpName)
+	}
+	maxBytes := maxArchiveDownloadBytes
+	if maxBytes > 0 && meta.Size > maxBytes {
+		return meta, remoteDigest, false, fmt.Errorf("archive size %d exceeds limit %d bytes", meta.Size, maxBytes)
+	}
+	if err := netguard.CheckDownload(ctx); err != nil {
+		return meta, remoteDigest, false, err
+	}
+	a.mu.Lock()
+	a.status.Phase = "downloading"
+	a.status.TotalBytes = meta.Size
+	a.status.Downloaded = 0
+	a.mu.Unlock()
+
+	if err := a.downloadArchiveZipToTemp(ctx, client, meta.BrowserDownloadURL, zipTemp, maxBytes, expectedSHA256, hasDigest); err != nil {
+		return meta, remoteDigest, false, err
+	}
+	return meta, remoteDigest, false, nil
+}
+
+func fetchArchiveLatestMeta(
+	ctx context.Context,
+	client *http.Client,
+	metaURL string,
+	metaTimeout time.Duration,
+) (meta latestDumpMeta, expectedSHA256 string, hasDigest bool, err error) {
 	if err = validateArchiveURL(metaURL); err != nil {
 		return meta, "", false, fmt.Errorf("invalid archive metadata URL: %w", err)
 	}
@@ -366,7 +405,6 @@ func (a *ArchiveIndex) fetchAndDownloadArchiveZip(
 	if err := validateArchiveURL(meta.BrowserDownloadURL); err != nil {
 		return meta, "", false, fmt.Errorf("invalid archive download URL: %w", err)
 	}
-	dumpName := strings.TrimSpace(meta.Name)
 	expectedSHA256, hasDigest, digestErr := parseArchiveSHA256Digest(meta.Digest)
 	if digestErr != nil {
 		return meta, "", false, digestErr
@@ -374,77 +412,94 @@ func (a *ArchiveIndex) fetchAndDownloadArchiveZip(
 	if !hasDigest && isBuiltInArchiveMetaURL(metaURL) {
 		return meta, "", false, errors.New("official/chinese archive latest.json missing required sha256 digest")
 	}
-	if hasDigest {
-		remoteDigest = "sha256:" + expectedSHA256
-	}
+	return meta, expectedSHA256, hasDigest, nil
+}
 
-	if !force {
-		a.mu.RLock()
-		curReady := a.status.Ready && !legacyArchiveFormat(a.importFormatVersion)
-		curName := strings.TrimSpace(a.status.DumpName)
-		curDigest := strings.ToLower(strings.TrimSpace(a.status.DumpDigest))
-		a.mu.RUnlock()
-		sameDigest := remoteDigest != "" && curDigest != "" && remoteDigest == curDigest
-		sameName := dumpName != "" && curName != "" && dumpName == curName
-		if curReady && (sameDigest || (curDigest == "" && sameName)) {
-			return meta, remoteDigest, true, nil
-		}
+func (a *ArchiveIndex) isArchiveUpToDate(dumpName, remoteDigest string) bool {
+	a.mu.RLock()
+	curReady := a.status.Ready && !legacyArchiveFormat(a.importFormatVersion)
+	curName := strings.TrimSpace(a.status.DumpName)
+	curDigest := strings.ToLower(strings.TrimSpace(a.status.DumpDigest))
+	a.mu.RUnlock()
+	if !curReady {
+		return false
 	}
-
-	if !hasDigest {
-		if a.logger != nil {
-			a.logger.Warn("custom Bangumi archive source omitted sha256 digest; proceeding without checksum verification",
-				"meta_url", metaURL, "dump", dumpName)
-		}
-		diagnostics.Default().Record(diagnostics.Event{
-			Level:     diagnostics.LevelWarn,
-			Component: "bangumi",
-			Stage:     "bangumi_archive",
-			Action:    "digest_missing_custom",
-			Detail:    "custom archive source did not provide sha256 digest",
-			Meta:      map[string]any{"dump": dumpName},
-		})
+	if remoteDigest != "" && curDigest != "" && remoteDigest == curDigest {
+		return true
 	}
+	return curDigest == "" && dumpName != "" && curName != "" && dumpName == curName
+}
 
-	maxBytes := maxArchiveDownloadBytes
-	if maxBytes > 0 && meta.Size > maxBytes {
-		return meta, remoteDigest, false, fmt.Errorf("archive size %d exceeds limit %d bytes", meta.Size, maxBytes)
+func (a *ArchiveIndex) warnMissingCustomDigest(metaURL, dumpName string) {
+	if a.logger != nil {
+		a.logger.Warn("custom Bangumi archive source omitted sha256 digest; proceeding without checksum verification",
+			"meta_url", metaURL, "dump", dumpName)
 	}
+	diagnostics.Default().Record(diagnostics.Event{
+		Level:     diagnostics.LevelWarn,
+		Component: "bangumi",
+		Stage:     "bangumi_archive",
+		Action:    "digest_missing_custom",
+		Detail:    "custom archive source did not provide sha256 digest",
+		Meta:      map[string]any{"dump": dumpName},
+	})
+}
 
-	if err := netguard.CheckDownload(ctx); err != nil {
-		return meta, remoteDigest, false, err
-	}
-	a.mu.Lock()
-	a.status.Phase = "downloading"
-	a.status.TotalBytes = meta.Size
-	a.status.Downloaded = 0
-	a.mu.Unlock()
-
+func (a *ArchiveIndex) downloadArchiveZipToTemp(
+	ctx context.Context,
+	client *http.Client,
+	downloadURL string,
+	zipTemp string,
+	maxBytes int64,
+	expectedSHA256 string,
+	hasDigest bool,
+) error {
 	dlCtx, dlCancel := context.WithCancel(ctx)
 	defer dlCancel()
-	dlReq, err := http.NewRequestWithContext(dlCtx, http.MethodGet, meta.BrowserDownloadURL, nil)
+	dlReq, err := http.NewRequestWithContext(dlCtx, http.MethodGet, downloadURL, nil)
 	if err != nil {
-		return meta, remoteDigest, false, err
+		return err
 	}
 	dlReq.Header.Set("User-Agent", archiveUserAgent)
 	dlResp, err := client.Do(dlReq)
 	if err != nil {
-		return meta, remoteDigest, false, fmt.Errorf("download archive zip: %w", err)
+		return fmt.Errorf("download archive zip: %w", err)
 	}
+	defer dlResp.Body.Close()
 	if dlResp.StatusCode != http.StatusOK {
-		dlResp.Body.Close()
-		return meta, remoteDigest, false, fmt.Errorf("archive download returned HTTP %d", dlResp.StatusCode)
+		return fmt.Errorf("archive download returned HTTP %d", dlResp.StatusCode)
 	}
 	if maxBytes > 0 && dlResp.ContentLength > maxBytes {
-		dlResp.Body.Close()
-		return meta, remoteDigest, false, fmt.Errorf("archive content-length %d exceeds limit %d bytes", dlResp.ContentLength, maxBytes)
+		return fmt.Errorf("archive content-length %d exceeds limit %d bytes", dlResp.ContentLength, maxBytes)
 	}
+	actualHex, err := a.streamArchiveZipBody(dlResp.Body, dlCancel, zipTemp, maxBytes)
+	if err != nil {
+		return err
+	}
+	if hasDigest && actualHex != expectedSHA256 {
+		return fmt.Errorf("archive SHA256 mismatch: got %s, expected %s", actualHex, expectedSHA256)
+	}
+	return nil
+}
+
+func (a *ArchiveIndex) streamArchiveZipBody(
+	body io.ReadCloser,
+	cancel context.CancelFunc,
+	zipTemp string,
+	maxBytes int64,
+) (string, error) {
 	outFile, err := os.OpenFile(zipTemp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
-		dlResp.Body.Close()
-		return meta, remoteDigest, false, err
+		return "", err
 	}
-	idleReader := netguard.NewIdleTimeoutReader(dlResp.Body, archiveDownloadIdleTimeout, dlCancel)
+	idleReader := netguard.NewIdleTimeoutReader(body, archiveDownloadIdleTimeout, cancel)
+	defer func() {
+		_ = idleReader.Close()
+		if outFile != nil {
+			_ = outFile.Close()
+		}
+	}()
+
 	hasher := sha256.New()
 	buf := make([]byte, 256<<10)
 	var downloaded int64
@@ -453,17 +508,13 @@ func (a *ArchiveIndex) fetchAndDownloadArchiveZip(
 		if n > 0 {
 			downloaded += int64(n)
 			if maxBytes > 0 && downloaded > maxBytes {
-				_ = idleReader.Close()
-				_ = dlResp.Body.Close()
 				_ = outFile.Close()
+				outFile = nil
 				_ = os.Remove(zipTemp)
-				return meta, remoteDigest, false, fmt.Errorf("archive download exceeded limit %d bytes", maxBytes)
+				return "", fmt.Errorf("archive download exceeded limit %d bytes", maxBytes)
 			}
 			if _, wErr := outFile.Write(buf[:n]); wErr != nil {
-				_ = idleReader.Close()
-				_ = dlResp.Body.Close()
-				_ = outFile.Close()
-				return meta, remoteDigest, false, wErr
+				return "", wErr
 			}
 			_, _ = hasher.Write(buf[:n])
 			a.mu.Lock()
@@ -474,25 +525,15 @@ func (a *ArchiveIndex) fetchAndDownloadArchiveZip(
 			break
 		}
 		if rErr != nil {
-			_ = idleReader.Close()
-			_ = dlResp.Body.Close()
-			_ = outFile.Close()
-			return meta, remoteDigest, false, rErr
+			return "", rErr
 		}
 	}
-	_ = idleReader.Close()
-	_ = dlResp.Body.Close()
-	if err := outFile.Close(); err != nil {
-		return meta, remoteDigest, false, err
+	err = outFile.Close()
+	outFile = nil
+	if err != nil {
+		return "", err
 	}
-
-	if hasDigest {
-		actualHex := hex.EncodeToString(hasher.Sum(nil))
-		if actualHex != expectedSHA256 {
-			return meta, remoteDigest, false, fmt.Errorf("archive SHA256 mismatch: got %s, expected %s", actualHex, expectedSHA256)
-		}
-	}
-	return meta, remoteDigest, false, nil
+	return hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
 type archiveSubjectLine struct {

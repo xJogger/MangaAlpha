@@ -539,6 +539,49 @@ func (s *Store) UpsertMetadataSource(ctx context.Context, src MetadataSource) (M
 	return saved, mtx.Commit()
 }
 
+func normalizeMetadataSourceTitleMode(schemaType, rawTitleMode string) (string, error) {
+	titleMode := strings.ToLower(strings.TrimSpace(rawTitleMode))
+	if strings.ToLower(strings.TrimSpace(schemaType)) == "mangabaka_v2" {
+		if titleMode == "" {
+			return "en_official", nil
+		}
+		switch titleMode {
+		case "en_official", "romaji", "native":
+			return titleMode, nil
+		default:
+			return "", errors.New("titleMode for mangabaka_v2 must be 'en_official', 'romaji', or 'native'")
+		}
+	}
+	if titleMode == "" {
+		return "zh_clean", nil
+	}
+	switch titleMode {
+	case "zh_clean", "jpn_raw", "en_raw":
+		return titleMode, nil
+	default:
+		return "", errors.New("titleMode must be 'zh_clean', 'jpn_raw', or 'en_raw'")
+	}
+}
+
+func resolveMetadataSourceID(ctx context.Context, tx *sql.Tx, rawID, repoID, sourceKey string) (string, error) {
+	if id := strings.TrimSpace(rawID); id != "" {
+		return id, nil
+	}
+	if repoID != "" && sourceKey != "" {
+		var existingID string
+		qErr := tx.QueryRowContext(ctx,
+			`SELECT id FROM metadata_sources WHERE repo_id=? AND source_key=?`, repoID, sourceKey,
+		).Scan(&existingID)
+		if qErr == nil && existingID != "" {
+			return existingID, nil
+		}
+		if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+			return "", qErr
+		}
+	}
+	return "msrc_" + internalid.NewTSID(), nil
+}
+
 func upsertMetadataSource(ctx context.Context, tx *sql.Tx, src MetadataSource) (MetadataSource, error) {
 	kind := strings.TrimSpace(src.Kind)
 	if kind == "" {
@@ -555,26 +598,9 @@ func upsertMetadataSource(ctx context.Context, tx *sql.Tx, src MetadataSource) (
 	if err != nil {
 		return MetadataSource{}, err
 	}
-	schemaType := strings.ToLower(strings.TrimSpace(src.SchemaType))
-	titleMode := strings.ToLower(strings.TrimSpace(src.TitleMode))
-	if schemaType == "mangabaka_v2" {
-		if titleMode == "" {
-			titleMode = "en_official"
-		}
-		switch titleMode {
-		case "en_official", "romaji", "native":
-		default:
-			return MetadataSource{}, errors.New("titleMode for mangabaka_v2 must be 'en_official', 'romaji', or 'native'")
-		}
-	} else {
-		if titleMode == "" {
-			titleMode = "zh_clean"
-		}
-		switch titleMode {
-		case "zh_clean", "jpn_raw", "en_raw":
-		default:
-			return MetadataSource{}, errors.New("titleMode must be 'zh_clean', 'jpn_raw', or 'en_raw'")
-		}
+	titleMode, err := normalizeMetadataSourceTitleMode(src.SchemaType, src.TitleMode)
+	if err != nil {
+		return MetadataSource{}, err
 	}
 	nsfwRule := strings.TrimSpace(src.NSFWRule)
 	if nsfwRule == "" {
@@ -591,22 +617,9 @@ func upsertMetadataSource(ctx context.Context, tx *sql.Tx, src MetadataSource) (
 		createdAt = now
 	}
 
-	id := strings.TrimSpace(src.ID)
-	if id == "" {
-		if repoID != "" && sourceKey != "" {
-			var existingID string
-			qErr := tx.QueryRowContext(ctx,
-				`SELECT id FROM metadata_sources WHERE repo_id=? AND source_key=?`, repoID, sourceKey,
-			).Scan(&existingID)
-			if qErr == nil && existingID != "" {
-				id = existingID
-			} else if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
-				return MetadataSource{}, qErr
-			}
-		}
-		if id == "" {
-			id = "msrc_" + internalid.NewTSID()
-		}
+	id, err := resolveMetadataSourceID(ctx, tx, src.ID, repoID, sourceKey)
+	if err != nil {
+		return MetadataSource{}, err
 	}
 
 	previous, err := metadataSourceChainVersion(ctx, tx, id)

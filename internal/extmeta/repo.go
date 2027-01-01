@@ -202,68 +202,81 @@ func parseRepoManifest(data []byte) (*RepoManifest, error) {
 
 	seenIDs := make(map[string]struct{}, len(manifest.Sources))
 	for i := range manifest.Sources {
-		src := &manifest.Sources[i]
-		src.ID = strings.TrimSpace(src.ID)
-		src.Kind = strings.TrimSpace(src.Kind)
-		src.Schema = strings.TrimSpace(src.Schema)
-		src.Name = strings.TrimSpace(src.Name)
-		src.NameEn = strings.TrimSpace(src.NameEn)
-		src.Description = strings.TrimSpace(src.Description)
-		src.DescriptionEn = strings.TrimSpace(src.DescriptionEn)
-		src.Language = strings.TrimSpace(src.Language)
-		src.Region = strings.TrimSpace(src.Region)
-		src.ManifestURL = strings.TrimSpace(src.ManifestURL)
-		src.DownloadURL = strings.TrimSpace(src.DownloadURL)
-		src.MirrorManifestURL = strings.TrimSpace(src.MirrorManifestURL)
-		src.MirrorDownloadURL = strings.TrimSpace(src.MirrorDownloadURL)
-		src.ReleaseAPIURL = strings.TrimSpace(src.ReleaseAPIURL)
-		src.AssetName = strings.TrimSpace(src.AssetName)
-		src.Compression = strings.ToLower(strings.TrimSpace(src.Compression))
-		src.DefaultTagDictID = strings.TrimSpace(src.DefaultTagDictID)
-		src.NSFWRule = strings.TrimSpace(src.NSFWRule)
-		src.Homepage = strings.TrimSpace(src.Homepage)
-		src.ContributeURL = strings.TrimSpace(src.ContributeURL)
-
-		if !isValidSourceID(src.ID) {
-			return nil, fmt.Errorf("source[%d] has invalid id %q", i, src.ID)
-		}
-		if _, dup := seenIDs[src.ID]; dup {
-			return nil, fmt.Errorf("duplicate source id %q", src.ID)
-		}
-		seenIDs[src.ID] = struct{}{}
-
-		if !isValidSourceKind(src.Kind) {
-			return nil, fmt.Errorf("source %q has unsupported kind %q", src.ID, src.Kind)
-		}
-		if src.Name == "" {
-			return nil, fmt.Errorf("source %q missing name", src.ID)
-		}
-		if src.SizeHintBytes < 0 {
-			return nil, fmt.Errorf("source %q has negative sizeHintBytes", src.ID)
-		}
-
-		for field, rawURL := range map[string]string{
-			"manifestUrl":       src.ManifestURL,
-			"downloadUrl":       src.DownloadURL,
-			"mirrorManifestUrl": src.MirrorManifestURL,
-			"mirrorDownloadUrl": src.MirrorDownloadURL,
-			"releaseApiUrl":     src.ReleaseAPIURL,
-			"homepage":          src.Homepage,
-			"contributeUrl":     src.ContributeURL,
-		} {
-			if rawURL == "" || field == "manifestUrl" && src.Kind == KindBangumiArchive && (rawURL == "zh_cn" || rawURL == "official") {
-				continue
-			}
-			if u, err := validateHTTPURL(rawURL); err != nil || u.User != nil {
-				return nil, fmt.Errorf("source %q invalid %s: %w", src.ID, field, ErrInvalidURL)
-			}
-			if strings.EqualFold(src.Schema, SchemaMangaBakaV2) && isBlockedMangaBakaMirrorURL(rawURL) {
-				return nil, fmt.Errorf("source %q must not use dl.malpha.cc mirror for %s", src.ID, SchemaMangaBakaV2)
-			}
+		if err := normalizeAndValidateRepoSource(i, &manifest.Sources[i], seenIDs); err != nil {
+			return nil, err
 		}
 	}
 
 	return &manifest, nil
+}
+
+func normalizeAndValidateRepoSource(idx int, src *RepoSource, seenIDs map[string]struct{}) error {
+	src.ID = strings.TrimSpace(src.ID)
+	src.Kind = strings.TrimSpace(src.Kind)
+	src.Schema = strings.TrimSpace(src.Schema)
+	src.Name = strings.TrimSpace(src.Name)
+	src.NameEn = strings.TrimSpace(src.NameEn)
+	src.Description = strings.TrimSpace(src.Description)
+	src.DescriptionEn = strings.TrimSpace(src.DescriptionEn)
+	src.Language = strings.TrimSpace(src.Language)
+	src.Region = strings.TrimSpace(src.Region)
+	src.ManifestURL = strings.TrimSpace(src.ManifestURL)
+	src.DownloadURL = strings.TrimSpace(src.DownloadURL)
+	src.MirrorManifestURL = strings.TrimSpace(src.MirrorManifestURL)
+	src.MirrorDownloadURL = strings.TrimSpace(src.MirrorDownloadURL)
+	src.ReleaseAPIURL = strings.TrimSpace(src.ReleaseAPIURL)
+	src.AssetName = strings.TrimSpace(src.AssetName)
+	src.Compression = strings.ToLower(strings.TrimSpace(src.Compression))
+	src.DefaultTagDictID = strings.TrimSpace(src.DefaultTagDictID)
+	src.NSFWRule = strings.TrimSpace(src.NSFWRule)
+	src.Homepage = strings.TrimSpace(src.Homepage)
+	src.ContributeURL = strings.TrimSpace(src.ContributeURL)
+
+	if !isValidSourceID(src.ID) {
+		return fmt.Errorf("source[%d] has invalid id %q", idx, src.ID)
+	}
+	if _, dup := seenIDs[src.ID]; dup {
+		return fmt.Errorf("duplicate source id %q", src.ID)
+	}
+	seenIDs[src.ID] = struct{}{}
+
+	if !isValidSourceKind(src.Kind) {
+		return fmt.Errorf("source %q has unsupported kind %q", src.ID, src.Kind)
+	}
+	if src.Name == "" {
+		return fmt.Errorf("source %q missing name", src.ID)
+	}
+	if src.SizeHintBytes < 0 {
+		return fmt.Errorf("source %q has negative sizeHintBytes", src.ID)
+	}
+	return validateRepoSourceURLs(src)
+}
+
+func validateRepoSourceURLs(src *RepoSource) error {
+	isMangaBaka := strings.EqualFold(src.Schema, SchemaMangaBakaV2)
+	for field, rawURL := range map[string]string{
+		"manifestUrl":       src.ManifestURL,
+		"downloadUrl":       src.DownloadURL,
+		"mirrorManifestUrl": src.MirrorManifestURL,
+		"mirrorDownloadUrl": src.MirrorDownloadURL,
+		"releaseApiUrl":     src.ReleaseAPIURL,
+		"homepage":          src.Homepage,
+		"contributeUrl":     src.ContributeURL,
+	} {
+		if rawURL == "" {
+			continue
+		}
+		if field == "manifestUrl" && src.Kind == KindBangumiArchive && (rawURL == "zh_cn" || rawURL == "official") {
+			continue
+		}
+		if u, err := validateHTTPURL(rawURL); err != nil || u.User != nil {
+			return fmt.Errorf("source %q invalid %s: %w", src.ID, field, ErrInvalidURL)
+		}
+		if isMangaBaka && isBlockedMangaBakaMirrorURL(rawURL) {
+			return fmt.Errorf("source %q must not use dl.malpha.cc mirror for %s", src.ID, SchemaMangaBakaV2)
+		}
+	}
+	return nil
 }
 
 // FetchRepoManifest fetches, size-bounds (<= 4 MiB), and validates a remote repo manifest.

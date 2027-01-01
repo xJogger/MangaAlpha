@@ -67,6 +67,20 @@ func (m *Manager) startSourceSync(ctx context.Context, id string, force, schedul
 	return m.startSourceSyncLocked(ctx, src, force, scheduled)
 }
 
+func (m *Manager) initialSyncPhase(src database.MetadataSource) string {
+	if src.Kind != KindOfflineSQLite {
+		return "downloading"
+	}
+	if src.LocalPath != "" && filepath.Clean(src.LocalPath) != m.sqlitePath(src.ID) {
+		return "indexing"
+	}
+	hasRemote := src.DownloadURL != "" || src.ReleaseAPIURL != "" || (src.SchemaType == SchemaMangaBakaV2 && src.ManifestURL != "")
+	if src.LocalPath == "" && !hasRemote {
+		return "indexing"
+	}
+	return "downloading"
+}
+
 func (m *Manager) startSourceSyncLocked(ctx context.Context, src database.MetadataSource, force, scheduled bool) (SyncRun, error) {
 	id := src.ID
 	if !isValidSourceID(id) {
@@ -75,13 +89,7 @@ func (m *Manager) startSourceSyncLocked(ctx context.Context, src database.Metada
 	if scheduled && !sourceDue(src, time.Now()) {
 		return SyncRun{}, ErrUnavailable
 	}
-	phase := "downloading"
-	if src.Kind == KindOfflineSQLite &&
-		((src.LocalPath != "" && filepath.Clean(src.LocalPath) != m.sqlitePath(src.ID)) ||
-			(src.LocalPath == "" && src.DownloadURL == "" && src.ReleaseAPIURL == "" &&
-				!(src.SchemaType == SchemaMangaBakaV2 && src.ManifestURL != ""))) {
-		phase = "indexing"
-	}
+	phase := m.initialSyncPhase(src)
 	if phase == "downloading" {
 		if err := netguard.CheckDownload(ctx); err != nil {
 			if scheduled && m.logger != nil {
@@ -105,40 +113,59 @@ func (m *Manager) startSourceSyncLocked(ctx context.Context, src database.Metada
 	work := sourceSyncWork{run: run, cancel: cancel, done: make(chan struct{})}
 	m.sourceSyncWork[id] = work
 	m.wg.Go(func() {
-		defer cancel()
-		ctx := workCtx
-		if allowCellular {
-			ctx = netguard.WithCellularPermission(ctx)
-		}
-		if err := netguard.CheckDownload(ctx); phase == "downloading" && err != nil {
-			m.finishSync(src, run.ID, true, err)
-			return
-		}
-		skipped, err := m.syncSource(ctx, src, force, scheduled, run.ID)
-		if err == nil && src.Kind == KindOfflineSQLite {
-			if saved, getErr := m.store.GetMetadataSource(ctx, src.ID); getErr == nil && saved.SchemaType == SchemaGalleryV1 {
-				if scheduled {
-					m.mu.Lock()
-					m.configureGalleryDictionaryLocked(ctx, saved, true)
-					m.mu.Unlock()
-				} else {
-					_, done, dictErr := m.startGalleryDictionarySync(ctx, src.ID, force, true)
-					if dictErr != nil && m.logger != nil {
-						m.logger.Warn("gallery tag dictionary synchronization skipped", "sourceId", src.ID, "error", DescribeError(dictErr))
-					}
-					// The community bundle's main catalog has already been published.
-					if done != nil && saved.RepoID != "" {
-						select {
-						case <-done:
-						case <-ctx.Done():
-						}
-					}
-				}
-			}
-		}
-		m.finishSync(src, run.ID, skipped, err)
+		m.runSourceSyncJob(workCtx, cancel, src, phase, force, scheduled, allowCellular, run.ID)
 	})
 	return run, nil
+}
+
+func (m *Manager) runSourceSyncJob(
+	workCtx context.Context,
+	cancel context.CancelFunc,
+	src database.MetadataSource,
+	phase string,
+	force, scheduled, allowCellular bool,
+	runID string,
+) {
+	defer cancel()
+	ctx := workCtx
+	if allowCellular {
+		ctx = netguard.WithCellularPermission(ctx)
+	}
+	if phase == "downloading" {
+		if err := netguard.CheckDownload(ctx); err != nil {
+			m.finishSync(src, runID, true, err)
+			return
+		}
+	}
+	skipped, err := m.syncSource(ctx, src, force, scheduled, runID)
+	if err == nil && src.Kind == KindOfflineSQLite {
+		m.syncGalleryDictionaryAfterCatalog(ctx, src.ID, force, scheduled)
+	}
+	m.finishSync(src, runID, skipped, err)
+}
+
+func (m *Manager) syncGalleryDictionaryAfterCatalog(ctx context.Context, sourceID string, force, scheduled bool) {
+	saved, getErr := m.store.GetMetadataSource(ctx, sourceID)
+	if getErr != nil || saved.SchemaType != SchemaGalleryV1 {
+		return
+	}
+	if scheduled {
+		m.mu.Lock()
+		m.configureGalleryDictionaryLocked(ctx, saved, true)
+		m.mu.Unlock()
+		return
+	}
+	_, done, dictErr := m.startGalleryDictionarySync(ctx, sourceID, force, true)
+	if dictErr != nil && m.logger != nil {
+		m.logger.Warn("gallery tag dictionary synchronization skipped", "sourceId", sourceID, "error", DescribeError(dictErr))
+	}
+	// The community bundle's main catalog has already been published.
+	if done != nil && saved.RepoID != "" {
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	}
 }
 
 // ImportUploadedSQLite streams an uploaded SQLite (or compressed .gz/.zst/.zip) database file
@@ -644,167 +671,266 @@ func (m *Manager) syncSource(ctx context.Context, src database.MetadataSource, f
 	var mappings []MappingRecord
 	switch src.Kind {
 	case KindOfflineSQLite:
-		upstream := m.upstreamPath(src)
-		if src.LocalPath != "" && filepath.Clean(src.LocalPath) != m.sqlitePath(src.ID) {
-			info, err := checkedLocalFile(upstream)
-			if err != nil {
-				return false, err
-			}
-			size := info.Size()
-			state.FileSize = &size
-		} else if src.SchemaType == SchemaMangaBakaV2 && src.ManifestURL != "" {
-			snap, err := FetchMangaBakaSnapshot(ctx, client, src.ManifestURL)
-			if err != nil {
-				return false, err
-			}
-			if !force && src.Ready && snap.SHA256 != "" && strings.EqualFold(strings.TrimSpace(src.RemoteETag), "sha256:"+snap.SHA256) {
-				return true, nil
-			}
-			if err := netguard.CheckDownload(ctx); err != nil {
-				return true, err
-			}
-			upstream = filepath.Join(staging, "upstream.sqlite")
-			out, err := DownloadAndExtractMangaBakaSQLite(ctx, client, snap, upstream, mangaBakaMaxDecompressedBytes, func(downloaded, total, _ int64) {
-				m.mu.Lock()
-				m.updateSync(runID, func(run *SyncRun) { run.DownloadedBytes, run.TotalBytes = downloaded, total })
-				m.mu.Unlock()
-			})
-			if err != nil {
-				return false, &SyncPhaseError{Phase: SyncPhaseDownload, Err: err}
-			}
-			etag := out.ETag
-			if snap.SHA256 != "" {
-				etag = "sha256:" + snap.SHA256
-			}
-			size := snap.Size
-			if size <= 0 {
-				size = out.DownloadedBytes
-			}
-			state.RemoteETag, state.RemoteLastMod, state.RemoteUpdatedAt = &etag, &out.LastModified, &snap.UpdatedAt
-			state.LocalSHA256, state.FileSize = &out.SHA256, &size
-			files[m.sqlitePath(src.ID)] = upstream
-		} else if src.DownloadURL == "" && src.ReleaseAPIURL == "" {
-			info, err := os.Stat(m.sqlitePath(src.ID))
-			if err != nil || !info.Mode().IsRegular() {
-				return false, ErrInvalidConfig
-			}
-			upstream = m.sqlitePath(src.ID)
-			size := info.Size()
-			state.FileSize = &size
-		} else {
-			upstream = filepath.Join(staging, "upstream.sqlite")
-			meta := m.repoSourceMetaFor(ctx, src)
-			skipped, out, info, err := m.syncOfflineSQLiteWithMirror(ctx, client, src, meta, force, upstream, func(downloaded, total, _ int64) {
-				m.mu.Lock()
-				m.updateSync(runID, func(run *SyncRun) { run.DownloadedBytes, run.TotalBytes = downloaded, total })
-				m.mu.Unlock()
-			})
-			if err != nil {
-				return skipped, err
-			}
-			if skipped {
-				return true, nil
-			}
-			etag, lastMod := firstNonEmpty(out.ETag, info.ETag), firstNonEmpty(out.LastModified, info.LastMod)
-			size := info.Size
-			if size <= 0 {
-				size = out.DownloadedBytes
-			}
-			state.RemoteETag, state.RemoteLastMod, state.RemoteUpdatedAt = &etag, &lastMod, &info.UpdatedAt
-			state.LocalSHA256, state.FileSize = &out.SHA256, &size
-			files[m.sqlitePath(src.ID)] = upstream
+		skipped, err := m.syncOfflineSQLiteSource(ctx, client, &src, force, runID, staging, &state, files)
+		if err != nil || skipped {
+			return skipped, err
 		}
-		_, resolvedSchema, err := probeOfflineCatalogSQLite(ctx, upstream, src.SchemaType)
-		if err != nil {
-			return false, err
-		}
-		if src.ImportCoversAuto {
-			src.ImportCovers = resolvedSchema == SchemaKomgaSQLiteV1 || resolvedSchema == SchemaMangaBakaV2
-			src.ImportCoversAuto = false
-		}
-		if src.SchemaType == "" || strings.EqualFold(src.SchemaType, "auto") ||
-			(src.SchemaType == SchemaMangaAlphaMetaV1 && resolvedSchema == SchemaMangaAlphaMetaV2) {
-			src.SchemaType = resolvedSchema
-		}
-		var indexed int64
-		index := filepath.Join(staging, "index.db")
-		m.setSyncPhase(runID, "indexing")
-		err = BuildSidecarIndex(ctx, upstream, index, src.SchemaType, func(count int64) {
-			indexed = count
-			m.mu.Lock()
-			m.updateSync(runID, func(run *SyncRun) { run.Indexed, run.IndexedEntries = count, count })
-			m.mu.Unlock()
-		})
-		if err != nil {
-			return false, err
-		}
-		sidecarPath := m.indexPath(src.ID)
-		files[sidecarPath] = index
-		state.SidecarPath, state.EntryCount = &sidecarPath, &indexed
 	case KindTagDictionary:
-		path := filepath.Join(staging, "dictionary.json")
-		downloadURL := src.DownloadURL
-		var info RemoteUpdateInfo
-		if src.ReleaseAPIURL != "" {
-			info, err = CheckRemoteUpdate(ctx, client, src.DownloadURL, src.ReleaseAPIURL, src.AssetName,
-				src.RemoteETag, src.RemoteLastMod, src.FileSize, src.RemoteUpdatedAt)
-			if err != nil {
-				return false, err
-			}
-			if src.Ready && !force && !info.HasUpdate {
-				return true, nil
-			}
-			downloadURL = info.DownloadURL
+		var skipped bool
+		skipped, dict, err = m.syncTagDictionarySource(ctx, client, src, force, runID, staging, &state, files)
+		if err != nil || skipped {
+			return skipped, err
 		}
-		out, err := downloadAndDecompressToFileWithLimit(ctx, client, downloadURL, src.Compression, path, maxTagDictBytes, nil)
-		if err != nil {
-			return false, &SyncPhaseError{Phase: SyncPhaseDownload, Err: err, ReleaseAPIErr: info.fallbackAPIErr}
-		}
-		m.setSyncPhase(runID, "indexing")
-		dict, err = LoadTagDictionaryFile(path)
-		if err != nil {
-			return false, err
-		}
-		if dict.Len() == 0 {
-			return false, ErrInvalidConfig
-		}
-		count, size := int64(dict.Len()), out.DownloadedBytes
-		if digest := strings.TrimPrefix(strings.ToLower(info.Digest), "sha256:"); len(digest) == 64 && digest != out.DownloadSHA256 {
-			return false, errors.New("metadata download checksum mismatch")
-		}
-		etag, lastMod := firstNonEmpty(out.ETag, info.ETag), firstNonEmpty(out.LastModified, info.LastMod)
-		state.EntryCount, state.FileSize, state.LocalSHA256 = &count, &size, &out.SHA256
-		state.RemoteETag, state.RemoteLastMod, state.RemoteUpdatedAt = &etag, &lastMod, &info.UpdatedAt
-		files[m.dictionaryPath(src.ID)] = path
 	case KindMappingPack:
-		mappings, err = m.downloadMappings(ctx, client, src, staging)
+		mappings, err = m.syncMappingPackSource(ctx, client, src, runID, staging, &state, files)
 		if err != nil {
 			return false, err
 		}
-		m.setSyncPhase(runID, "indexing")
-		ndjson, err := SanitizeAndExportMappings(mappings, ExportMappingsOptions{IncludeNSFW: true})
-		if err != nil {
-			return false, err
-		}
-		if int64(len(ndjson)) > maxMappingsStreamBytes {
-			return false, errors.New("combined mapping packs exceed the size limit")
-		}
-		mappings, err = ParseMappingsNDJSON(bytes.NewReader(ndjson))
-		if err != nil {
-			return false, err
-		}
-		count, size := int64(len(mappings)), int64(len(ndjson))
-		state.EntryCount, state.FileSize = &count, &size
-		path := filepath.Join(staging, "mappings.ndjson")
-		if err := os.WriteFile(path, ndjson, 0o600); err != nil {
-			return false, err
-		}
-		files[m.mappingPath(src.ID)] = path
 	default:
 		return false, ErrInvalidConfig
 	}
 	m.setSyncPhase(runID, "syncing")
 	return false, m.publishSync(ctx, src, staging, state, files, dict, mappings)
+}
+
+func (m *Manager) syncOfflineSQLiteSource(
+	ctx context.Context,
+	client *http.Client,
+	src *database.MetadataSource,
+	force bool,
+	runID string,
+	staging string,
+	state *database.MetadataSourceSyncState,
+	files map[string]string,
+) (bool, error) {
+	skipped, upstream, err := m.prepareOfflineSQLiteUpstream(ctx, client, *src, force, runID, staging, state, files)
+	if err != nil || skipped {
+		return skipped, err
+	}
+	_, resolvedSchema, err := probeOfflineCatalogSQLite(ctx, upstream, src.SchemaType)
+	if err != nil {
+		return false, err
+	}
+	if src.ImportCoversAuto {
+		src.ImportCovers = resolvedSchema == SchemaKomgaSQLiteV1 || resolvedSchema == SchemaMangaBakaV2
+		src.ImportCoversAuto = false
+	}
+	if src.SchemaType == "" || strings.EqualFold(src.SchemaType, "auto") ||
+		(src.SchemaType == SchemaMangaAlphaMetaV1 && resolvedSchema == SchemaMangaAlphaMetaV2) {
+		src.SchemaType = resolvedSchema
+	}
+	var indexed int64
+	index := filepath.Join(staging, "index.db")
+	m.setSyncPhase(runID, "indexing")
+	err = BuildSidecarIndex(ctx, upstream, index, src.SchemaType, func(count int64) {
+		indexed = count
+		m.mu.Lock()
+		m.updateSync(runID, func(run *SyncRun) { run.Indexed, run.IndexedEntries = count, count })
+		m.mu.Unlock()
+	})
+	if err != nil {
+		return false, err
+	}
+	sidecarPath := m.indexPath(src.ID)
+	files[sidecarPath] = index
+	state.SidecarPath, state.EntryCount = &sidecarPath, &indexed
+	return false, nil
+}
+
+func (m *Manager) prepareOfflineSQLiteUpstream(
+	ctx context.Context,
+	client *http.Client,
+	src database.MetadataSource,
+	force bool,
+	runID string,
+	staging string,
+	state *database.MetadataSourceSyncState,
+	files map[string]string,
+) (bool, string, error) {
+	if src.LocalPath != "" && filepath.Clean(src.LocalPath) != m.sqlitePath(src.ID) {
+		upstream := m.upstreamPath(src)
+		info, err := checkedLocalFile(upstream)
+		if err != nil {
+			return false, "", err
+		}
+		size := info.Size()
+		state.FileSize = &size
+		return false, upstream, nil
+	}
+	if src.SchemaType == SchemaMangaBakaV2 && src.ManifestURL != "" {
+		return m.downloadMangaBakaUpstream(ctx, client, src, force, runID, staging, state, files)
+	}
+	if src.DownloadURL == "" && src.ReleaseAPIURL == "" {
+		upstream := m.sqlitePath(src.ID)
+		info, err := os.Stat(upstream)
+		if err != nil || !info.Mode().IsRegular() {
+			return false, "", ErrInvalidConfig
+		}
+		size := info.Size()
+		state.FileSize = &size
+		return false, upstream, nil
+	}
+	return m.downloadRemoteSQLiteUpstream(ctx, client, src, force, runID, staging, state, files)
+}
+
+func (m *Manager) downloadMangaBakaUpstream(
+	ctx context.Context,
+	client *http.Client,
+	src database.MetadataSource,
+	force bool,
+	runID string,
+	staging string,
+	state *database.MetadataSourceSyncState,
+	files map[string]string,
+) (bool, string, error) {
+	snap, err := FetchMangaBakaSnapshot(ctx, client, src.ManifestURL)
+	if err != nil {
+		return false, "", err
+	}
+	if !force && src.Ready && snap.SHA256 != "" && strings.EqualFold(strings.TrimSpace(src.RemoteETag), "sha256:"+snap.SHA256) {
+		return true, "", nil
+	}
+	if err := netguard.CheckDownload(ctx); err != nil {
+		return true, "", err
+	}
+	upstream := filepath.Join(staging, "upstream.sqlite")
+	out, err := DownloadAndExtractMangaBakaSQLite(ctx, client, snap, upstream, mangaBakaMaxDecompressedBytes, m.downloadProgressCallback(runID))
+	if err != nil {
+		return false, "", &SyncPhaseError{Phase: SyncPhaseDownload, Err: err}
+	}
+	etag := out.ETag
+	if snap.SHA256 != "" {
+		etag = "sha256:" + snap.SHA256
+	}
+	size := snap.Size
+	if size <= 0 {
+		size = out.DownloadedBytes
+	}
+	state.RemoteETag, state.RemoteLastMod, state.RemoteUpdatedAt = &etag, &out.LastModified, &snap.UpdatedAt
+	state.LocalSHA256, state.FileSize = &out.SHA256, &size
+	files[m.sqlitePath(src.ID)] = upstream
+	return false, upstream, nil
+}
+
+func (m *Manager) downloadRemoteSQLiteUpstream(
+	ctx context.Context,
+	client *http.Client,
+	src database.MetadataSource,
+	force bool,
+	runID string,
+	staging string,
+	state *database.MetadataSourceSyncState,
+	files map[string]string,
+) (bool, string, error) {
+	upstream := filepath.Join(staging, "upstream.sqlite")
+	meta := m.repoSourceMetaFor(ctx, src)
+	skipped, out, info, err := m.syncOfflineSQLiteWithMirror(ctx, client, src, meta, force, upstream, m.downloadProgressCallback(runID))
+	if err != nil {
+		return skipped, "", err
+	}
+	if skipped {
+		return true, "", nil
+	}
+	etag, lastMod := firstNonEmpty(out.ETag, info.ETag), firstNonEmpty(out.LastModified, info.LastMod)
+	size := info.Size
+	if size <= 0 {
+		size = out.DownloadedBytes
+	}
+	state.RemoteETag, state.RemoteLastMod, state.RemoteUpdatedAt = &etag, &lastMod, &info.UpdatedAt
+	state.LocalSHA256, state.FileSize = &out.SHA256, &size
+	files[m.sqlitePath(src.ID)] = upstream
+	return false, upstream, nil
+}
+
+func (m *Manager) downloadProgressCallback(runID string) DownloadProgressFunc {
+	return func(downloaded, total, _ int64) {
+		m.mu.Lock()
+		m.updateSync(runID, func(run *SyncRun) { run.DownloadedBytes, run.TotalBytes = downloaded, total })
+		m.mu.Unlock()
+	}
+}
+
+func (m *Manager) syncTagDictionarySource(
+	ctx context.Context,
+	client *http.Client,
+	src database.MetadataSource,
+	force bool,
+	runID string,
+	staging string,
+	state *database.MetadataSourceSyncState,
+	files map[string]string,
+) (bool, *TagDictionary, error) {
+	path := filepath.Join(staging, "dictionary.json")
+	downloadURL := src.DownloadURL
+	var info RemoteUpdateInfo
+	if src.ReleaseAPIURL != "" {
+		var err error
+		info, err = CheckRemoteUpdate(ctx, client, src.DownloadURL, src.ReleaseAPIURL, src.AssetName,
+			src.RemoteETag, src.RemoteLastMod, src.FileSize, src.RemoteUpdatedAt)
+		if err != nil {
+			return false, nil, err
+		}
+		if src.Ready && !force && !info.HasUpdate {
+			return true, nil, nil
+		}
+		downloadURL = info.DownloadURL
+	}
+	out, err := downloadAndDecompressToFileWithLimit(ctx, client, downloadURL, src.Compression, path, maxTagDictBytes, nil)
+	if err != nil {
+		return false, nil, &SyncPhaseError{Phase: SyncPhaseDownload, Err: err, ReleaseAPIErr: info.fallbackAPIErr}
+	}
+	m.setSyncPhase(runID, "indexing")
+	dict, err := LoadTagDictionaryFile(path)
+	if err != nil {
+		return false, nil, err
+	}
+	if dict.Len() == 0 {
+		return false, nil, ErrInvalidConfig
+	}
+	count, size := int64(dict.Len()), out.DownloadedBytes
+	if digest := strings.TrimPrefix(strings.ToLower(info.Digest), "sha256:"); len(digest) == 64 && digest != out.DownloadSHA256 {
+		return false, nil, errors.New("metadata download checksum mismatch")
+	}
+	etag, lastMod := firstNonEmpty(out.ETag, info.ETag), firstNonEmpty(out.LastModified, info.LastMod)
+	state.EntryCount, state.FileSize, state.LocalSHA256 = &count, &size, &out.SHA256
+	state.RemoteETag, state.RemoteLastMod, state.RemoteUpdatedAt = &etag, &lastMod, &info.UpdatedAt
+	files[m.dictionaryPath(src.ID)] = path
+	return false, dict, nil
+}
+
+func (m *Manager) syncMappingPackSource(
+	ctx context.Context,
+	client *http.Client,
+	src database.MetadataSource,
+	runID string,
+	staging string,
+	state *database.MetadataSourceSyncState,
+	files map[string]string,
+) ([]MappingRecord, error) {
+	mappings, err := m.downloadMappings(ctx, client, src, staging)
+	if err != nil {
+		return nil, err
+	}
+	m.setSyncPhase(runID, "indexing")
+	ndjson, err := SanitizeAndExportMappings(mappings, ExportMappingsOptions{IncludeNSFW: true})
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(ndjson)) > maxMappingsStreamBytes {
+		return nil, errors.New("combined mapping packs exceed the size limit")
+	}
+	mappings, err = ParseMappingsNDJSON(bytes.NewReader(ndjson))
+	if err != nil {
+		return nil, err
+	}
+	count, size := int64(len(mappings)), int64(len(ndjson))
+	state.EntryCount, state.FileSize = &count, &size
+	path := filepath.Join(staging, "mappings.ndjson")
+	if err := os.WriteFile(path, ndjson, 0o600); err != nil {
+		return nil, err
+	}
+	files[m.mappingPath(src.ID)] = path
+	return mappings, nil
 }
 
 func (m *Manager) publishSync(ctx context.Context, src database.MetadataSource, staging string, state database.MetadataSourceSyncState, files map[string]string, dict *TagDictionary, mappings []MappingRecord) error {

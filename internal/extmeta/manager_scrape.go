@@ -1449,16 +1449,9 @@ func (m *Manager) sourceTagDictionary(ctx context.Context, sourceID string) *Tag
 	return m.dictionaries[sourceID]
 }
 
-func externalMetadata(src database.MetadataSource, entry *Entry, origin string, confidence float64, localName string, dict *TagDictionary) database.ScrapedMetadata {
-	tags := append([]string{}, entry.Tags...)
-	if dict != nil {
-		tags = dict.TranslateList(tags, TagDisplayMode(src.TagDisplayMode))
-	}
-
-	isGallery := src.SchemaType == SchemaGalleryV1 || entry.gallery
-	var authors []database.Author
+func resolveExternalAuthors(entry *Entry, isGallery bool, dict *TagDictionary) []database.Author {
 	if detailed, ok := entry.RawFields["detailedAuthors"].([]KomgaAuthor); ok && len(detailed) > 0 {
-		authors = make([]database.Author, 0, len(detailed))
+		authors := make([]database.Author, 0, len(detailed))
 		for _, a := range detailed {
 			name := strings.TrimSpace(a.Name)
 			if name == "" {
@@ -1470,29 +1463,29 @@ func externalMetadata(src database.MetadataSource, entry *Entry, origin string, 
 			}
 			authors = append(authors, database.Author{Name: name, Role: role})
 		}
-	} else if isGallery {
-		resolvedAuthors := resolveGalleryAuthorsFromEntry(entry, dict)
-		authors = make([]database.Author, 0, len(resolvedAuthors))
-		for _, name := range resolvedAuthors {
-			if trimmed := strings.TrimSpace(name); trimmed != "" {
-				authors = append(authors, database.Author{Name: trimmed, Role: "writer"})
-			}
-		}
-	} else {
-		authors = make([]database.Author, 0, len(entry.Authors))
-		for _, name := range entry.Authors {
-			if trimmed := strings.TrimSpace(name); trimmed != "" {
-				authors = append(authors, database.Author{Name: trimmed, Role: "writer"})
-			}
+		return authors
+	}
+	names := entry.Authors
+	if isGallery {
+		names = resolveGalleryAuthorsFromEntry(entry, dict)
+	}
+	authors := make([]database.Author, 0, len(names))
+	for _, name := range names {
+		if trimmed := strings.TrimSpace(name); trimmed != "" {
+			authors = append(authors, database.Author{Name: trimmed, Role: "writer"})
 		}
 	}
+	return authors
+}
 
+func collectExternalAlternateTitles(entry *Entry) []database.AlternateTitle {
 	altTitles := make([]database.AlternateTitle, 0, 2)
 	seenAlt := make(map[string]struct{}, 4)
-	addAlt := func(label, title string) {
+	baseTitle := strings.TrimSpace(entry.Title)
+	appendUnique := func(label, title string) {
 		title = strings.TrimSpace(title)
 		label = strings.TrimSpace(label)
-		if title == "" || title == strings.TrimSpace(entry.Title) {
+		if title == "" || title == baseTitle {
 			return
 		}
 		key := strings.ToLower(label) + "\x00" + strings.ToLower(title)
@@ -1504,20 +1497,34 @@ func externalMetadata(src database.MetadataSource, entry *Entry, origin string, 
 	}
 	if alts, ok := entry.RawFields["alternateTitles"].([]KomgaAlternateTitle); ok {
 		for _, at := range alts {
-			addAlt(at.Label, at.Title)
+			appendUnique(at.Label, at.Title)
 		}
 	}
 	if entry.TitleAlt != "" {
-		addAlt("", entry.TitleAlt)
+		appendUnique("", entry.TitleAlt)
+	}
+	return altTitles
+}
+
+func externalMetadata(src database.MetadataSource, entry *Entry, origin string, confidence float64, localName string, dict *TagDictionary) database.ScrapedMetadata {
+	tags := append([]string{}, entry.Tags...)
+	if dict != nil {
+		tags = dict.TranslateList(tags, TagDisplayMode(src.TagDisplayMode))
 	}
 
+	isGallery := src.SchemaType == SchemaGalleryV1 || entry.gallery
+	authors := resolveExternalAuthors(entry, isGallery, dict)
+
 	title, titleSort := entry.Title, entry.TitleSort
+	var altTitles []database.AlternateTitle
 	if isGallery {
 		title, altTitles = galleryDisplayTitles(src.TitleMode, localName, entry.Title, entry.TitleAlt, galleryHasChineseTag(entry.Tags))
 		titleSort = title
 	} else if src.SchemaType == SchemaMangaBakaV2 {
 		title, altTitles = resolveMangaBakaTitles(src.TitleMode, entry)
 		titleSort = title
+	} else {
+		altTitles = collectExternalAlternateTitles(entry)
 	}
 
 	var genres []string

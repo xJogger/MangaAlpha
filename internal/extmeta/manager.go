@@ -344,6 +344,20 @@ func (m *Manager) fetchRepo(ctx context.Context, repo database.MetadataRepo) (re
 	}
 	repo.SchemaVersion, repo.RepoVersion, repo.RawJSON = manifest.Schema, firstNonEmpty(manifest.Version, manifest.UpdatedAt), string(raw)
 	repo.LastSyncedAt, repo.LastError = timestamp(), ""
+	updates := buildRepoSourceUpdates(repo.ID, manifest, existing, oldDownloads)
+	saved, err := m.store.UpsertMetadataRepoWithSources(ctx, repo, updates)
+	if err == nil {
+		m.invalidateFallbackCoverCacheLocked()
+	}
+	return saved, err
+}
+
+func buildRepoSourceUpdates(
+	repoID string,
+	manifest *RepoManifest,
+	existing map[string]database.MetadataSource,
+	oldDownloads map[string]string,
+) []database.MetadataRepoSourceUpdate {
 	// Declare dictionaries first so manifest-local dictionary keys can be resolved to DB IDs.
 	ordered := slices.Clone(manifest.Sources)
 	slices.SortStableFunc(ordered, func(a, b RepoSource) int {
@@ -358,48 +372,57 @@ func (m *Manager) fetchRepo(ctx context.Context, repo database.MetadataRepo) (re
 	bundled := manifest.bundledTagDictionaries()
 	updates := make([]database.MetadataRepoSourceUpdate, 0, len(ordered))
 	for _, item := range ordered {
-		src, found := existing[item.ID]
-		var dictionaryKey string
-		if !found {
-			src = database.MetadataSource{RepoID: repo.ID, SourceKey: item.ID, Enabled: item.Default}
-			src.AutoUpdate = firstNonEmpty(string(item.AutoUpdateDefault), "manual")
+		upd, ok := buildRepoSourceUpdateItem(repoID, item, existing, oldDownloads, bundled)
+		if ok {
+			updates = append(updates, upd)
 		}
-		if src.TagDictSourceID == "" && (src.TagDisplayMode != string(ModeRaw) || item.Schema == SchemaGalleryV1) {
-			dictionaryKey = item.DefaultTagDictID
-		}
-		if !found && bundled[item.ID] && item.AutoUpdateDefault == "" {
-			src.AutoUpdate = "weekly"
-		}
-		// A changed kind would give the same ID incompatible on-disk artifacts and bindings.
-		if found && src.Kind != item.Kind {
-			continue
-		}
-		src.Kind, src.Name, src.Description = item.Kind, item.Name, item.Description
-		src.ManifestURL, src.ReleaseAPIURL, src.AssetName = item.ManifestURL, item.ReleaseAPIURL, item.AssetName
-		if !found || src.DownloadURL == "" || oldDownloads[item.ID] == src.DownloadURL {
-			src.DownloadURL = item.DownloadURL
-		}
-		if !found || !src.Ready {
-			src.SchemaType = item.Schema
-		}
-		if item.ImportCovers != nil {
-			src.ImportCovers = *item.ImportCovers
-			src.ImportCoversAuto = false
-		} else if !found && src.Kind == KindOfflineSQLite && item.Schema == SchemaMangaBakaV2 {
-			src.ImportCovers = true
-			src.ImportCoversAuto = false
-		}
-		if !found && item.Schema == SchemaMangaBakaV2 && src.TitleMode == "" {
-			src.TitleMode = MangaBakaTitlePrefEnOfficial
-		}
-		src.Compression, src.NSFWRule = item.Compression, item.NSFWRule
-		updates = append(updates, database.MetadataRepoSourceUpdate{Source: src, TagDictionaryKey: dictionaryKey})
 	}
-	saved, err := m.store.UpsertMetadataRepoWithSources(ctx, repo, updates)
-	if err == nil {
-		m.invalidateFallbackCoverCacheLocked()
+	return updates
+}
+
+func buildRepoSourceUpdateItem(
+	repoID string,
+	item RepoSource,
+	existing map[string]database.MetadataSource,
+	oldDownloads map[string]string,
+	bundled map[string]bool,
+) (database.MetadataRepoSourceUpdate, bool) {
+	src, found := existing[item.ID]
+	var dictionaryKey string
+	if !found {
+		src = database.MetadataSource{RepoID: repoID, SourceKey: item.ID, Enabled: item.Default}
+		src.AutoUpdate = firstNonEmpty(string(item.AutoUpdateDefault), "manual")
 	}
-	return saved, err
+	if src.TagDictSourceID == "" && (src.TagDisplayMode != string(ModeRaw) || item.Schema == SchemaGalleryV1) {
+		dictionaryKey = item.DefaultTagDictID
+	}
+	if !found && bundled[item.ID] && item.AutoUpdateDefault == "" {
+		src.AutoUpdate = "weekly"
+	}
+	// A changed kind would give the same ID incompatible on-disk artifacts and bindings.
+	if found && src.Kind != item.Kind {
+		return database.MetadataRepoSourceUpdate{}, false
+	}
+	src.Kind, src.Name, src.Description = item.Kind, item.Name, item.Description
+	src.ManifestURL, src.ReleaseAPIURL, src.AssetName = item.ManifestURL, item.ReleaseAPIURL, item.AssetName
+	if !found || src.DownloadURL == "" || oldDownloads[item.ID] == src.DownloadURL {
+		src.DownloadURL = item.DownloadURL
+	}
+	if !found || !src.Ready {
+		src.SchemaType = item.Schema
+	}
+	if item.ImportCovers != nil {
+		src.ImportCovers = *item.ImportCovers
+		src.ImportCoversAuto = false
+	} else if !found && src.Kind == KindOfflineSQLite && item.Schema == SchemaMangaBakaV2 {
+		src.ImportCovers = true
+		src.ImportCoversAuto = false
+	}
+	if !found && item.Schema == SchemaMangaBakaV2 && src.TitleMode == "" {
+		src.TitleMode = MangaBakaTitlePrefEnOfficial
+	}
+	src.Compression, src.NSFWRule = item.Compression, item.NSFWRule
+	return database.MetadataRepoSourceUpdate{Source: src, TagDictionaryKey: dictionaryKey}, true
 }
 
 func validateSource(src database.MetadataSource, local bool) error {
@@ -416,29 +439,11 @@ func validateSource(src database.MetadataSource, local bool) error {
 	default:
 		return ErrInvalidConfig
 	}
-	if strings.EqualFold(strings.TrimSpace(src.SchemaType), SchemaMangaBakaV2) {
-		switch strings.ToLower(strings.TrimSpace(src.TitleMode)) {
-		case "", MangaBakaTitlePrefEnOfficial, MangaBakaTitlePrefRomaji, MangaBakaTitlePrefNative:
-		default:
-			return ErrInvalidConfig
-		}
-	} else {
-		switch strings.ToLower(strings.TrimSpace(src.TitleMode)) {
-		case "", "zh_clean", "jpn_raw", "en_raw":
-		default:
-			return ErrInvalidConfig
-		}
+	if err := validateSourceTitleMode(src.SchemaType, src.TitleMode); err != nil {
+		return err
 	}
-	for _, raw := range []string{src.DownloadURL, src.ReleaseAPIURL, src.OnlineAPIURL, src.ManifestURL} {
-		if raw == "" || raw == src.ManifestURL && src.Kind == KindBangumiArchive && (raw == bangumi.ArchiveSourceZH || raw == bangumi.ArchiveSourceOfficial) {
-			continue
-		}
-		if u, err := validateHTTPURL(raw); err != nil || u.User != nil {
-			return ErrInvalidConfig
-		}
-		if strings.EqualFold(strings.TrimSpace(src.SchemaType), SchemaMangaBakaV2) && isBlockedMangaBakaMirrorURL(raw) {
-			return ErrInvalidConfig
-		}
+	if err := validateSourceURLs(src); err != nil {
+		return err
 	}
 	if local && src.LocalPath != "" {
 		if src.Kind != KindOfflineSQLite {
@@ -446,6 +451,44 @@ func validateSource(src database.MetadataSource, local bool) error {
 		}
 		_, err := checkedLocalFile(src.LocalPath)
 		return err
+	}
+	return nil
+}
+
+func validateSourceTitleMode(schemaType, titleMode string) error {
+	mode := strings.ToLower(strings.TrimSpace(titleMode))
+	if strings.EqualFold(strings.TrimSpace(schemaType), SchemaMangaBakaV2) {
+		switch mode {
+		case "", MangaBakaTitlePrefEnOfficial, MangaBakaTitlePrefRomaji, MangaBakaTitlePrefNative:
+			return nil
+		default:
+			return ErrInvalidConfig
+		}
+	}
+	switch mode {
+	case "", "zh_clean", "jpn_raw", "en_raw":
+		return nil
+	default:
+		return ErrInvalidConfig
+	}
+}
+
+func validateSourceURLs(src database.MetadataSource) error {
+	isMangaBaka := strings.EqualFold(strings.TrimSpace(src.SchemaType), SchemaMangaBakaV2)
+	for _, raw := range []string{src.DownloadURL, src.ReleaseAPIURL, src.OnlineAPIURL, src.ManifestURL} {
+		if raw == "" {
+			continue
+		}
+		if raw == src.ManifestURL && src.Kind == KindBangumiArchive &&
+			(raw == bangumi.ArchiveSourceZH || raw == bangumi.ArchiveSourceOfficial) {
+			continue
+		}
+		if u, err := validateHTTPURL(raw); err != nil || u.User != nil {
+			return ErrInvalidConfig
+		}
+		if isMangaBaka && isBlockedMangaBakaMirrorURL(raw) {
+			return ErrInvalidConfig
+		}
 	}
 	return nil
 }
@@ -660,73 +703,21 @@ func (m *Manager) UpdateSourceConfig(ctx context.Context, id string, cfg SourceC
 		return src, err
 	}
 	before := src
-	if src.RepoID != "" && (cfg.Name != nil || cfg.Description != nil || cfg.SchemaType != nil ||
-		cfg.ManifestURL != nil || cfg.ReleaseAPIURL != nil || cfg.AssetName != nil || cfg.Compression != nil || cfg.NSFWRule != nil) {
+	if src.RepoID != "" && hasRepoManagedConfigPatch(cfg) {
 		return src, ErrInvalidConfig
 	}
-	setOption(&src.Name, cfg.Name)
-	setOption(&src.Description, cfg.Description)
-	setOption(&src.SchemaType, cfg.SchemaType)
-	setOption(&src.ManifestURL, cfg.ManifestURL)
-	setOption(&src.ReleaseAPIURL, cfg.ReleaseAPIURL)
-	setOption(&src.AssetName, cfg.AssetName)
-	setOption(&src.Compression, cfg.Compression)
-	setOption(&src.NSFWRule, cfg.NSFWRule)
-	setOption(&src.Enabled, cfg.Enabled)
-	setOption(&src.TagDictSourceID, cfg.TagDictSourceID)
-	setOption(&src.TagDisplayMode, cfg.TagDisplayMode)
-	setOption(&src.TitleMode, cfg.TitleMode)
-	setOption(&src.AutoUpdate, cfg.AutoUpdate)
-	setOption(&src.LocalPath, cfg.LocalPath)
-	setOption(&src.DownloadURL, cfg.DownloadURL)
-	setOption(&src.OnlineAPIURL, cfg.OnlineAPIURL)
-	setOption(&src.OnlineEnabled, cfg.OnlineEnabled)
-	if src.Kind == KindOfflineSQLite && cfg.ImportCovers != nil {
-		src.ImportCovers = *cfg.ImportCovers
-		src.ImportCoversAuto = false
-	}
-	src.LocalPath = strings.TrimSpace(src.LocalPath)
-	src.SchemaType = strings.TrimSpace(src.SchemaType)
+	applySourceConfigPatch(&src, cfg)
 	if err := validateSource(src, cfg.LocalPath != nil); err != nil {
 		return src, err
 	}
-	if src.Kind == KindOfflineSQLite && src.LocalPath != "" && (cfg.LocalPath != nil || cfg.SchemaType != nil) {
-		_, resolvedSchema, err := probeOfflineCatalogSQLite(ctx, src.LocalPath, src.SchemaType)
-		if err != nil {
-			return src, err
-		}
-		if src.SchemaType == "" || strings.EqualFold(src.SchemaType, "auto") ||
-			(src.SchemaType == SchemaMangaAlphaMetaV1 && resolvedSchema == SchemaMangaAlphaMetaV2) {
-			src.SchemaType = resolvedSchema
-		}
+	if err := resolveUpdatedSourceSchema(ctx, &src, cfg); err != nil {
+		return src, err
 	}
-	if src.ImportCoversAuto && src.SchemaType != "" && !strings.EqualFold(src.SchemaType, "auto") {
-		src.ImportCovers = src.SchemaType == SchemaKomgaSQLiteV1 || src.SchemaType == SchemaMangaBakaV2
-		src.ImportCoversAuto = false
-	}
-	if src.LocalPath != before.LocalPath || src.DownloadURL != before.DownloadURL || src.ManifestURL != before.ManifestURL ||
-		src.ReleaseAPIURL != before.ReleaseAPIURL || src.AssetName != before.AssetName || src.Compression != before.Compression ||
-		src.SchemaType != before.SchemaType {
-		src.Ready, src.EntryCount, src.FileSize = false, 0, 0
-		src.RemoteETag, src.RemoteLastMod, src.RemoteUpdatedAt, src.LocalSHA256 = "", "", "", ""
-		src.LastCheckedAt, src.LastError, src.SidecarPath = "", "", ""
-		if src.Enabled || (!before.Ready && before.LastUpdatedAt == "") {
-			src.LastUpdatedAt = ""
-		}
-	}
-	var dictionaryToDisable database.MetadataSource
-	if cfg.Enabled != nil && !src.Enabled && before.Enabled {
-		dictionaryToDisable, err = m.exclusiveGalleryDictionary(ctx, before)
-		if err != nil {
-			return src, err
-		}
-		if m.activeSync[dictionaryToDisable.ID] {
-			if work, ok := m.sourceSyncWork[dictionaryToDisable.ID]; ok {
-				work.cancel()
-			} else {
-				return src, ErrBusy
-			}
-		}
+	resetSourceSyncStateIfChanged(&src, before)
+
+	dictionaryToDisable, err := m.prepareDisableGalleryDictionaryLocked(ctx, before, src, cfg)
+	if err != nil {
+		return src, err
 	}
 	src, err = m.store.UpsertMetadataSource(ctx, src)
 	if err != nil {
@@ -750,6 +741,94 @@ func (m *Manager) UpdateSourceConfig(ctx context.Context, id string, cfg SourceC
 		err = m.reloadMappingIndex(ctx)
 	}
 	return src, err
+}
+
+func hasRepoManagedConfigPatch(cfg SourceConfig) bool {
+	return cfg.Name != nil || cfg.Description != nil || cfg.SchemaType != nil ||
+		cfg.ManifestURL != nil || cfg.ReleaseAPIURL != nil || cfg.AssetName != nil ||
+		cfg.Compression != nil || cfg.NSFWRule != nil
+}
+
+func applySourceConfigPatch(src *database.MetadataSource, cfg SourceConfig) {
+	setOption(&src.Name, cfg.Name)
+	setOption(&src.Description, cfg.Description)
+	setOption(&src.SchemaType, cfg.SchemaType)
+	setOption(&src.ManifestURL, cfg.ManifestURL)
+	setOption(&src.ReleaseAPIURL, cfg.ReleaseAPIURL)
+	setOption(&src.AssetName, cfg.AssetName)
+	setOption(&src.Compression, cfg.Compression)
+	setOption(&src.NSFWRule, cfg.NSFWRule)
+	setOption(&src.Enabled, cfg.Enabled)
+	setOption(&src.TagDictSourceID, cfg.TagDictSourceID)
+	setOption(&src.TagDisplayMode, cfg.TagDisplayMode)
+	setOption(&src.TitleMode, cfg.TitleMode)
+	setOption(&src.AutoUpdate, cfg.AutoUpdate)
+	setOption(&src.LocalPath, cfg.LocalPath)
+	setOption(&src.DownloadURL, cfg.DownloadURL)
+	setOption(&src.OnlineAPIURL, cfg.OnlineAPIURL)
+	setOption(&src.OnlineEnabled, cfg.OnlineEnabled)
+	if src.Kind == KindOfflineSQLite && cfg.ImportCovers != nil {
+		src.ImportCovers = *cfg.ImportCovers
+		src.ImportCoversAuto = false
+	}
+	src.LocalPath = strings.TrimSpace(src.LocalPath)
+	src.SchemaType = strings.TrimSpace(src.SchemaType)
+}
+
+func resolveUpdatedSourceSchema(ctx context.Context, src *database.MetadataSource, cfg SourceConfig) error {
+	if src.Kind == KindOfflineSQLite && src.LocalPath != "" && (cfg.LocalPath != nil || cfg.SchemaType != nil) {
+		_, resolvedSchema, err := probeOfflineCatalogSQLite(ctx, src.LocalPath, src.SchemaType)
+		if err != nil {
+			return err
+		}
+		if src.SchemaType == "" || strings.EqualFold(src.SchemaType, "auto") ||
+			(src.SchemaType == SchemaMangaAlphaMetaV1 && resolvedSchema == SchemaMangaAlphaMetaV2) {
+			src.SchemaType = resolvedSchema
+		}
+	}
+	if src.ImportCoversAuto && src.SchemaType != "" && !strings.EqualFold(src.SchemaType, "auto") {
+		src.ImportCovers = src.SchemaType == SchemaKomgaSQLiteV1 || src.SchemaType == SchemaMangaBakaV2
+		src.ImportCoversAuto = false
+	}
+	return nil
+}
+
+func resetSourceSyncStateIfChanged(src *database.MetadataSource, before database.MetadataSource) {
+	changed := src.LocalPath != before.LocalPath || src.DownloadURL != before.DownloadURL ||
+		src.ManifestURL != before.ManifestURL || src.ReleaseAPIURL != before.ReleaseAPIURL ||
+		src.AssetName != before.AssetName || src.Compression != before.Compression ||
+		src.SchemaType != before.SchemaType
+	if !changed {
+		return
+	}
+	src.Ready, src.EntryCount, src.FileSize = false, 0, 0
+	src.RemoteETag, src.RemoteLastMod, src.RemoteUpdatedAt, src.LocalSHA256 = "", "", "", ""
+	src.LastCheckedAt, src.LastError, src.SidecarPath = "", "", ""
+	if src.Enabled || (!before.Ready && before.LastUpdatedAt == "") {
+		src.LastUpdatedAt = ""
+	}
+}
+
+func (m *Manager) prepareDisableGalleryDictionaryLocked(
+	ctx context.Context,
+	before, after database.MetadataSource,
+	cfg SourceConfig,
+) (database.MetadataSource, error) {
+	if cfg.Enabled == nil || after.Enabled || !before.Enabled {
+		return database.MetadataSource{}, nil
+	}
+	dictionaryToDisable, err := m.exclusiveGalleryDictionary(ctx, before)
+	if err != nil {
+		return database.MetadataSource{}, err
+	}
+	if m.activeSync[dictionaryToDisable.ID] {
+		if work, ok := m.sourceSyncWork[dictionaryToDisable.ID]; ok {
+			work.cancel()
+		} else {
+			return database.MetadataSource{}, ErrBusy
+		}
+	}
+	return dictionaryToDisable, nil
 }
 
 func (m *Manager) DeleteRepo(ctx context.Context, repoID string) error {

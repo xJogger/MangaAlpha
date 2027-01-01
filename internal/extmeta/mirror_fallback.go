@@ -226,32 +226,12 @@ func (m *Manager) syncOfflineSQLiteWithMirror(
 
 	// Path 1: Mirror manifest (latest.json with required SHA-256) -> seamless upstream fallback.
 	if mirrorManifestURL != "" {
-		mirrorInfo, mirrorComp, mErr := fetchMirrorManifestInfo(ctx, client, mirrorManifestURL, src.Compression)
-		if mErr == nil {
-			expectedSHA := strings.TrimPrefix(strings.ToLower(mirrorInfo.Digest), "sha256:")
-			if !force && src.Ready && expectedSHA != "" &&
-				(strings.EqualFold(strings.TrimSpace(src.RemoteETag), "sha256:"+expectedSHA) ||
-					(mirrorInfo.ETag != "" && strings.TrimSpace(src.RemoteETag) == mirrorInfo.ETag)) {
-				return true, DownloadResult{}, mirrorInfo, nil
-			}
-			if dlErr := netguard.CheckDownload(ctx); dlErr != nil {
-				return true, DownloadResult{}, RemoteUpdateInfo{}, dlErr
-			}
-			mirrorOut, dlErr := DownloadAndDecompressToFile(ctx, client, mirrorInfo.DownloadURL, mirrorComp, stagingPath, onProgress)
-			if dlErr == nil {
-				if expectedSHA != "" && mirrorOut.DownloadSHA256 != expectedSHA {
-					dlErr = errors.New("mirror metadata download checksum mismatch")
-				} else {
-					return false, mirrorOut, mirrorInfo, nil
-				}
-			}
-			mErr = dlErr
+		handled, mSkipped, mOut, mInfo, mErr := m.tryMirrorManifestSync(
+			ctx, client, src, mirrorManifestURL, force, stagingPath, onProgress,
+		)
+		if handled {
+			return mSkipped, mOut, mInfo, mErr
 		}
-		if shouldAbortMirrorFallback(ctx, mErr) {
-			return false, DownloadResult{}, RemoteUpdateInfo{}, mErr
-		}
-		_ = os.Remove(stagingPath)
-		m.recordMirrorFallback(src.ID, mErr)
 	}
 
 	// Path 2: Upstream GitHub check (plus optional mirrorDownloadUrl acceleration).
@@ -269,20 +249,11 @@ func (m *Manager) syncOfflineSQLiteWithMirror(
 
 	expectedDigest := strings.TrimPrefix(strings.ToLower(info.Digest), "sha256:")
 	if mirrorDownloadURL != "" && mirrorManifestURL == "" {
-		if u, uErr := validateHTTPURL(mirrorDownloadURL); uErr == nil && u.User == nil {
-			mirrorOut, mErr := DownloadAndDecompressToFile(ctx, client, mirrorDownloadURL, src.Compression, stagingPath, onProgress)
-			if mErr == nil {
-				if len(expectedDigest) == 64 && mirrorOut.DownloadSHA256 != expectedDigest {
-					mErr = errors.New("mirror metadata download checksum mismatch")
-				} else {
-					return false, mirrorOut, info, nil
-				}
-			}
-			if shouldAbortMirrorFallback(ctx, mErr) {
-				return false, DownloadResult{}, info, mErr
-			}
-			_ = os.Remove(stagingPath)
-			m.recordMirrorFallback(src.ID, mErr)
+		handled, mOut, mErr := m.tryMirrorDirectDownload(
+			ctx, client, src, mirrorDownloadURL, expectedDigest, stagingPath, onProgress,
+		)
+		if handled {
+			return false, mOut, info, mErr
 		}
 	}
 
@@ -294,4 +265,76 @@ func (m *Manager) syncOfflineSQLiteWithMirror(
 		return false, DownloadResult{}, info, errors.New("metadata download checksum mismatch")
 	}
 	return false, out, info, nil
+}
+
+func isMirrorManifestUpToDate(src database.MetadataSource, mirrorInfo RemoteUpdateInfo, expectedSHA string) bool {
+	if !src.Ready || expectedSHA == "" {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(src.RemoteETag), "sha256:"+expectedSHA) {
+		return true
+	}
+	return mirrorInfo.ETag != "" && strings.TrimSpace(src.RemoteETag) == mirrorInfo.ETag
+}
+
+func (m *Manager) tryMirrorManifestSync(
+	ctx context.Context,
+	client *http.Client,
+	src database.MetadataSource,
+	mirrorManifestURL string,
+	force bool,
+	stagingPath string,
+	onProgress DownloadProgressFunc,
+) (handled bool, skipped bool, out DownloadResult, info RemoteUpdateInfo, err error) {
+	mirrorInfo, mirrorComp, mErr := fetchMirrorManifestInfo(ctx, client, mirrorManifestURL, src.Compression)
+	if mErr == nil {
+		expectedSHA := strings.TrimPrefix(strings.ToLower(mirrorInfo.Digest), "sha256:")
+		if !force && isMirrorManifestUpToDate(src, mirrorInfo, expectedSHA) {
+			return true, true, DownloadResult{}, mirrorInfo, nil
+		}
+		if dlErr := netguard.CheckDownload(ctx); dlErr != nil {
+			return true, true, DownloadResult{}, RemoteUpdateInfo{}, dlErr
+		}
+		mirrorOut, dlErr := DownloadAndDecompressToFile(ctx, client, mirrorInfo.DownloadURL, mirrorComp, stagingPath, onProgress)
+		if dlErr == nil && (expectedSHA == "" || mirrorOut.DownloadSHA256 == expectedSHA) {
+			return true, false, mirrorOut, mirrorInfo, nil
+		}
+		if dlErr == nil {
+			dlErr = errors.New("mirror metadata download checksum mismatch")
+		}
+		mErr = dlErr
+	}
+	if shouldAbortMirrorFallback(ctx, mErr) {
+		return true, false, DownloadResult{}, RemoteUpdateInfo{}, mErr
+	}
+	_ = os.Remove(stagingPath)
+	m.recordMirrorFallback(src.ID, mErr)
+	return false, false, DownloadResult{}, RemoteUpdateInfo{}, nil
+}
+
+func (m *Manager) tryMirrorDirectDownload(
+	ctx context.Context,
+	client *http.Client,
+	src database.MetadataSource,
+	mirrorDownloadURL string,
+	expectedDigest string,
+	stagingPath string,
+	onProgress DownloadProgressFunc,
+) (handled bool, out DownloadResult, err error) {
+	if u, uErr := validateHTTPURL(mirrorDownloadURL); uErr != nil || u.User != nil {
+		return false, DownloadResult{}, nil
+	}
+	mirrorOut, mErr := DownloadAndDecompressToFile(ctx, client, mirrorDownloadURL, src.Compression, stagingPath, onProgress)
+	if mErr == nil && (len(expectedDigest) != 64 || mirrorOut.DownloadSHA256 == expectedDigest) {
+		return true, mirrorOut, nil
+	}
+	if mErr == nil {
+		mErr = errors.New("mirror metadata download checksum mismatch")
+	}
+	if shouldAbortMirrorFallback(ctx, mErr) {
+		return true, DownloadResult{}, mErr
+	}
+	_ = os.Remove(stagingPath)
+	m.recordMirrorFallback(src.ID, mErr)
+	return false, DownloadResult{}, nil
 }
