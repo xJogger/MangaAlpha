@@ -685,7 +685,7 @@ func classifyTarSQLiteEntry(hdr *tar.Header, maxOutputBytes int64) (bool, error)
 		}
 		return false, nil
 	}
-	if (hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA) || !isMatch {
+	if (hdr.Typeflag != tar.TypeReg && hdr.Typeflag != 0) || !isMatch {
 		return false, nil
 	}
 	if hdr.Size < 0 || hdr.Size > maxOutputBytes {

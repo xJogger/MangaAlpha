@@ -66,9 +66,15 @@ func (s *Store) querySeriesAlphabeticalGroups(ctx context.Context, q SeriesQuery
 		return counts, 0, nil
 	}
 
-	query := `SELECT ` + seriesAlphaGroupExpr + ` AS grp, COUNT(*)` +
-		source + ` LEFT JOIN series_metadata sm ON sm.series_id=s.id` +
-		where + ` GROUP BY grp`
+	var qb strings.Builder
+	qb.WriteString(`SELECT `)
+	qb.WriteString(seriesAlphaGroupExpr)
+	qb.WriteString(` AS grp, COUNT(*)`)
+	qb.WriteString(source)
+	qb.WriteString(` LEFT JOIN series_metadata sm ON sm.series_id=s.id`)
+	qb.WriteString(where)
+	qb.WriteString(` GROUP BY grp`)
+	query := qb.String()
 	queryArgs := append(sourceArgs, args...)
 
 	rows, err := s.db.QueryContext(ctx, query, queryArgs...)

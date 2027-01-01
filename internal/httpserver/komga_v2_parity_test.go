@@ -858,6 +858,7 @@ func TestKomgaParityV2SearchPushdownPast5000AndJsonEachMultiID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer stmt.Close()
 	for i := range 5020 {
 		if _, err := stmt.ExecContext(ctx, fmt.Sprintf("gen_%05d", i)); err != nil {
 			t.Fatal(err)

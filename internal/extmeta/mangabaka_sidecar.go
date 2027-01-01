@@ -294,35 +294,36 @@ func preloadAllMangaBakaSeriesTitles(ctx context.Context, upDB *sql.DB) (map[str
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		count := 0
-		rows, err := upDB.QueryContext(ctx, `
+		count, err := func() (int, error) {
+			rows, qErr := upDB.QueryContext(ctx, `
 SELECT rowid, COALESCE(CAST(series_id AS TEXT),''), COALESCE(title,'')
 FROM series_titles
 WHERE rowid > ?
 ORDER BY rowid ASC
 LIMIT ?`, lastRowID, batchLimit)
+			if qErr != nil {
+				return 0, qErr
+			}
+			defer rows.Close()
+			batchCount := 0
+			for rows.Next() {
+				var rid int64
+				var sid, title string
+				if sErr := rows.Scan(&rid, &sid, &title); sErr != nil {
+					return 0, sErr
+				}
+				lastRowID = rid
+				batchCount++
+				sid = strings.TrimSpace(sid)
+				title = strings.TrimSpace(title)
+				if sid != "" && title != "" {
+					out[sid] = append(out[sid], title)
+				}
+			}
+			return batchCount, rows.Err()
+		}()
 		if err != nil {
 			return nil, err
-		}
-		for rows.Next() {
-			var rid int64
-			var sid, title string
-			if sErr := rows.Scan(&rid, &sid, &title); sErr != nil {
-				_ = rows.Close()
-				return nil, sErr
-			}
-			lastRowID = rid
-			count++
-			sid = strings.TrimSpace(sid)
-			title = strings.TrimSpace(title)
-			if sid != "" && title != "" {
-				out[sid] = append(out[sid], title)
-			}
-		}
-		rErr := rows.Err()
-		_ = rows.Close()
-		if rErr != nil {
-			return nil, rErr
 		}
 		if count < batchLimit {
 			break
@@ -517,6 +518,9 @@ func loadIndexedMangaBakaSeriesTitles(ctx context.Context, db sqliteQueryer, ent
 			tr.Type = strings.ToLower(strings.TrimSpace(tr.Type))
 			tableTitles = append(tableTitles, tr)
 		}
+	}
+	if tRows.Err() != nil {
+		return nil
 	}
 	return tableTitles
 }

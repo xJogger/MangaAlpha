@@ -79,6 +79,7 @@ func sqliteTableHasLeadingIndex(ctx context.Context, db sqliteQueryer, table, co
 	if err != nil {
 		return false
 	}
+	defer rows.Close()
 	var indexNames []string
 	for rows.Next() {
 		var seq, unique, partial int
@@ -87,28 +88,34 @@ func sqliteTableHasLeadingIndex(ctx context.Context, db sqliteQueryer, table, co
 			indexNames = append(indexNames, name)
 		}
 	}
-	_ = rows.Close()
+	if rows.Err() != nil {
+		return false
+	}
 
 	for _, idxName := range indexNames {
-		iRows, iErr := db.QueryContext(ctx, fmt.Sprintf(`PRAGMA index_info(%q)`, idxName))
-		if iErr != nil {
-			continue
-		}
-		matched := false
-		for iRows.Next() {
-			var seqno, cid int
-			var name sql.NullString
-			if iRows.Scan(&seqno, &cid, &name) == nil && seqno == 0 && strings.EqualFold(strings.TrimSpace(name.String), colName) {
-				matched = true
-				break
-			}
-		}
-		_ = iRows.Close()
-		if matched {
+		if sqliteIndexLeadingColumnMatches(ctx, db, idxName, colName) {
 			return true
 		}
 	}
 	return false
+}
+
+func sqliteIndexLeadingColumnMatches(ctx context.Context, db sqliteQueryer, idxName, colName string) bool {
+	iRows, iErr := db.QueryContext(ctx, fmt.Sprintf(`PRAGMA index_info(%q)`, idxName))
+	if iErr != nil {
+		return false
+	}
+	defer iRows.Close()
+	matched := false
+	for iRows.Next() {
+		var seqno, cid int
+		var name sql.NullString
+		if iRows.Scan(&seqno, &cid, &name) == nil && seqno == 0 && strings.EqualFold(strings.TrimSpace(name.String), colName) {
+			matched = true
+			break
+		}
+	}
+	return matched && iRows.Err() == nil
 }
 
 func mapMangaBakaContentRating(contentRating string, fallbackNSFW int64) (isNSFW bool, ageRating *int) {
