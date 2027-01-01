@@ -563,6 +563,16 @@ func normalizeMetadataSourceTitleMode(schemaType, rawTitleMode string) (string, 
 	}
 }
 
+func normalizeMetadataSourceTitleModeForUpsert(missing bool, prevSchema, schemaType, rawTitleMode string) (string, error) {
+	if !missing && strings.EqualFold(strings.TrimSpace(schemaType), "mangabaka_v2") {
+		prev := strings.ToLower(strings.TrimSpace(prevSchema))
+		if (prev == "" || prev == "auto") && strings.EqualFold(strings.TrimSpace(rawTitleMode), "zh_clean") {
+			rawTitleMode = "en_official"
+		}
+	}
+	return normalizeMetadataSourceTitleMode(schemaType, rawTitleMode)
+}
+
 func resolveMetadataSourceID(ctx context.Context, tx *sql.Tx, rawID, repoID, sourceKey string) (string, error) {
 	if id := strings.TrimSpace(rawID); id != "" {
 		return id, nil
@@ -598,10 +608,6 @@ func upsertMetadataSource(ctx context.Context, tx *sql.Tx, src MetadataSource) (
 	if err != nil {
 		return MetadataSource{}, err
 	}
-	titleMode, err := normalizeMetadataSourceTitleMode(src.SchemaType, src.TitleMode)
-	if err != nil {
-		return MetadataSource{}, err
-	}
 	nsfwRule := strings.TrimSpace(src.NSFWRule)
 	if nsfwRule == "" {
 		nsfwRule = defaultNSFWRule
@@ -627,6 +633,10 @@ func upsertMetadataSource(ctx context.Context, tx *sql.Tx, src MetadataSource) (
 		return MetadataSource{}, err
 	}
 	missing := errors.Is(err, sql.ErrNoRows)
+	titleMode, err := normalizeMetadataSourceTitleModeForUpsert(missing, previous.schema, src.SchemaType, src.TitleMode)
+	if err != nil {
+		return MetadataSource{}, err
+	}
 	var oldTitleMode string
 	if !missing && src.SchemaType == "gallery_v1" {
 		if err := tx.QueryRowContext(ctx, "SELECT title_mode FROM metadata_sources WHERE id=?", id).Scan(&oldTitleMode); err != nil {

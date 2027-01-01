@@ -1265,3 +1265,52 @@ func TestDeleteMetadataRepoPreservesSharedGalleryDictionary(t *testing.T) {
 		t.Fatalf("independent dictionary changed: %+v, %v", saved, err)
 	}
 }
+
+func TestUpsertMetadataSourceNormalizesAutoToMangaBakaTitleMode(t *testing.T) {
+	t.Parallel()
+	store, err := OpenTestStore(t, filepath.Join(t.TempDir(), "mb-titlemode.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := t.Context()
+
+	// 1. Existing "auto" / "" source persisted with default title_mode="zh_clean"
+	//    transitioning to "mangabaka_v2" automatically normalizes to "en_official".
+	for _, initialSchema := range []string{"", "auto"} {
+		created, err := store.CreateMetadataSource(ctx, MetadataSource{
+			Kind:       "offline_sqlite",
+			SchemaType: initialSchema,
+			Name:       "Auto Source " + initialSchema,
+		})
+		if err != nil {
+			t.Fatalf("CreateMetadataSource(%q): %v", initialSchema, err)
+		}
+		if created.TitleMode != "zh_clean" {
+			t.Fatalf("initial TitleMode = %q, want zh_clean", created.TitleMode)
+		}
+		created.SchemaType = "mangabaka_v2"
+		updated, err := store.UpsertMetadataSource(ctx, created)
+		if err != nil {
+			t.Fatalf("UpsertMetadataSource(%q -> mangabaka_v2): %v", initialSchema, err)
+		}
+		if updated.TitleMode != "en_official" {
+			t.Fatalf("normalized TitleMode = %q, want en_official", updated.TitleMode)
+		}
+		// Once schema is already mangabaka_v2, explicitly writing "zh_clean" must fail.
+		updated.TitleMode = "zh_clean"
+		if _, err := store.UpsertMetadataSource(ctx, updated); err == nil {
+			t.Fatalf("expected error setting zh_clean on existing mangabaka_v2 source")
+		}
+	}
+
+	// 2. Brand-new explicit mangabaka_v2 source with "zh_clean" must still be rejected.
+	if _, err := store.CreateMetadataSource(ctx, MetadataSource{
+		Kind:       "offline_sqlite",
+		SchemaType: "mangabaka_v2",
+		TitleMode:  "zh_clean",
+		Name:       "Explicit Invalid MB",
+	}); err == nil {
+		t.Fatalf("expected error creating explicit mangabaka_v2 with zh_clean")
+	}
+}

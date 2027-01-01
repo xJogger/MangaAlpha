@@ -1,3 +1,7 @@
+// Komga OpenAPI v1/v2 parity routes, single-SQL alphabetical groups,
+// ReadList Tachiyomi progress sync, and Readium R2Progression with stale-write protection.
+// INVARIANT(§1.3, §3.7, §5.14)
+
 package httpserver
 
 import (
@@ -8,7 +12,6 @@ import (
 	"fmt"
 	"math"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -17,31 +20,6 @@ import (
 
 	"github.com/xJogger/fake-komga-115/internal/archive"
 	"github.com/xJogger/fake-komga-115/internal/database"
-)
-
-const (
-	scopeCol uint8 = 1 << iota
-	scopeSeries
-	scopeRL
-	scopePaged
-	scopeSearch
-	parityRefLimit      = 5000
-	parityAlphaPageSize = 500
-)
-
-type paritySQLSpec struct {
-	smJoined        bool
-	selectFrom, add string
-	fast            func(*database.Store, context.Context, []string) ([]string, error)
-}
-
-var (
-	specGenres        = paritySQLSpec{false, `SELECT DISTINCT sg.genre FROM series_genres sg JOIN series s ON s.id=sg.series_id`, ` AND sg.genre<>''`, (*database.Store).Genres}
-	specPublishers    = paritySQLSpec{true, `SELECT DISTINCT sm.publisher FROM series_metadata sm JOIN series s ON s.id=sm.series_id`, ` AND sm.publisher<>''`, (*database.Store).Publishers}
-	specLanguages     = paritySQLSpec{true, `SELECT DISTINCT trim(sm.language) FROM series s JOIN series_metadata sm ON sm.series_id=s.id`, ` AND trim(sm.language)<>''`, nil}
-	specSharingLabels = paritySQLSpec{true, `SELECT DISTINCT trim(j.value) FROM series s JOIN series_metadata sm ON sm.series_id=s.id, json_each(CASE WHEN json_valid(sm.sharing_labels_json) THEN sm.sharing_labels_json ELSE '[]' END) j`, ` AND sm.sharing_labels_json<>'' AND sm.sharing_labels_json<>'[]' AND trim(j.value)<>''`, nil}
-	specAuthorRoles   = paritySQLSpec{false, `SELECT DISTINCT trim(sa.role) FROM series_authors sa JOIN series s ON s.id=sa.series_id`, ` AND trim(sa.role)<>''`, nil}
-	specAgeRatings    = paritySQLSpec{true, `SELECT DISTINCT CAST(sm.age_rating AS TEXT) FROM series_metadata sm JOIN series s ON s.id=sm.series_id`, ` AND sm.age_rating IS NOT NULL`, (*database.Store).AgeRatings}
 )
 
 // komgaV1ParityRoutes mounts Komga v1 parity endpoints under /api/v1.
@@ -87,13 +65,6 @@ func (s *Server) writeNotFoundOrDB(w http.ResponseWriter, r *http.Request, err e
 		return
 	}
 	s.writeDBError(w, r, err)
-}
-
-func appendAnyStrings(dst []any, vals []string) []any {
-	for _, v := range vals {
-		dst = append(dst, v)
-	}
-	return dst
 }
 
 type komgaGroupCountDTO struct {
@@ -153,7 +124,20 @@ func (s *Server) komgaSeriesAlphaGroups(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, []komgaGroupCountDTO{})
 		return
 	}
-	counts, err := s.computeAlphabeticalGroups(r.Context(), f, f.Search == "" && f.Filter == nil && f.OneShot == nil && len(f.ReadStatuses)+len(f.Statuses)+len(f.Genres)+len(f.Tags)+len(f.Publishers)+len(f.Authors)+len(f.Languages) == 0)
+	counts, err := s.store.SeriesAlphabeticalGroups(r.Context(), database.SeriesQuery{
+		Search:        f.Search,
+		LibraryIDs:    f.LibraryIDs,
+		CollectionIDs: f.CollectionIDs,
+		ReadStatus:    f.ReadStatuses,
+		Statuses:      f.Statuses,
+		Genres:        f.Genres,
+		Tags:          f.Tags,
+		Publishers:    f.Publishers,
+		Authors:       f.Authors,
+		Languages:     f.Languages,
+		OneShot:       f.OneShot,
+		Filter:        f.Filter,
+	})
 	if err != nil {
 		s.writeDBError(w, r, err)
 		return
@@ -165,284 +149,6 @@ func (s *Server) komgaSeriesAlphaGroups(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	writeJSON(w, http.StatusOK, out)
-}
-
-func (s *Server) computeAlphabeticalGroups(ctx context.Context, f komgaSearchFilters, fast bool) (map[string]int, error) {
-	counts := make(map[string]int, 27)
-	if fast {
-		scope, err := s.buildParityScope(ctx, f.LibraryIDs, f.CollectionIDs, nil, nil)
-		if err != nil || scope.empty {
-			return counts, err
-		}
-		const ch = `lower(substr(trim(coalesce(nullif(trim(sm.title_sort),''), nullif(trim(sm.title),''), s.name)), 1, 1))`
-		grp := `CASE WHEN ` + ch + ` BETWEEN 'a' AND 'z' THEN ` + ch + ` ELSE '#' END`
-		rows, err := s.queryScopedSeriesStrings(ctx, scope, true, `SELECT (`+grp+`)||':'||count(*) FROM series s LEFT JOIN series_metadata sm ON sm.series_id=s.id`, "", `GROUP BY `+grp, 0)
-		for _, pair := range rows {
-			if k, v, ok := strings.Cut(pair, ":"); ok {
-				n, _ := strconv.Atoi(v)
-				counts[k] += n
-			}
-		}
-		return counts, err
-	}
-	for page := 0; ; page++ {
-		items, total, err := s.store.SeriesPage(ctx, database.SeriesQuery{Search: f.Search, LibraryIDs: f.LibraryIDs, CollectionIDs: f.CollectionIDs, ReadStatus: f.ReadStatuses, Statuses: f.Statuses, Genres: f.Genres, Tags: f.Tags, Publishers: f.Publishers, Authors: f.Authors, Languages: f.Languages, OneShot: f.OneShot, Filter: f.Filter, Page: page, Size: parityAlphaPageSize})
-		if err != nil || len(items) == 0 {
-			return counts, err
-		}
-		metaMap, err := s.store.SeriesMetadatas(ctx, items)
-		if err != nil {
-			return nil, err
-		}
-		for _, item := range items {
-			m := metaMap[item.ID]
-			counts[alphabeticalGroupKey(m.TitleSort, m.Title, item.Name)]++
-		}
-		if len(items) < parityAlphaPageSize || int64((page+1)*parityAlphaPageSize) >= total {
-			return counts, nil
-		}
-	}
-}
-
-func alphabeticalGroupKey(cands ...string) string {
-	for _, cand := range cands {
-		if s := strings.TrimSpace(cand); s != "" {
-			if b := s[0] | 0x20; b >= 'a' && b <= 'z' {
-				return string(b)
-			}
-			return "#"
-		}
-	}
-	return "#"
-}
-
-type parityRefScope struct {
-	libIDs, collectionIDs, seriesIDs, readListIDs []string
-	search, rawSearch, role, userID               string
-	showNSFW, empty                               bool
-}
-
-func (s *Server) resolveParityScope(ctx context.Context, r *http.Request, flags uint8) (parityRefScope, error) {
-	var ids [4][]string
-	for i, fn := range [4]func(context.Context, []string) ([]string, error){s.resolveOptionalLibraryIDs, s.store.ResolveCollectionIDs, s.store.ResolveSeriesIDs, s.store.ResolveReadListIDs} {
-		if raw, rf := listQuery(r, [4]string{"library_id", "collection_id", "series_id", "readlist_id"}[i]), [4]uint8{0, scopeCol, scopeSeries, scopeRL}[i]; (rf == 0 || flags&rf != 0) && len(raw) > 0 {
-			res, err := fn(ctx, raw)
-			if err != nil {
-				return parityRefScope{}, err
-			}
-			ids[i] = res
-		}
-	}
-	scope, err := s.buildParityScope(ctx, ids[0], ids[1], ids[2], ids[3])
-	scope.rawSearch, scope.role = strings.TrimSpace(r.URL.Query().Get("search")), strings.TrimSpace(r.URL.Query().Get("role"))
-	if flags&scopeSearch != 0 {
-		scope.search = scope.rawSearch
-	}
-	return scope, err
-}
-
-func (s *Server) buildParityScope(ctx context.Context, libs, cols, series, rls []string) (parityRefScope, error) {
-	visibleLibs, err := s.store.LibrariesBasic(ctx, true)
-	if err != nil || len(visibleLibs) == 0 {
-		return parityRefScope{empty: true}, err
-	}
-	vis, selected := make(map[string]struct{}, len(visibleLibs)), make([]string, len(visibleLibs))
-	for i, lib := range visibleLibs {
-		vis[lib.ID], selected[i] = struct{}{}, lib.ID
-	}
-	if len(libs) > 0 {
-		selected = slices.DeleteFunc(append([]string(nil), libs...), func(id string) bool { _, ok := vis[id]; return !ok })
-	}
-	return parityRefScope{libIDs: selected, collectionIDs: cols, seriesIDs: series, readListIDs: rls, showNSFW: s.store.ShowNSFW(ctx), userID: database.UserIDFromContext(ctx), empty: len(selected) == 0}, nil
-}
-
-func buildSeriesScopeWhere(scope parityRefScope, smJoined bool) (string, []any) {
-	clauses, args := []string{`s.library_id IN ` + database.Placeholders(len(scope.libIDs))}, appendAnyStrings(make([]any, 0, len(scope.libIDs)+8), scope.libIDs)
-	if !scope.showNSFW && smJoined {
-		clauses = append(clauses, `coalesce(sm.is_nsfw, 0)=0`)
-	} else if !scope.showNSFW {
-		clauses = append(clauses, `NOT EXISTS (SELECT 1 FROM series_metadata _nsfw WHERE _nsfw.series_id=s.id AND _nsfw.is_nsfw=1)`)
-	}
-	if len(scope.collectionIDs) > 0 {
-		clauses, args = append(clauses, `s.id IN (SELECT _cs.series_id FROM collection_series _cs JOIN collections _c ON _c.id=_cs.collection_id WHERE _c.user_id=? AND _cs.collection_id IN `+database.Placeholders(len(scope.collectionIDs))+`)`), appendAnyStrings(append(args, scope.userID), scope.collectionIDs)
-	}
-	if len(scope.seriesIDs) > 0 {
-		clauses, args = append(clauses, `s.id IN `+database.Placeholders(len(scope.seriesIDs))), appendAnyStrings(args, scope.seriesIDs)
-	}
-	if len(scope.readListIDs) > 0 {
-		clauses, args = append(clauses, `s.id IN (SELECT _b.series_id FROM readlist_books _rb JOIN readlists _rl ON _rl.id=_rb.readlist_id JOIN books _b ON _b.id=_rb.book_id WHERE _rl.user_id=? AND _rb.readlist_id IN `+database.Placeholders(len(scope.readListIDs))+`)`), appendAnyStrings(append(args, scope.userID), scope.readListIDs)
-	}
-	return strings.Join(clauses, " AND "), args
-}
-
-func (s *Server) queryScopedSeriesStrings(ctx context.Context, scope parityRefScope, smJoined bool, selectFrom, extraWhere, orderBy string, limit int, extraArgs ...any) ([]string, error) {
-	where, args := buildSeriesScopeWhere(scope, smJoined)
-	q, args := selectFrom+` WHERE `+where+extraWhere+` `+orderBy, append(args, extraArgs...)
-	if limit > 0 {
-		q, args = q+` LIMIT ?`, append(args, limit)
-	}
-	rows, err := s.store.DB().QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []string{}
-	for rows.Next() {
-		var v string
-		if err = rows.Scan(&v); err != nil {
-			return nil, err
-		}
-		out = append(out, v)
-	}
-	return out, rows.Err()
-}
-
-func asciiLower(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r >= 'A' && r <= 'Z' {
-			return r + ('a' - 'A')
-		}
-		return r
-	}, s)
-}
-
-func dedupSortStrings(items []string, search string) []string {
-	needle, out, seen := strings.ToLower(strings.TrimSpace(search)), make([]string, 0, len(items)), make(map[string]struct{}, len(items))
-	for _, raw := range items {
-		v := strings.TrimSpace(raw)
-		if v == "" || (needle != "" && !strings.Contains(strings.ToLower(v), needle)) {
-			continue
-		}
-		key := asciiLower(v)
-		if _, dup := seen[key]; !dup {
-			seen[key], out = struct{}{}, append(out, v)
-		}
-	}
-	slices.SortFunc(out, func(a, b string) int {
-		if c := strings.Compare(asciiLower(a), asciiLower(b)); c != 0 {
-			return c
-		}
-		return strings.Compare(a, b)
-	})
-	return out
-}
-
-func paginateSlice[T any](items []T, r *http.Request) pageResponse[T] {
-	page, size := max(0, intQuery(r, "page", 0)), database.ClampSeriesPageSize(intQuery(r, "size", 20))
-	if isUnpagedQuery(r) {
-		return makePage(items, 0, len(items), int64(len(items)), true)
-	}
-	start := min(min(page, math.MaxInt/size)*size, len(items))
-	return makePage(items[start:min(start+size, len(items))], page, size, int64(len(items)), false)
-}
-
-func (s *Server) fetchScopedStrings(w http.ResponseWriter, r *http.Request, flags uint8, fetch func(context.Context, parityRefScope) ([]string, error)) ([]string, bool) {
-	scope, err := s.resolveParityScope(r.Context(), r, flags)
-	if err != nil {
-		s.writeDBError(w, r, err)
-		return nil, false
-	}
-	if scope.empty {
-		return []string{}, true
-	}
-	raw, err := fetch(r.Context(), scope)
-	if err != nil {
-		s.writeDBError(w, r, err)
-		return nil, false
-	}
-	return dedupSortStrings(raw, scope.search), true
-}
-
-func (s *Server) parityStringsHandler(flags uint8, fetch func(context.Context, parityRefScope) ([]string, error)) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if items, ok := s.fetchScopedStrings(w, r, flags, fetch); ok {
-			if flags&scopePaged != 0 {
-				writeJSON(w, http.StatusOK, paginateSlice(items, r))
-			} else {
-				writeJSON(w, http.StatusOK, items)
-			}
-		}
-	}
-}
-
-func (s *Server) seriesSQLFetcher(spec paritySQLSpec) func(context.Context, parityRefScope) ([]string, error) {
-	return func(ctx context.Context, scope parityRefScope) ([]string, error) {
-		if spec.fast != nil && len(scope.collectionIDs)+len(scope.seriesIDs)+len(scope.readListIDs) == 0 {
-			return spec.fast(s.store, ctx, scope.libIDs)
-		}
-		return s.queryScopedSeriesStrings(ctx, scope, spec.smJoined, spec.selectFrom, spec.add, `ORDER BY 1 COLLATE NOCASE ASC`, parityRefLimit)
-	}
-}
-
-func (s *Server) querySeriesReleaseYears(ctx context.Context, scope parityRefScope) ([]string, error) {
-	const d = `coalesce(norm_release_date(sbm.release_date), norm_release_date(sm.release_date))`
-	raw, err := s.queryScopedSeriesStrings(ctx, scope, true, `SELECT DISTINCT substr(`+d+`, 1, 4) FROM series s LEFT JOIN series_books_metadata sbm ON sbm.series_id=s.id LEFT JOIN series_metadata sm ON sm.series_id=s.id`, ` AND `+d+` IS NOT NULL`, `ORDER BY 1 ASC`, 0)
-	return slices.DeleteFunc(raw, func(y string) bool { return len(y) != 4 }), err
-}
-
-func (s *Server) komgaTagsV2(w http.ResponseWriter, r *http.Request) {
-	inc := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("include")))
-	if inc != "" && inc != "SERIES" && inc != "BOOK" && inc != "BOTH" {
-		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "include must be SERIES, BOOK, or BOTH.")
-		return
-	}
-	s.parityStringsHandler(scopeCol|scopeSeries|scopeRL|scopePaged|scopeSearch, func(ctx context.Context, sc parityRefScope) ([]string, error) { return s.queryTagsV2(ctx, sc, inc) })(w, r)
-}
-
-func (s *Server) queryTagsV2(ctx context.Context, scope parityRefScope, inc string) ([]string, error) {
-	if len(scope.collectionIDs)+len(scope.seriesIDs)+len(scope.readListIDs) == 0 && inc != "SERIES" {
-		if inc == "BOOK" {
-			return s.store.BookTags(ctx, scope.libIDs, "", "")
-		}
-		return s.store.Tags(ctx, scope.libIDs)
-	}
-	var all []string
-	if inc != "BOOK" {
-		st, err := s.queryScopedSeriesStrings(ctx, scope, false, `SELECT DISTINCT st.tag FROM series_tags st JOIN series s ON s.id=st.series_id`, ` AND st.tag<>''`, `ORDER BY 1 COLLATE NOCASE ASC`, parityRefLimit)
-		if err != nil {
-			return nil, err
-		}
-		all = append(all, st...)
-	}
-	if inc == "SERIES" {
-		return all, nil
-	}
-	if len(scope.readListIDs) == 0 {
-		bt, err := s.queryScopedSeriesStrings(ctx, scope, false, `SELECT DISTINCT sbt.tag FROM series_book_tags sbt JOIN series s ON s.id=sbt.series_id`, ` AND sbt.tag<>''`, `ORDER BY 1 COLLATE NOCASE ASC`, parityRefLimit)
-		return append(all, bt...), err
-	}
-	bt, err := s.queryScopedSeriesStrings(ctx, scope, false, `SELECT DISTINCT trim(j.value) FROM readlist_books rb JOIN readlists rl ON rl.id=rb.readlist_id JOIN books b ON b.id=rb.book_id JOIN series s ON s.id=b.series_id JOIN book_metadata bm ON bm.book_id=b.id, json_each(CASE WHEN json_valid(bm.tags_json) THEN bm.tags_json ELSE '[]' END) j`, ` AND rl.user_id=? AND rb.readlist_id IN `+database.Placeholders(len(scope.readListIDs))+` AND bm.tags_json<>'' AND bm.tags_json<>'[]' AND trim(j.value)<>''`, `ORDER BY 1 COLLATE NOCASE ASC`, parityRefLimit, appendAnyStrings([]any{scope.userID}, scope.readListIDs)...)
-	return append(all, bt...), err
-}
-
-func (s *Server) komgaAgeRatingsV2(w http.ResponseWriter, r *http.Request) {
-	if raw, ok := s.fetchScopedStrings(w, r, scopeCol|scopePaged, s.seriesSQLFetcher(specAgeRatings)); ok {
-		out := make([]int, 0, len(raw))
-		for _, item := range raw {
-			if n, err := strconv.Atoi(item); err == nil {
-				out = append(out, n)
-			}
-		}
-		slices.Sort(out)
-		writeJSON(w, http.StatusOK, paginateSlice(out, r))
-	}
-}
-
-func (s *Server) queryAuthorNamesV2(ctx context.Context, scope parityRefScope) ([]string, error) {
-	if len(scope.seriesIDs) > 0 {
-		roleClause, extra := "", []any(nil)
-		if scope.role != "" {
-			roleClause, extra = ` AND sa.role=? COLLATE NOCASE`, []any{strings.ToLower(scope.role)}
-		}
-		raw, err := s.queryScopedSeriesStrings(ctx, scope, false, `SELECT DISTINCT sa.name FROM series_authors sa JOIN series s ON s.id=sa.series_id`, ` AND sa.name<>''`+roleClause, `ORDER BY 1 COLLATE NOCASE ASC`, parityRefLimit, extra...)
-		return dedupSortStrings(raw, scope.rawSearch), err
-	}
-	authors, _, err := s.store.AuthorsPage(ctx, database.AuthorQuery{LibraryIDs: scope.libIDs, CollectionIDs: scope.collectionIDs, ReadListIDs: scope.readListIDs, Search: scope.rawSearch, Role: scope.role, Unpaged: true})
-	names := make([]string, len(authors))
-	for i, a := range authors {
-		names[i] = a.Name
-	}
-	return names, err
 }
 
 func (s *Server) loadReadListProgressState(ctx context.Context, rawID string) ([]database.Book, map[string]database.BookReadProgress, error) {
@@ -631,37 +337,67 @@ func (s *Server) putKomgaBookProgression(w http.ResponseWriter, r *http.Request)
 		}
 		return
 	}
-	page, completed, err := resolveR2ProgressionTarget(req, book.PageCount)
+	page, completed, modTime, err := resolveR2ProgressionTarget(req, book.PageCount)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_PROGRESS", err.Error())
 		return
 	}
-	s.applyKomgaBookReadProgress(ctx, w, r, book.ID, completed, &page)
+	if !modTime.IsZero() {
+		ctx = database.WithBookProgressClientUpdatedAt(ctx, modTime)
+	}
+	res, err := s.store.UpdateBookReadProgressWithResult(ctx, book, completed, &page)
+	if errors.Is(err, database.ErrStaleBookProgressWrite) {
+		w.Header().Set("X-FK115-Progress-Stale", "1")
+		writeError(w, http.StatusConflict, "PROGRESS_CONFLICT", "A newer progression already exists for this book.")
+		return
+	}
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	userID := database.UserIDFromContext(ctx)
+	s.sse.PublishForUser(userID, "ReadProgressChanged", map[string]any{
+		"bookId": book.PublicID(),
+		"userId": userID,
+	})
+	if s.bangumi != nil && res.Completed {
+		s.notifyBangumiTracker(ctx, book.SeriesID)
+	}
+	if s.kobo != nil && res.NewlyCompleted {
+		s.triggerKoboAutoPreconvertForUser(userID)
+	}
+	if !res.UpdatedAt.IsZero() {
+		w.Header().Set("X-FK115-Progress-Updated-At", res.UpdatedAt.UTC().Format(time.RFC3339Nano))
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
-func resolveR2ProgressionTarget(req r2ProgressionPayload, pageCount int) (int, *bool, error) {
+func resolveR2ProgressionTarget(req r2ProgressionPayload, pageCount int) (int, *bool, time.Time, error) {
 	if req.Locator == nil {
-		return 0, nil, errors.New("locator is required")
+		return 0, nil, time.Time{}, errors.New("locator is required")
 	}
+	var modTime time.Time
 	if mod := strings.TrimSpace(req.Modified); mod != "" {
-		if _, err := time.Parse(time.RFC3339Nano, mod); err != nil {
-			return 0, nil, errors.New("modified must be a valid RFC3339 timestamp")
+		parsed, err := time.Parse(time.RFC3339Nano, mod)
+		if err != nil {
+			return 0, nil, time.Time{}, errors.New("modified must be a valid RFC3339 timestamp")
 		}
+		modTime = parsed.UTC()
 	}
 	if page, completed, matched, err := resolveR2Location(req.Locator.Locations, pageCount); matched || err != nil {
-		return page, completed, err
+		return page, completed, modTime, err
 	}
 	href, _, _ := strings.Cut(strings.TrimSpace(req.Locator.Href), "?")
 	href, _, _ = strings.Cut(href, "#")
 	if idx := strings.LastIndex(href, "/pages/"); idx >= 0 {
 		if n, err := strconv.Atoi(href[idx+len("/pages/"):]); err == nil && n >= 1 {
 			if pageCount > 0 && n > pageCount {
-				return 0, nil, errors.New("locator.href page exceeds book page count")
+				return 0, nil, time.Time{}, errors.New("locator.href page exceeds book page count")
 			}
-			return n, nil, nil
+			return n, nil, modTime, nil
 		}
 	}
-	return 0, nil, errors.New("locator.locations.position or progression is required")
+	return 0, nil, time.Time{}, errors.New("locator.locations.position or progression is required")
 }
 
 func resolveR2Location(loc *r2LocationPayload, pageCount int) (int, *bool, bool, error) {

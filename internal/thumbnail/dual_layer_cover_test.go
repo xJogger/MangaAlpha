@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -887,5 +888,155 @@ func TestDerivedPersistSkipsStaleGenerationAndCleansResurrectedFile(t *testing.T
 	}
 	if st := svc.DerivedStats(); st.Files != 0 || st.Bytes != 0 {
 		t.Fatalf("DerivedStats polluted by stale generation write: %+v", st)
+	}
+}
+
+func TestDirHasFlatCoversStreamingBatches(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	// Seed >100 non-image / hidden entries to exercise multiple ReadDir(64) chunks.
+	for i := range 90 {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("note_%03d.txt", i)), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".hidden.jpg"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "originals"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if dirHasFlatCoverImages(dir) {
+		t.Fatal("dirHasFlatCoverImages returned true with no flat cover images")
+	}
+	if dirHasLegacyFlatBangumiCovers(dir) {
+		t.Fatal("dirHasLegacyFlatBangumiCovers returned true with no bgm_<id>.jpg")
+	}
+
+	// Add a flat series cover image -> dirHasFlatCoverImages returns true, bangumi check remains false.
+	if err := os.WriteFile(filepath.Join(dir, "series_001.jpg"), []byte("img"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !dirHasFlatCoverImages(dir) {
+		t.Fatal("dirHasFlatCoverImages returned false after adding flat jpg")
+	}
+	if dirHasLegacyFlatBangumiCovers(dir) {
+		t.Fatal("dirHasLegacyFlatBangumiCovers matched non-bangumi jpg")
+	}
+
+	// Add a legacy bgm_123.jpg -> dirHasLegacyFlatBangumiCovers returns true.
+	if err := os.WriteFile(filepath.Join(dir, "bgm_123.jpg"), []byte("img"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !dirHasLegacyFlatBangumiCovers(dir) {
+		t.Fatal("dirHasLegacyFlatBangumiCovers returned false after adding bgm_123.jpg")
+	}
+}
+
+func TestHasCachedBangumiCoverAlignsWithPresetAndEpoch(t *testing.T) {
+	ctx := t.Context()
+	store, first, _ := thumbnailTestStore(t)
+	dataDir := t.TempDir()
+	svc, err := NewWithDataDir(store, filepath.Join(dataDir, "thumbnails", "series"), dataDir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	const subjectID int64 = 55123
+	commonImg := makeSolidJPEG(t, 420, 560, 82, color.RGBA{R: 40, G: 80, B: 180, A: 255})
+	largeImg := makeSolidJPEG(t, 900, 1200, 90, color.RGBA{R: 20, G: 180, B: 80, A: 255})
+
+	// Bind book to subjectID via book_metadata.
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO book_metadata(book_id, bgm_subject_id, bgm_cover_url, bgm_is_nsfw, match_origin, updated_at)
+VALUES(?, ?, 'https://bgm.example/c.jpg', 0, 'manual', '2026-06-01T00:00:00Z')`, first.ID, subjectID); err != nil {
+		t.Fatal(err)
+	}
+	meta := database.BookMetadata{BookID: first.ID, BgmSubjectID: subjectID, BgmCoverURL: "https://bgm.example/c.jpg"}
+
+	// Seed legacy flat bgm_<id>.jpg + .public AND common master + .public (NO large master yet).
+	legacyPath := filepath.Join(svc.bgmDir, fmt.Sprintf("bgm_%d.jpg", subjectID))
+	commonPath := svc.bgmMasterFilePath(subjectID, database.BangumiCoverTierCommon, ".jpg")
+	if err := os.WriteFile(legacyPath, commonImg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyPath+".public", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(commonPath, commonImg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(commonPath+".public", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Legacy hd (epoch=0) and compact (epoch=1) accept common/legacy cache.
+	svc.ApplyCoverPreset(database.CoverSizePresetHD, 0)
+	if !svc.hasCachedBangumiCover(subjectID, true) {
+		t.Fatal("hd epoch=0 must treat common/legacy cache as cached")
+	}
+	svc.ApplyCoverPreset(database.CoverSizePresetCompact, 1)
+	if !svc.hasCachedBangumiCover(subjectID, true) {
+		t.Fatal("compact epoch=1 must treat common master as cached")
+	}
+
+	// 2. hd (epoch=1) and uhd (epoch=2) require large master -> common/legacy MUST NOT count as cached.
+	svc.ApplyCoverPreset(database.CoverSizePresetUHD, 2)
+	if svc.hasCachedBangumiCover(subjectID, true) {
+		t.Fatal("uhd epoch=2 must not treat common/legacy as cached")
+	}
+	svc.ApplyCoverPreset(database.CoverSizePresetHD, 1)
+	if svc.hasCachedBangumiCover(subjectID, true) {
+		t.Fatal("hd epoch=1 must not treat common/legacy as cached")
+	}
+
+	// ResolveEffectiveBookCover (cacheOnly) must NOT report "bangumi" when only common/legacy exists at hd epoch=1.
+	adminCtx := database.WithUserScope(ctx, database.UserScope{
+		UserID: database.PrimaryAdminUserID, IsAdmin: true, AllLibraries: true, AllowNSFW: true, ShowNSFW: true,
+	})
+	effBefore, err := svc.ResolveEffectiveBookCover(adminCtx, first.ID, nil)
+	if err != nil {
+		t.Fatalf("ResolveEffectiveBookCover(before large): %v", err)
+	}
+	if effBefore.Source == "bangumi" {
+		t.Fatalf("ResolveEffectiveBookCover reported bangumi before large master existed: %+v", effBefore)
+	}
+
+	// CacheBookBangumiCover must fetch large master and report generated=true.
+	var fetchCalls atomic.Int32
+	fetcher := func(fctx context.Context, _ string, _ int64) ([]byte, error) {
+		fetchCalls.Add(1)
+		if got := database.BangumiCoverTierFromContext(fctx); got != database.BangumiCoverTierLarge {
+			t.Errorf("expected large tier fetch, got %q", got)
+		}
+		return largeImg, nil
+	}
+	svc.SetBangumiCoverFetcher(fetcher)
+	svc.SetPublicBangumiCoverFetcher(fetcher)
+
+	data1, generated1, err := svc.CacheBookBangumiCover(adminCtx, first.ID, meta, nil, false)
+	if err != nil || len(data1.Bytes) == 0 || !generated1 {
+		t.Fatalf("CacheBookBangumiCover(first hd epoch=1) = (len=%d, generated=%v, err=%v), want generated=true", len(data1.Bytes), generated1, err)
+	}
+	if fetchCalls.Load() != 1 {
+		t.Fatalf("fetchCalls = %d, want 1", fetchCalls.Load())
+	}
+
+	// Now large master is cached: hasCachedBangumiCover=true, ResolveEffectiveBookCover="bangumi",
+	// and second CacheBookBangumiCover reports generated=false with zero network calls.
+	if !svc.hasCachedBangumiCover(subjectID, true) {
+		t.Fatal("hd epoch=1 must report cached after large master is installed")
+	}
+	effAfter, err := svc.ResolveEffectiveBookCover(adminCtx, first.ID, nil)
+	if err != nil || effAfter.Source != "bangumi" {
+		t.Fatalf("ResolveEffectiveBookCover(after large) = (%+v, %v), want source=bangumi", effAfter, err)
+	}
+	data2, generated2, err := svc.CacheBookBangumiCover(adminCtx, first.ID, meta, nil, false)
+	if err != nil || len(data2.Bytes) == 0 || generated2 {
+		t.Fatalf("CacheBookBangumiCover(second hd epoch=1) = (len=%d, generated=%v, err=%v), want generated=false", len(data2.Bytes), generated2, err)
+	}
+	if fetchCalls.Load() != 1 {
+		t.Fatalf("second CacheBookBangumiCover made extra fetch: %d", fetchCalls.Load())
 	}
 }

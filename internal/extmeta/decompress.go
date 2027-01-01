@@ -1,3 +1,7 @@
+// Bounded streaming download, decompression, and upload extraction over netguard's
+// SSRF-safe HTTP client and idle-timeout reader without buffering archives in memory.
+// INVARIANT(§5.15)
+
 package extmeta
 
 import (
@@ -618,6 +622,8 @@ func downloadAndDecompressToFileWithLimit(
 		}
 		writtenBytes, err = streamBoundedCopy(ctx, outTmp, outHasher, dec, maxOutputBytes, tracker, onProgress)
 		dec.Close()
+	case "tar.zst":
+		writtenBytes, err = extractSQLiteFromTarZstdStream(ctx, outTmp, outHasher, tracker, maxOutputBytes, onProgress)
 	case "zip":
 		writtenBytes, err = extractFirstSQLiteFromZipStream(ctx, destDir, outTmp, outHasher, tracker, maxOutputBytes, onProgress)
 	default:
@@ -656,6 +662,10 @@ func resolveCompressionFormat(compression, downloadURL string) (string, error) {
 	c := strings.ToLower(strings.TrimSpace(compression))
 	if c == "" || c == "auto" {
 		if u, err := url.Parse(strings.TrimSpace(downloadURL)); err == nil {
+			lowerPath := strings.ToLower(u.Path)
+			if strings.HasSuffix(lowerPath, ".tar.zst") || strings.HasSuffix(lowerPath, ".tar.zstd") {
+				return "tar.zst", nil
+			}
 			ext := strings.ToLower(path.Ext(u.Path))
 			switch ext {
 			case ".zst", ".zstd":
@@ -671,6 +681,8 @@ func resolveCompressionFormat(compression, downloadURL string) (string, error) {
 		return "none", nil
 	}
 	switch c {
+	case "tar.zst", "tar_zst", "tar.zstd":
+		return "tar.zst", nil
 	case "zst", "zstd":
 		return "zstd", nil
 	case "gz", "gzip":

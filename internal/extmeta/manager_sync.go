@@ -265,6 +265,9 @@ func (m *Manager) ImportConfiguredSQLite(ctx context.Context, sourceID, filename
 	if err != nil {
 		return database.MetadataSource{}, err
 	}
+	if isMirrorDisallowedSchema(resolvedSchema) && m.sourceUsesBlockedMirror(ctx, src) {
+		return database.MetadataSource{}, ErrInvalidConfig
+	}
 	if cfg.ImportCovers == nil && (create || src.ImportCoversAuto) {
 		src.ImportCovers = resolvedSchema == SchemaKomgaSQLiteV1 || resolvedSchema == SchemaMangaBakaV2
 	}
@@ -278,8 +281,10 @@ func (m *Manager) ImportConfiguredSQLite(ctx context.Context, sourceID, filename
 		return database.MetadataSource{}, err
 	}
 
+	prevSchema := src.SchemaType
 	src.LocalPath = ""
 	src.SchemaType = resolvedSchema
+	src.TitleMode = normalizeResolvedSourceTitleMode(prevSchema, resolvedSchema, src.TitleMode)
 	src.SidecarPath = m.indexPath(src.ID)
 	src.Ready, src.EntryCount = true, indexed
 	src.FileSize, src.LocalSHA256 = dlRes.DecompressedBytes, dlRes.SHA256
@@ -703,7 +708,7 @@ func (m *Manager) syncOfflineSQLiteSource(
 	state *database.MetadataSourceSyncState,
 	files map[string]string,
 ) (bool, error) {
-	skipped, upstream, err := m.prepareOfflineSQLiteUpstream(ctx, client, *src, force, runID, staging, state, files)
+	skipped, upstream, downloadedURL, err := m.prepareOfflineSQLiteUpstream(ctx, client, *src, force, runID, staging, state, files)
 	if err != nil || skipped {
 		return skipped, err
 	}
@@ -711,14 +716,19 @@ func (m *Manager) syncOfflineSQLiteSource(
 	if err != nil {
 		return false, err
 	}
+	if isMirrorDisallowedSchema(resolvedSchema) && m.sourceUsesBlockedMirror(ctx, *src, downloadedURL) {
+		return false, ErrInvalidConfig
+	}
 	if src.ImportCoversAuto {
 		src.ImportCovers = resolvedSchema == SchemaKomgaSQLiteV1 || resolvedSchema == SchemaMangaBakaV2
 		src.ImportCoversAuto = false
 	}
+	prevSchema := src.SchemaType
 	if src.SchemaType == "" || strings.EqualFold(src.SchemaType, "auto") ||
 		(src.SchemaType == SchemaMangaAlphaMetaV1 && resolvedSchema == SchemaMangaAlphaMetaV2) {
 		src.SchemaType = resolvedSchema
 	}
+	src.TitleMode = normalizeResolvedSourceTitleMode(prevSchema, resolvedSchema, src.TitleMode)
 	var indexed int64
 	index := filepath.Join(staging, "index.db")
 	m.setSyncPhase(runID, "indexing")
@@ -746,16 +756,16 @@ func (m *Manager) prepareOfflineSQLiteUpstream(
 	staging string,
 	state *database.MetadataSourceSyncState,
 	files map[string]string,
-) (bool, string, error) {
+) (bool, string, string, error) {
 	if src.LocalPath != "" && filepath.Clean(src.LocalPath) != m.sqlitePath(src.ID) {
 		upstream := m.upstreamPath(src)
 		info, err := checkedLocalFile(upstream)
 		if err != nil {
-			return false, "", err
+			return false, "", "", err
 		}
 		size := info.Size()
 		state.FileSize = &size
-		return false, upstream, nil
+		return false, upstream, "", nil
 	}
 	if src.SchemaType == SchemaMangaBakaV2 && src.ManifestURL != "" {
 		return m.downloadMangaBakaUpstream(ctx, client, src, force, runID, staging, state, files)
@@ -764,11 +774,11 @@ func (m *Manager) prepareOfflineSQLiteUpstream(
 		upstream := m.sqlitePath(src.ID)
 		info, err := os.Stat(upstream)
 		if err != nil || !info.Mode().IsRegular() {
-			return false, "", ErrInvalidConfig
+			return false, "", "", ErrInvalidConfig
 		}
 		size := info.Size()
 		state.FileSize = &size
-		return false, upstream, nil
+		return false, upstream, "", nil
 	}
 	return m.downloadRemoteSQLiteUpstream(ctx, client, src, force, runID, staging, state, files)
 }
@@ -782,21 +792,21 @@ func (m *Manager) downloadMangaBakaUpstream(
 	staging string,
 	state *database.MetadataSourceSyncState,
 	files map[string]string,
-) (bool, string, error) {
+) (bool, string, string, error) {
 	snap, err := FetchMangaBakaSnapshot(ctx, client, src.ManifestURL)
 	if err != nil {
-		return false, "", err
+		return false, "", "", err
 	}
 	if !force && src.Ready && snap.SHA256 != "" && strings.EqualFold(strings.TrimSpace(src.RemoteETag), "sha256:"+snap.SHA256) {
-		return true, "", nil
+		return true, "", snap.DownloadURL, nil
 	}
 	if err := netguard.CheckDownload(ctx); err != nil {
-		return true, "", err
+		return true, "", snap.DownloadURL, err
 	}
 	upstream := filepath.Join(staging, "upstream.sqlite")
 	out, err := DownloadAndExtractMangaBakaSQLite(ctx, client, snap, upstream, mangaBakaMaxDecompressedBytes, m.downloadProgressCallback(runID))
 	if err != nil {
-		return false, "", &SyncPhaseError{Phase: SyncPhaseDownload, Err: err}
+		return false, "", snap.DownloadURL, &SyncPhaseError{Phase: SyncPhaseDownload, Err: err}
 	}
 	etag := out.ETag
 	if snap.SHA256 != "" {
@@ -809,7 +819,7 @@ func (m *Manager) downloadMangaBakaUpstream(
 	state.RemoteETag, state.RemoteLastMod, state.RemoteUpdatedAt = &etag, &out.LastModified, &snap.UpdatedAt
 	state.LocalSHA256, state.FileSize = &out.SHA256, &size
 	files[m.sqlitePath(src.ID)] = upstream
-	return false, upstream, nil
+	return false, upstream, snap.DownloadURL, nil
 }
 
 func (m *Manager) downloadRemoteSQLiteUpstream(
@@ -821,15 +831,15 @@ func (m *Manager) downloadRemoteSQLiteUpstream(
 	staging string,
 	state *database.MetadataSourceSyncState,
 	files map[string]string,
-) (bool, string, error) {
+) (bool, string, string, error) {
 	upstream := filepath.Join(staging, "upstream.sqlite")
 	meta := m.repoSourceMetaFor(ctx, src)
 	skipped, out, info, err := m.syncOfflineSQLiteWithMirror(ctx, client, src, meta, force, upstream, m.downloadProgressCallback(runID))
 	if err != nil {
-		return skipped, "", err
+		return skipped, "", info.DownloadURL, err
 	}
 	if skipped {
-		return true, "", nil
+		return true, "", info.DownloadURL, nil
 	}
 	etag, lastMod := firstNonEmpty(out.ETag, info.ETag), firstNonEmpty(out.LastModified, info.LastMod)
 	size := info.Size
@@ -839,7 +849,7 @@ func (m *Manager) downloadRemoteSQLiteUpstream(
 	state.RemoteETag, state.RemoteLastMod, state.RemoteUpdatedAt = &etag, &lastMod, &info.UpdatedAt
 	state.LocalSHA256, state.FileSize = &out.SHA256, &size
 	files[m.sqlitePath(src.ID)] = upstream
-	return false, upstream, nil
+	return false, upstream, info.DownloadURL, nil
 }
 
 func (m *Manager) downloadProgressCallback(runID string) DownloadProgressFunc {

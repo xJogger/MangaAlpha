@@ -786,7 +786,11 @@ func TestAdminV34EffectiveBookCoverUsesExistingCaches(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertDetail("book", "归档首页（已缓存）")
-	bgm := filepath.Join(f.dir, "bangumi", "bgm_42.jpg")
+	bgmDir := filepath.Join(f.dir, "bangumi", "originals")
+	if err := os.MkdirAll(bgmDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bgm := filepath.Join(bgmDir, "bgm_42.large.jpg")
 	if err := os.WriteFile(bgm, imageBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}

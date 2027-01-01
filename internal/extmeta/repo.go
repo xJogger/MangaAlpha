@@ -253,7 +253,7 @@ func normalizeAndValidateRepoSource(idx int, src *RepoSource, seenIDs map[string
 }
 
 func validateRepoSourceURLs(src *RepoSource) error {
-	isMangaBaka := strings.EqualFold(src.Schema, SchemaMangaBakaV2)
+	mirrorDisallowed := isMirrorDisallowedSchema(src.Schema)
 	for field, rawURL := range map[string]string{
 		"manifestUrl":       src.ManifestURL,
 		"downloadUrl":       src.DownloadURL,
@@ -272,8 +272,8 @@ func validateRepoSourceURLs(src *RepoSource) error {
 		if u, err := validateHTTPURL(rawURL); err != nil || u.User != nil {
 			return fmt.Errorf("source %q invalid %s: %w", src.ID, field, ErrInvalidURL)
 		}
-		if isMangaBaka && isBlockedMangaBakaMirrorURL(rawURL) {
-			return fmt.Errorf("source %q must not use dl.malpha.cc mirror for %s", src.ID, SchemaMangaBakaV2)
+		if mirrorDisallowed && isBlockedMetadataMirrorURL(rawURL) {
+			return fmt.Errorf("source %q must not use dl.malpha.cc mirror for %s", src.ID, src.Schema)
 		}
 	}
 	return nil

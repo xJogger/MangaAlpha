@@ -184,8 +184,42 @@ func fetchMirrorManifestInfo(ctx context.Context, client *http.Client, mirrorMan
 	return info, comp, nil
 }
 
+func isBlockedMetadataMirrorURL(rawURL string) bool {
+	return isBlockedMangaBakaMirrorURL(rawURL)
+}
+
+func isMirrorDisallowedSchema(schemaType string) bool {
+	switch strings.ToLower(strings.TrimSpace(schemaType)) {
+	case SchemaMangaBakaV2, SchemaGalleryV1:
+		return true
+	default:
+		return false
+	}
+}
+
+func hasBlockedMetadataMirrorURL(urls ...string) bool {
+	for _, raw := range urls {
+		if strings.TrimSpace(raw) != "" && isBlockedMetadataMirrorURL(raw) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) sourceUsesBlockedMirror(ctx context.Context, src database.MetadataSource, extraURLs ...string) bool {
+	if hasBlockedMetadataMirrorURL(src.DownloadURL, src.ManifestURL, src.ReleaseAPIURL, src.OnlineAPIURL) {
+		return true
+	}
+	if hasBlockedMetadataMirrorURL(extraURLs...) {
+		return true
+	}
+	meta := m.repoSourceMetaFor(ctx, src)
+	return hasBlockedMetadataMirrorURL(meta.MirrorManifestURL, meta.MirrorDownloadURL)
+}
+
 func shouldAbortMirrorFallback(parentCtx context.Context, err error) bool {
 	return parentCtx.Err() != nil ||
+		errors.Is(err, ErrInvalidConfig) ||
 		errors.Is(err, netguard.ErrCellularConfirmRequired) ||
 		errors.Is(err, ErrSSRFBlocked)
 }
@@ -207,6 +241,25 @@ func (m *Manager) recordMirrorFallback(sourceID string, err error) {
 	})
 }
 
+func validateMirrorPolicyForSync(src database.MetadataSource, mirrorManifestURL, mirrorDownloadURL string) error {
+	if !isMirrorDisallowedSchema(src.SchemaType) {
+		return nil
+	}
+	if hasBlockedMetadataMirrorURL(
+		src.DownloadURL, src.ManifestURL, src.ReleaseAPIURL, src.OnlineAPIURL,
+		mirrorManifestURL, mirrorDownloadURL,
+	) {
+		return ErrInvalidConfig
+	}
+	// MangaBaka (CC BY-NC-SA) must not use any third-party mirror configuration,
+	// while explicit direct official DownloadURL (non-dl.malpha.cc, no mirror) is allowed.
+	if strings.EqualFold(strings.TrimSpace(src.SchemaType), SchemaMangaBakaV2) &&
+		(mirrorManifestURL != "" || mirrorDownloadURL != "") {
+		return ErrInvalidConfig
+	}
+	return nil
+}
+
 func (m *Manager) syncOfflineSQLiteWithMirror(
 	ctx context.Context,
 	client *http.Client,
@@ -216,13 +269,11 @@ func (m *Manager) syncOfflineSQLiteWithMirror(
 	stagingPath string,
 	onProgress DownloadProgressFunc,
 ) (skipped bool, out DownloadResult, info RemoteUpdateInfo, err error) {
-	// Hard-exclude MangaBaka from any mirror path.
-	if strings.EqualFold(strings.TrimSpace(src.SchemaType), SchemaMangaBakaV2) {
-		return false, DownloadResult{}, RemoteUpdateInfo{}, ErrInvalidConfig
-	}
-
 	mirrorManifestURL := strings.TrimSpace(meta.MirrorManifestURL)
 	mirrorDownloadURL := strings.TrimSpace(meta.MirrorDownloadURL)
+	if err := validateMirrorPolicyForSync(src, mirrorManifestURL, mirrorDownloadURL); err != nil {
+		return false, DownloadResult{}, RemoteUpdateInfo{}, err
+	}
 
 	// Path 1: Mirror manifest (latest.json with required SHA-256) -> seamless upstream fallback.
 	if mirrorManifestURL != "" {
@@ -239,6 +290,9 @@ func (m *Manager) syncOfflineSQLiteWithMirror(
 		src.RemoteETag, src.RemoteLastMod, src.FileSize, src.RemoteUpdatedAt)
 	if err != nil {
 		return false, DownloadResult{}, RemoteUpdateInfo{}, err
+	}
+	if isMirrorDisallowedSchema(src.SchemaType) && isBlockedMetadataMirrorURL(info.DownloadURL) {
+		return false, DownloadResult{}, info, ErrInvalidConfig
 	}
 	if !force && src.Ready && !info.HasUpdate {
 		return true, DownloadResult{}, info, nil
@@ -288,6 +342,9 @@ func (m *Manager) tryMirrorManifestSync(
 ) (handled bool, skipped bool, out DownloadResult, info RemoteUpdateInfo, err error) {
 	mirrorInfo, mirrorComp, mErr := fetchMirrorManifestInfo(ctx, client, mirrorManifestURL, src.Compression)
 	if mErr == nil {
+		if isMirrorDisallowedSchema(src.SchemaType) && isBlockedMetadataMirrorURL(mirrorInfo.DownloadURL) {
+			return true, false, DownloadResult{}, RemoteUpdateInfo{}, ErrInvalidConfig
+		}
 		expectedSHA := strings.TrimPrefix(strings.ToLower(mirrorInfo.Digest), "sha256:")
 		if !force && isMirrorManifestUpToDate(src, mirrorInfo, expectedSHA) {
 			return true, true, DownloadResult{}, mirrorInfo, nil

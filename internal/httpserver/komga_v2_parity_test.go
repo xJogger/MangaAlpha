@@ -3,10 +3,12 @@ package httpserver
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
@@ -797,6 +799,170 @@ func TestKomgaParityBookR2Progression(t *testing.T) {
 		}
 		if w := fx.do(t, http.MethodPut, "/api/v1/books/"+bookID+"/progression", "reader1", "ReaderPass123!", map[string]any{"locator": map[string]any{"locations": map[string]any{"position": 1}}}); w.Code != http.StatusNotFound {
 			t.Fatalf("reader1 PUT %s progression want 404, got %d", bookID, w.Code)
+		}
+	}
+
+	// 8. Stale modified timestamp must return 409 Conflict and preserve newer progress;
+	//    newer modified timestamp succeeds with 204 and advances position.
+	if w := fx.do(t, http.MethodPut, "/api/v1/books/b-alpha-2/progression", "admin", "AdminPass123!", map[string]any{
+		"modified": time.Now().UTC().Format(time.RFC3339Nano),
+		"locator":  map[string]any{"locations": map[string]any{"position": 8}},
+	}); w.Code != http.StatusNoContent {
+		t.Fatalf("initial b-alpha-2 PUT progression want 204, got %d body=%s", w.Code, w.Body.String())
+	}
+	staleMod := time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339)
+	wStale := fx.do(t, http.MethodPut, "/api/v1/books/b-alpha-2/progression", "admin", "AdminPass123!", map[string]any{
+		"modified": staleMod,
+		"locator":  map[string]any{"locations": map[string]any{"position": 2}},
+	})
+	if wStale.Code != http.StatusConflict {
+		t.Fatalf("stale modified PUT progression want 409 Conflict, got %d body=%s", wStale.Code, wStale.Body.String())
+	}
+	if wStale.Header().Get("X-FK115-Progress-Stale") != "1" {
+		t.Fatalf("stale 409 missing X-FK115-Progress-Stale=1 header")
+	}
+	wCheck := fx.do(t, http.MethodGet, "/api/v1/books/b-alpha-2/progression", "admin", "AdminPass123!", nil)
+	if err := json.Unmarshal(wCheck.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Locator.Locations.Position != 8 {
+		t.Fatalf("stale PUT overwrote position to %d, want 8", got.Locator.Locations.Position)
+	}
+	newerMod := time.Now().UTC().Add(30 * time.Second).Format(time.RFC3339)
+	if w := fx.do(t, http.MethodPut, "/api/v1/books/b-alpha-2/progression", "admin", "AdminPass123!", map[string]any{
+		"modified": newerMod,
+		"locator":  map[string]any{"locations": map[string]any{"position": 9}},
+	}); w.Code != http.StatusNoContent {
+		t.Fatalf("newer modified PUT progression want 204, got %d body=%s", w.Code, w.Body.String())
+	}
+	wCheck2 := fx.do(t, http.MethodGet, "/api/v1/books/b-alpha-2/progression", "admin", "AdminPass123!", nil)
+	if err := json.Unmarshal(wCheck2.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Locator.Locations.Position != 9 {
+		t.Fatalf("newer PUT did not update position: got %d, want 9", got.Locator.Locations.Position)
+	}
+}
+
+func TestKomgaParityV2SearchPushdownPast5000AndJsonEachMultiID(t *testing.T) {
+	t.Parallel()
+	fx := setupKomgaParityFixture(t)
+	ctx := t.Context()
+
+	// Seed 5,020 distinct genres on s-alpha so tail entries sort past parityRefLimit (5000).
+	tx, err := fx.store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO series_genres(series_id, genre) VALUES('s-alpha', ?)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 5020 {
+		if _, err := stmt.ExecContext(ctx, fmt.Sprintf("gen_%05d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tail := range []string{"zzz_tail_5021", "zzz_50%_literal"} {
+		if _, err := stmt.ExecContext(ctx, tail); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := stmt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Search must push LIKE down to SQL BEFORE LIMIT 5000, finding entries past index 5000.
+	gotTail, _ := decodePageStrings(t, fx.do(t, http.MethodGet, "/api/v2/genres?search=ZZZ_TAIL_5021&unpaged=true", "reader1", "ReaderPass123!", nil))
+	if !slices.Equal(gotTail, []string{"zzz_tail_5021"}) {
+		t.Fatalf("v2 genres tail search past 5000 got %v, want [zzz_tail_5021]", gotTail)
+	}
+	// LIKE wildcard characters (%) must be escaped literally.
+	gotEscaped, _ := decodePageStrings(t, fx.do(t, http.MethodGet, "/api/v2/genres?search="+url.QueryEscape("50%")+"&unpaged=true", "reader1", "ReaderPass123!", nil))
+	if !slices.Equal(gotEscaped, []string{"zzz_50%_literal"}) {
+		t.Fatalf("v2 genres escaped %% search got %v, want [zzz_50%%_literal]", gotEscaped)
+	}
+
+	// Multi-ID json_each filters (series_id, collection_id, readlist_id) work with multiple IDs.
+	gotMultiSeriesRoles, _ := decodePageStrings(t, fx.do(t, http.MethodGet, "/api/v2/authors/roles?series_id=s-alpha&series_id=s-beta&unpaged=true", "reader1", "ReaderPass123!", nil))
+	if !slices.Equal(gotMultiSeriesRoles, []string{"inker", "penciller", "writer"}) {
+		t.Fatalf("v2 authors/roles multi series_id got %v", gotMultiSeriesRoles)
+	}
+	gotMultiSeriesNames, _ := decodePageStrings(t, fx.do(t, http.MethodGet, "/api/v2/authors/names?series_id=s-alpha&series_id=s-cjk&search="+url.QueryEscape("张")+"&unpaged=true", "reader1", "ReaderPass123!", nil))
+	if !slices.Equal(gotMultiSeriesNames, []string{"張三"}) {
+		t.Fatalf("v2 authors/names multi series_id + CJK search got %v", gotMultiSeriesNames)
+	}
+}
+
+func TestKomgaParityPersonalHiddenLibraryExplicitAccess(t *testing.T) {
+	t.Parallel()
+	fx := setupKomgaParityFixture(t)
+	ctx := t.Context()
+
+	reader, _, err := fx.store.UserByUsername(ctx, "reader1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.store.SetUserHiddenLibraries(ctx, reader.ID, []string{"lib-a"}); err != nil {
+		t.Fatalf("SetUserHiddenLibraries: %v", err)
+	}
+
+	// 1. Unscoped requests exclude personally hidden lib-a.
+	for _, ep := range []string{
+		"/api/v2/genres?unpaged=true",
+		"/api/v2/tags?unpaged=true",
+		"/api/v2/publishers?unpaged=true",
+		"/api/v2/languages?unpaged=true",
+		"/api/v2/authors/names?unpaged=true",
+	} {
+		got, _ := decodePageStrings(t, fx.do(t, http.MethodGet, ep, "reader1", "ReaderPass123!", nil))
+		if len(got) != 0 {
+			t.Fatalf("unscoped %s leaked personally hidden lib-a: %v", ep, got)
+		}
+	}
+	wAlphaHidden := fx.do(t, http.MethodGet, "/api/v1/series/alphabetical-groups", "reader1", "ReaderPass123!", nil)
+	if wAlphaHidden.Code != http.StatusOK || strings.TrimSpace(wAlphaHidden.Body.String()) != "[]" {
+		t.Fatalf("unscoped alphabetical-groups leaked personally hidden lib-a: %d %s", wAlphaHidden.Code, wAlphaHidden.Body.String())
+	}
+
+	// 2. Explicit ?library_id=lib-a accesses authorized personally hidden lib-a cleanly.
+	gotGenres, _ := decodePageStrings(t, fx.do(t, http.MethodGet, "/api/v2/genres?library_id=lib-a&unpaged=true", "reader1", "ReaderPass123!", nil))
+	if !slices.Equal(gotGenres, []string{"Action", "Comedy", "Drama", "Sci-Fi"}) {
+		t.Fatalf("explicit library_id=lib-a genres got %v", gotGenres)
+	}
+	gotTags, _ := decodePageStrings(t, fx.do(t, http.MethodGet, "/api/v2/tags?library_id=lib-a&include=SERIES&unpaged=true", "reader1", "ReaderPass123!", nil))
+	if !slices.Equal(gotTags, []string{"Award", "Classic", "Web"}) {
+		t.Fatalf("explicit library_id=lib-a tags got %v", gotTags)
+	}
+	gotPubs, _ := decodePageStrings(t, fx.do(t, http.MethodGet, "/api/v2/publishers?library_id=lib-a&unpaged=true", "reader1", "ReaderPass123!", nil))
+	if !slices.Equal(gotPubs, []string{"Bilibili", "Kodansha", "Shueisha"}) {
+		t.Fatalf("explicit library_id=lib-a publishers got %v", gotPubs)
+	}
+	gotAuth, _ := decodePageStrings(t, fx.do(t, http.MethodGet, "/api/v2/authors/names?library_id=lib-a&unpaged=true", "reader1", "ReaderPass123!", nil))
+	if !slices.Equal(gotAuth, []string{"Alice", "Bob", "Takahashi", "張三"}) {
+		t.Fatalf("explicit library_id=lib-a authors/names got %v", gotAuth)
+	}
+	wAges := fx.do(t, http.MethodGet, "/api/v2/age-ratings?library_id=lib-a&unpaged=true", "reader1", "ReaderPass123!", nil)
+	var agePage struct {
+		Content []int `json:"content"`
+	}
+	if err := json.Unmarshal(wAges.Body.Bytes(), &agePage); err != nil || !slices.Equal(agePage.Content, []int{7, 12, 16}) {
+		t.Fatalf("explicit library_id=lib-a age-ratings = %+v err=%v", agePage.Content, err)
+	}
+	wAlphaExplicit := fx.do(t, http.MethodGet, "/api/v1/series/alphabetical-groups?library_id=lib-a", "reader1", "ReaderPass123!", nil)
+	var groups []komgaGroupCountDTO
+	if err := json.Unmarshal(wAlphaExplicit.Body.Bytes(), &groups); err != nil || !slices.Equal(groups, []komgaGroupCountDTO{{Group: "#", Count: 2}, {Group: "a", Count: 1}, {Group: "b", Count: 1}}) {
+		t.Fatalf("explicit library_id=lib-a alphabetical-groups = %+v err=%v", groups, err)
+	}
+
+	// 3. Unauthorized (lib-b) and admin-disabled (lib-hidden) MUST still fail closed even when explicitly requested.
+	for _, badLib := range []string{"lib-b", "lib-hidden"} {
+		got, _ := decodePageStrings(t, fx.do(t, http.MethodGet, "/api/v2/genres?library_id="+badLib+"&unpaged=true", "reader1", "ReaderPass123!", nil))
+		if len(got) != 0 {
+			t.Fatalf("explicit forbidden library_id=%s leaked genres: %v", badLib, got)
 		}
 	}
 }

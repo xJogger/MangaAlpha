@@ -412,8 +412,10 @@ func buildRepoSourceUpdateItem(
 		src.SchemaType = item.Schema
 	}
 	if item.ImportCovers != nil {
-		src.ImportCovers = *item.ImportCovers
-		src.ImportCoversAuto = false
+		if !found || !*item.ImportCovers {
+			src.ImportCovers = *item.ImportCovers
+			src.ImportCoversAuto = false
+		}
 	} else if !found && src.Kind == KindOfflineSQLite && item.Schema == SchemaMangaBakaV2 {
 		src.ImportCovers = true
 		src.ImportCoversAuto = false
@@ -473,8 +475,20 @@ func validateSourceTitleMode(schemaType, titleMode string) error {
 	}
 }
 
+func normalizeResolvedSourceTitleMode(prevSchema, resolvedSchema, titleMode string) string {
+	if !strings.EqualFold(strings.TrimSpace(resolvedSchema), SchemaMangaBakaV2) {
+		return titleMode
+	}
+	prev := strings.ToLower(strings.TrimSpace(prevSchema))
+	mode := strings.ToLower(strings.TrimSpace(titleMode))
+	if (prev == "" || prev == "auto") && (mode == "" || mode == "zh_clean") {
+		return MangaBakaTitlePrefEnOfficial
+	}
+	return titleMode
+}
+
 func validateSourceURLs(src database.MetadataSource) error {
-	isMangaBaka := strings.EqualFold(strings.TrimSpace(src.SchemaType), SchemaMangaBakaV2)
+	mirrorDisallowed := isMirrorDisallowedSchema(src.SchemaType)
 	for _, raw := range []string{src.DownloadURL, src.ReleaseAPIURL, src.OnlineAPIURL, src.ManifestURL} {
 		if raw == "" {
 			continue
@@ -486,7 +500,7 @@ func validateSourceURLs(src database.MetadataSource) error {
 		if u, err := validateHTTPURL(raw); err != nil || u.User != nil {
 			return ErrInvalidConfig
 		}
-		if isMangaBaka && isBlockedMangaBakaMirrorURL(raw) {
+		if mirrorDisallowed && isBlockedMetadataMirrorURL(raw) {
 			return ErrInvalidConfig
 		}
 	}
@@ -637,10 +651,15 @@ func (m *Manager) AddConfiguredSource(ctx context.Context, src database.Metadata
 		if err != nil {
 			return database.MetadataSource{}, err
 		}
+		if isMirrorDisallowedSchema(resolvedSchema) && hasBlockedMetadataMirrorURL(src.DownloadURL, src.ManifestURL, src.ReleaseAPIURL, src.OnlineAPIURL) {
+			return database.MetadataSource{}, ErrInvalidConfig
+		}
+		prevSchema := src.SchemaType
 		if src.SchemaType == "" || strings.EqualFold(src.SchemaType, "auto") ||
 			(src.SchemaType == SchemaMangaAlphaMetaV1 && resolvedSchema == SchemaMangaAlphaMetaV2) {
 			src.SchemaType = resolvedSchema
 		}
+		src.TitleMode = normalizeResolvedSourceTitleMode(prevSchema, resolvedSchema, src.TitleMode)
 	}
 	if src.Kind == KindOfflineSQLite {
 		if importCovers != nil {
@@ -707,6 +726,9 @@ func (m *Manager) UpdateSourceConfig(ctx context.Context, id string, cfg SourceC
 		return src, ErrInvalidConfig
 	}
 	applySourceConfigPatch(&src, cfg)
+	if cfg.TitleMode == nil {
+		src.TitleMode = normalizeResolvedSourceTitleMode(before.SchemaType, src.SchemaType, src.TitleMode)
+	}
 	if err := validateSource(src, cfg.LocalPath != nil); err != nil {
 		return src, err
 	}
@@ -781,9 +803,16 @@ func resolveUpdatedSourceSchema(ctx context.Context, src *database.MetadataSourc
 		if err != nil {
 			return err
 		}
+		if isMirrorDisallowedSchema(resolvedSchema) && hasBlockedMetadataMirrorURL(src.DownloadURL, src.ManifestURL, src.ReleaseAPIURL, src.OnlineAPIURL) {
+			return ErrInvalidConfig
+		}
+		prevSchema := src.SchemaType
 		if src.SchemaType == "" || strings.EqualFold(src.SchemaType, "auto") ||
 			(src.SchemaType == SchemaMangaAlphaMetaV1 && resolvedSchema == SchemaMangaAlphaMetaV2) {
 			src.SchemaType = resolvedSchema
+		}
+		if cfg.TitleMode == nil {
+			src.TitleMode = normalizeResolvedSourceTitleMode(prevSchema, resolvedSchema, src.TitleMode)
 		}
 	}
 	if src.ImportCoversAuto && src.SchemaType != "" && !strings.EqualFold(src.SchemaType, "auto") {

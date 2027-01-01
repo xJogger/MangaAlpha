@@ -136,42 +136,38 @@ func (s *Service) ApplyCoverPreset(preset string, epoch uint64) {
 	s.scheduleStaleDerivedCleanup()
 }
 
-func dirHasFlatCoverImages(dir string) bool {
+func dirHasMatchingFile(dir string, match func(string) bool) bool {
 	if strings.TrimSpace(dir) == "" {
 		return false
 	}
-	entries, err := os.ReadDir(dir)
+	f, err := os.Open(dir)
 	if err != nil {
 		return false
 	}
-	for _, entry := range entries {
-		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
-			continue
+	defer f.Close()
+	for {
+		entries, readErr := f.ReadDir(64)
+		for _, entry := range entries {
+			name := entry.Name()
+			if entry.IsDir() || strings.HasPrefix(name, ".") {
+				continue
+			}
+			if match(name) {
+				return true
+			}
 		}
-		if isBangumiImageExt(entry.Name()) {
-			return true
+		if readErr != nil || len(entries) == 0 {
+			return false
 		}
 	}
-	return false
+}
+
+func dirHasFlatCoverImages(dir string) bool {
+	return dirHasMatchingFile(dir, isBangumiImageExt)
 }
 
 func dirHasLegacyFlatBangumiCovers(dir string) bool {
-	if strings.TrimSpace(dir) == "" {
-		return false
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return false
-	}
-	for _, entry := range entries {
-		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
-			continue
-		}
-		if isBangumiCoverFile(entry.Name()) {
-			return true
-		}
-	}
-	return false
+	return dirHasMatchingFile(dir, isBangumiCoverFile)
 }
 
 func (s *Service) hasLegacyFlatCoversOnDisk() bool {
@@ -192,7 +188,7 @@ func (s *Service) loadInitialCoverPreset(store *database.Store) {
 	var epoch uint64
 	if store != nil && store.DB() != nil {
 		ctx := context.Background()
-		_, _ = store.EnsureFreshCoverSizePreset(ctx, s.hasLegacyFlatCoversOnDisk())
+		_, _ = store.EnsureFreshCoverSizePreset(ctx, s.hasLegacyFlatCoversOnDisk)
 		if raw, err := store.CoverSizePreset(ctx); err == nil {
 			spec = CoverPresetSpecFor(raw)
 		}

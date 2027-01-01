@@ -103,8 +103,10 @@ func (s *Store) CoverSizePresetLegacy(ctx context.Context) (bool, error) {
 // legacy flat covers on disk) so new installs start directly in true 600px mode without ever
 // showing the legacy 400px transition state. Upgraded databases with existing books or flat
 // covers remain at epoch 0 until an administrator explicitly saves a preset.
-func (s *Store) EnsureFreshCoverSizePreset(ctx context.Context, hasLegacyFlatCovers bool) (bool, error) {
-	if s == nil || s.db == nil || hasLegacyFlatCovers {
+// hasLegacyFlatCovers is invoked lazily ONLY after O(1) SQLite point checks confirm both
+// settings and books are absent so initialized or upgraded stores perform zero startup disk I/O.
+func (s *Store) EnsureFreshCoverSizePreset(ctx context.Context, hasLegacyFlatCovers func() bool) (bool, error) {
+	if s == nil || s.db == nil {
 		return false, nil
 	}
 	var existingSettings int
@@ -122,6 +124,9 @@ func (s *Store) EnsureFreshCoverSizePreset(ctx context.Context, hasLegacyFlatCov
 		return false, err
 	}
 	if hasBooks {
+		return false, nil
+	}
+	if hasLegacyFlatCovers != nil && hasLegacyFlatCovers() {
 		return false, nil
 	}
 

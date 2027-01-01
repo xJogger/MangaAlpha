@@ -160,9 +160,16 @@ func TestEnsureFreshCoverSizePresetDistinguishesFreshFromLegacy(t *testing.T) {
 	defer freshStore.Close()
 
 	rev0, _ := freshStore.CatalogRevision(ctx)
-	init1, err := freshStore.EnsureFreshCoverSizePreset(ctx, false)
+	var freshProbeCalls int
+	init1, err := freshStore.EnsureFreshCoverSizePreset(ctx, func() bool {
+		freshProbeCalls++
+		return false
+	})
 	if err != nil || !init1 {
 		t.Fatalf("EnsureFreshCoverSizePreset(fresh) = (%v, %v), want (true, nil)", init1, err)
+	}
+	if freshProbeCalls != 1 {
+		t.Fatalf("fresh DB disk probe calls = %d, want 1", freshProbeCalls)
 	}
 	if ep, _ := freshStore.CoverPresetEpoch(ctx); ep != 1 {
 		t.Fatalf("fresh epoch = %d, want 1", ep)
@@ -173,10 +180,17 @@ func TestEnsureFreshCoverSizePresetDistinguishesFreshFromLegacy(t *testing.T) {
 	if rev1, _ := freshStore.CatalogRevision(ctx); rev1 != rev0 {
 		t.Fatalf("EnsureFreshCoverSizePreset bumped catalog %d -> %d", rev0, rev1)
 	}
-	// Second call is idempotent no-op.
-	init2, err := freshStore.EnsureFreshCoverSizePreset(ctx, false)
+	// Second call is idempotent no-op and MUST invoke the disk probe 0 times (existing settings short-circuit).
+	var repeatProbeCalls int
+	init2, err := freshStore.EnsureFreshCoverSizePreset(ctx, func() bool {
+		repeatProbeCalls++
+		return true
+	})
 	if err != nil || init2 {
 		t.Fatalf("repeat EnsureFreshCoverSizePreset = (%v, %v), want (false, nil)", init2, err)
+	}
+	if repeatProbeCalls != 0 {
+		t.Fatalf("already-initialized DB disk probe calls = %d, want 0", repeatProbeCalls)
 	}
 
 	// 2. Empty DB with legacy flat covers on disk -> stays legacy (epoch=0).
@@ -185,14 +199,21 @@ func TestEnsureFreshCoverSizePresetDistinguishesFreshFromLegacy(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer flatDiskStore.Close()
-	if initFlat, err := flatDiskStore.EnsureFreshCoverSizePreset(ctx, true); err != nil || initFlat {
+	var flatProbeCalls int
+	if initFlat, err := flatDiskStore.EnsureFreshCoverSizePreset(ctx, func() bool {
+		flatProbeCalls++
+		return true
+	}); err != nil || initFlat {
 		t.Fatalf("EnsureFreshCoverSizePreset(hasLegacyFlatCovers=true) = (%v, %v), want (false, nil)", initFlat, err)
+	}
+	if flatProbeCalls != 1 {
+		t.Fatalf("empty DB disk probe calls = %d, want 1", flatProbeCalls)
 	}
 	if leg, _ := flatDiskStore.CoverSizePresetLegacy(ctx); !leg {
 		t.Fatal("DB with legacy flat covers on disk must remain legacy")
 	}
 
-	// 3. Upgraded DB with existing books -> stays legacy (epoch=0).
+	// 3. Upgraded DB with existing books -> stays legacy (epoch=0) and MUST invoke disk probe 0 times.
 	upgradedStore, err := Open(filepath.Join(t.TempDir(), "upgraded.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -214,8 +235,15 @@ INSERT INTO books(id,series_id,library_id,file_id,parent_cid,name,size,pick_code
 VALUES('b1','s1','lib1','S1/01.cbz','c1','01.cbz',100,'','',?,?,1,?,?,'scan')`, now, now, now, now); err != nil {
 		t.Fatal(err)
 	}
-	if initUp, err := upgradedStore.EnsureFreshCoverSizePreset(ctx, false); err != nil || initUp {
+	var upgradedProbeCalls int
+	if initUp, err := upgradedStore.EnsureFreshCoverSizePreset(ctx, func() bool {
+		upgradedProbeCalls++
+		return false
+	}); err != nil || initUp {
 		t.Fatalf("EnsureFreshCoverSizePreset(books>0) = (%v, %v), want (false, nil)", initUp, err)
+	}
+	if upgradedProbeCalls != 0 {
+		t.Fatalf("non-empty DB disk probe calls = %d, want 0", upgradedProbeCalls)
 	}
 	if ep, _ := upgradedStore.CoverPresetEpoch(ctx); ep != 0 {
 		t.Fatalf("upgraded DB epoch = %d, want 0", ep)

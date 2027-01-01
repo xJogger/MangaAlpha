@@ -331,23 +331,18 @@ func (s *Service) resolveBangumiDiskCacheLocked(subjectID int64, preset CoverPre
 	return nil, "", false, false
 }
 
-// hasCachedBangumiCover reports read-only whether any cached Bangumi cover
-// (large, common, or legacy flat) is currently available on disk for subjectID
-// within the requested visibility scope.
+// hasCachedBangumiCover reports read-only whether a cached Bangumi cover
+// satisfying the active (preset, epoch) policy is currently available on disk
+// for subjectID within the requested visibility scope.
 func (s *Service) hasCachedBangumiCover(subjectID int64, publicOnly bool) bool {
 	if s == nil || subjectID <= 0 {
 		return false
 	}
+	preset, epoch, _ := s.activeDerivedTarget()
 	s.bgmMu.RLock()
 	defer s.bgmMu.RUnlock()
-	if _, _, ok := s.readBangumiMasterLocked(subjectID, database.BangumiCoverTierLarge, publicOnly); ok {
-		return true
-	}
-	if _, _, ok := s.readBangumiMasterLocked(subjectID, database.BangumiCoverTierCommon, publicOnly); ok {
-		return true
-	}
-	legacyPath := filepath.Join(s.bgmDir, fmt.Sprintf("bgm_%d.jpg", subjectID))
-	return len(s.readBangumiCoverLocked(legacyPath, publicOnly)) > 0
+	_, _, _, found := s.resolveBangumiDiskCacheLocked(subjectID, preset, epoch, publicOnly)
+	return found
 }
 
 func (s *Service) removeBangumiStatLocked(key string) {
@@ -441,8 +436,7 @@ func (s *Service) fetchCanonicalBangumiCover(ctx context.Context, subjectID int6
 	}
 	scope, _ := database.UserScopeFromContext(ctx)
 	publicOnly := knownPublic || !scope.EffectiveShowNSFW()
-	preset := s.ActiveCoverPreset()
-	epoch := s.ActiveCoverPresetEpoch()
+	preset, epoch, _ := s.activeDerivedTarget()
 
 	s.bgmMu.RLock()
 	cachedRaw, cachedTier, isLegacy, hit := s.resolveBangumiDiskCacheLocked(subjectID, preset, epoch, publicOnly)
