@@ -1792,7 +1792,8 @@
               ...(!src.importCoversAuto && { importCovers: src.kind === 'offline_sqlite' ? Boolean(src.importCovers) : false }),
             },
           });
-          toast(nextEnabled ? _t('已启用数据源「{name}」', { name: src.name }) : _t('已停用数据源「{name}」', { name: src.name }));
+          const locName = localizeExtMetaSource(src).name || src.name;
+          toast(nextEnabled ? _t('已启用数据源「{name}」', { name: locName }) : _t('已停用数据源「{name}」', { name: locName }));
           void refreshBangumi();
         } catch (err) {
           cb.checked = !nextEnabled;

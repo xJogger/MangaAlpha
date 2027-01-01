@@ -145,7 +145,7 @@
     },
     "internal/database/store.go": {
       "category": "prod",
-      "max_lines": 1540
+      "max_lines": 1534
     },
     "internal/database/union.go": {
       "category": "prod",
@@ -181,11 +181,11 @@
     },
     "internal/extmeta/index.go": {
       "category": "prod",
-      "max_lines": 2595
+      "max_lines": 2586
     },
     "internal/extmeta/manager_scrape.go": {
       "category": "prod",
-      "max_lines": 2082
+      "max_lines": 2019
     },
     "internal/httpserver/admin_jobs_metadata.go": {
       "category": "prod",
@@ -209,7 +209,7 @@
     },
     "internal/httpserver/server.go": {
       "category": "prod",
-      "max_lines": 1845
+      "max_lines": 1838
     },
     "internal/httpserver/static/ui/app.css": {
       "category": "prod",
@@ -241,7 +241,7 @@
     },
     "internal/httpserver/static/ui/src/40-admin-scrape-jobs-settings-users.js": {
       "category": "prod",
-      "max_lines": 2634
+      "max_lines": 2585
     },
     "internal/httpserver/static/ui/src/45-admin-settings-users.js": {
       "category": "prod",

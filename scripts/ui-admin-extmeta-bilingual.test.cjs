@@ -522,3 +522,81 @@ test('#30 mangabaka_v2 edit & add modals strictly expose en_official/romaji/nati
   assert.deepEqual(selectOptionValues(h.assertNodePresent('#emas-title-mode')), ['zh_clean', 'jpn_raw', 'en_raw']);
   assert.equal(h.assertNodePresent('#emas-gallery-dict-hint').hidden, false);
 });
+
+test('#30 built-in MangaBaka card isolates state from repo mangabaka_v2 sources, disables titlePref during sync, and localizes sync phase', async (t) => {
+  const apiMock = makeAdminApi({
+    overview: {
+      mangabaka: {
+        sourceId: 'mangabaka',
+        installed: false,
+        enabled: false,
+        ready: false,
+        entryCount: 0,
+        fileSize: 0,
+        titlePreference: 'en_official',
+        syncing: false,
+      },
+      sources: [
+        {
+          id: 'repo-mb-mirror',
+          repoId: 'repo-community',
+          kind: 'offline_sqlite',
+          schemaType: 'mangabaka_v2',
+          name: 'Third-party MB',
+          nameEn: 'Third-party MB',
+          enabled: true,
+          ready: true,
+          entryCount: 99999,
+          fileSize: 12345678,
+          lastError: 'OTHER_SOURCE_ERR_MUST_NOT_LEAK',
+        },
+      ],
+    },
+  });
+  const h = await bootSpaHarness({
+    url: '/admin?tab=bangumi',
+    lang: 'en',
+    onApi: apiMock.handler,
+  });
+  t.after(() => h.dispose());
+
+  // 1. Built-in card must NOT bleed entryCount or lastError from unrelated repo mangabaka_v2 source.
+  const mbCard = h.assertNodePresent('#extmeta-mangabaka-card');
+  assert.doesNotMatch(mbCard.textContent, /OTHER_SOURCE_ERR_MUST_NOT_LEAK/);
+  assert.doesNotMatch(mbCard.textContent, /99,999/);
+  assert.equal(h.assertNodePresent('#extmeta-mangabaka-title-pref').disabled, false);
+
+  // 2. While built-in MangaBaka is syncing, title-preference select is disabled and phase is localized (not raw 'downloading').
+  const syncMock = makeAdminApi({
+    overview: {
+      mangabaka: {
+        sourceId: 'mangabaka',
+        installed: true,
+        enabled: true,
+        ready: false,
+        entryCount: 0,
+        titlePreference: 'romaji',
+        syncing: true,
+        activeSync: {
+          sourceId: 'mangabaka',
+          status: 'running',
+          phase: 'downloading',
+          downloadedBytes: 512000,
+          totalBytes: 1024000,
+        },
+      },
+      sources: [],
+    },
+  });
+  const hSyncZh = await bootSpaHarness({
+    url: '/admin?tab=bangumi',
+    lang: 'zh-CN',
+    onApi: syncMock.handler,
+  });
+  t.after(() => hSyncZh.dispose());
+
+  const mbCardSync = hSyncZh.assertNodePresent('#extmeta-mangabaka-card');
+  assert.equal(hSyncZh.assertNodePresent('#extmeta-mangabaka-title-pref').disabled, true);
+  assert.match(mbCardSync.textContent, /下载中/);
+  assert.doesNotMatch(mbCardSync.textContent, /同步状态：downloading/);
+});

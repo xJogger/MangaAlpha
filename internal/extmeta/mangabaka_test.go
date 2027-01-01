@@ -631,3 +631,66 @@ func TestManagerMangaBakaBuiltinLifecycle(t *testing.T) {
 		t.Fatalf("post-delete status = %+v err=%v", stDel, err)
 	}
 }
+
+func TestImportConfiguredSQLiteAcceptsMangaBakaTitleModeAndNormalizesMismatch(t *testing.T) {
+	dir := t.TempDir()
+	_, m, _ := newTestManager(t, ManagerOptions{})
+
+	// 1. Streaming upload of a MangaBaka v2 SQLite with romaji titleMode before schema probe must succeed.
+	mbPath := filepath.Join(dir, "upload_mb.sqlite")
+	createMangaBakaFixtureSQLite(t, mbPath, true)
+	mbBytes, err := os.ReadFile(mbPath)
+	if err != nil {
+		t.Fatalf("ReadFile mb: %v", err)
+	}
+	nameMB := "Uploaded MangaBaka"
+	modeRomaji := MangaBakaTitlePrefRomaji
+	savedMB, err := m.ImportConfiguredSQLite(t.Context(), "", "mangabaka.sqlite", bytes.NewReader(mbBytes), SourceConfig{
+		Name:      &nameMB,
+		TitleMode: &modeRomaji,
+	}, nil)
+	if err != nil {
+		t.Fatalf("ImportConfiguredSQLite(mangabaka_v2, romaji) failed: %v", err)
+	}
+	if savedMB.SchemaType != SchemaMangaBakaV2 || savedMB.TitleMode != MangaBakaTitlePrefRomaji || !savedMB.Ready {
+		t.Fatalf("unexpected uploaded MangaBaka source: %+v", savedMB)
+	}
+
+	// 2. Streaming upload of a gallery_v1 SQLite with en_official titleMode normalizes cleanly to zh_clean.
+	galBytes := createMinimalGallerySQLiteBytes(t)
+	nameGal := "Uploaded Gallery"
+	modeEN := MangaBakaTitlePrefEnOfficial
+	savedGal, err := m.ImportConfiguredSQLite(t.Context(), "", "gallery.sqlite", bytes.NewReader(galBytes), SourceConfig{
+		Name:      &nameGal,
+		TitleMode: &modeEN,
+	}, nil)
+	if err != nil {
+		t.Fatalf("ImportConfiguredSQLite(gallery_v1, en_official) failed: %v", err)
+	}
+	if savedGal.SchemaType != SchemaGalleryV1 || savedGal.TitleMode != "zh_clean" || !savedGal.Ready {
+		t.Fatalf("unexpected uploaded Gallery source: %+v", savedGal)
+	}
+
+	// 3. Streaming upload of an openmeta SQLite with en_official titleMode normalizes cleanly away from MangaBaka mode.
+	omBytes, _ := createSimpleOpenMetaSQLiteBytes(t, "Batman")
+	nameOM := "Uploaded OpenMeta"
+	savedOM, err := m.ImportConfiguredSQLite(t.Context(), "", "openmeta.sqlite", bytes.NewReader(omBytes), SourceConfig{
+		Name:      &nameOM,
+		TitleMode: &modeEN,
+	}, nil)
+	if err != nil {
+		t.Fatalf("ImportConfiguredSQLite(openmeta, en_official) failed: %v", err)
+	}
+	if savedOM.SchemaType != SchemaMangaAlphaMetaV1 || savedOM.TitleMode != "zh_clean" || !savedOM.Ready {
+		t.Fatalf("unexpected uploaded OpenMeta source: %+v", savedOM)
+	}
+
+	// 4. Explicit unknown titleMode is still rejected before reading stream.
+	badMode := "invalid_mode_xyz"
+	if _, err := m.ImportConfiguredSQLite(t.Context(), "", "openmeta.sqlite", bytes.NewReader(omBytes), SourceConfig{
+		Name:      &nameOM,
+		TitleMode: &badMode,
+	}, nil); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for unknown titleMode, got %v", err)
+	}
+}

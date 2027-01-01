@@ -459,7 +459,17 @@ func validateSource(src database.MetadataSource, local bool) error {
 
 func validateSourceTitleMode(schemaType, titleMode string) error {
 	mode := strings.ToLower(strings.TrimSpace(titleMode))
-	if strings.EqualFold(strings.TrimSpace(schemaType), SchemaMangaBakaV2) {
+	schema := strings.ToLower(strings.TrimSpace(schemaType))
+	if schema == "" || schema == "auto" {
+		switch mode {
+		case "", "zh_clean", "jpn_raw", "en_raw",
+			MangaBakaTitlePrefEnOfficial, MangaBakaTitlePrefRomaji, MangaBakaTitlePrefNative:
+			return nil
+		default:
+			return ErrInvalidConfig
+		}
+	}
+	if schema == SchemaMangaBakaV2 {
 		switch mode {
 		case "", MangaBakaTitlePrefEnOfficial, MangaBakaTitlePrefRomaji, MangaBakaTitlePrefNative:
 			return nil
@@ -476,15 +486,28 @@ func validateSourceTitleMode(schemaType, titleMode string) error {
 }
 
 func normalizeResolvedSourceTitleMode(prevSchema, resolvedSchema, titleMode string) string {
-	if !strings.EqualFold(strings.TrimSpace(resolvedSchema), SchemaMangaBakaV2) {
+	resolved := strings.ToLower(strings.TrimSpace(resolvedSchema))
+	mode := strings.ToLower(strings.TrimSpace(titleMode))
+	if resolved == SchemaMangaBakaV2 {
+		switch mode {
+		case MangaBakaTitlePrefEnOfficial, MangaBakaTitlePrefRomaji, MangaBakaTitlePrefNative:
+			return mode
+		}
+		prev := strings.ToLower(strings.TrimSpace(prevSchema))
+		if prev == "" || prev == "auto" || mode == "" || mode == "zh_clean" || mode == "jpn_raw" || mode == "en_raw" {
+			return MangaBakaTitlePrefEnOfficial
+		}
 		return titleMode
 	}
-	prev := strings.ToLower(strings.TrimSpace(prevSchema))
-	mode := strings.ToLower(strings.TrimSpace(titleMode))
-	if (prev == "" || prev == "auto") && (mode == "" || mode == "zh_clean") {
-		return MangaBakaTitlePrefEnOfficial
+	switch mode {
+	case MangaBakaTitlePrefEnOfficial, MangaBakaTitlePrefRomaji, MangaBakaTitlePrefNative:
+		if resolved == SchemaGalleryV1 {
+			return "zh_clean"
+		}
+		return ""
+	default:
+		return titleMode
 	}
-	return titleMode
 }
 
 func validateSourceURLs(src database.MetadataSource) error {

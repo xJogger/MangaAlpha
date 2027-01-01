@@ -233,7 +233,7 @@
   function resolveExtMetaMangaBakaState(ov, extSources, activeSyncBySource) {
     const rawMb = ov && typeof ov.mangabaka === 'object' ? ov.mangabaka : null;
     const list = Array.isArray(extSources) ? extSources : [];
-    const fb = list.find((s) => s && (s.id === 'mangabaka' || isMangaBakaV2Schema(s))) || null;
+    const fb = rawMb ? null : (list.find((s) => s && s.id === 'mangabaka' && !s.repoId) || null);
     const mb = rawMb || {};
     const src = fb || {};
     const sourceId = pickMbStr(mb.sourceId, src.id, 'mangabaka');
@@ -261,21 +261,7 @@
   /** @param {ReturnType<typeof resolveExtMetaMangaBakaState>} mb @returns {string} */
   function renderExtMetaMangaBakaProgressHTML(mb) {
     if (!mb.syncing) return '';
-    const _t = tExtMetaBilingual;
-    const job = mb.activeSync || {};
-    const total = Number(job.totalBytes || 0);
-    const dl = Number(job.downloadedBytes || 0);
-    const pct = total > 0 ? Math.min(100, Math.round((dl / total) * 100)) : 35;
-    const indexed = Number(job.indexedEntries || job.indexed || 0);
-    const phase = String(job.phase || job.status || _t('同步中'));
-    return `<div class="extmeta-sync-box">
-      <div style="font-size:12px;color:var(--accent);margin-bottom:4px">
-        ${esc(_t('同步状态：{phase}', { phase }))}
-        ${total > 0 ? ` · ${fmtBytes(dl)} / ${fmtBytes(total)} (${pct}%)` : ''}
-        ${indexed > 0 ? esc(_t(' · 已建索引 {count} 条', { count: indexed.toLocaleString() })) : ''}
-      </div>
-      <div class="progress-track"><span style="width:${pct}%"></span></div>
-    </div>`;
+    return renderExtMetaSourceSyncBoxHTML(mb.activeSync || { status: 'syncing' });
   }
 
   /** @param {ReturnType<typeof resolveExtMetaMangaBakaState>} mb @returns {string} */
@@ -305,7 +291,7 @@
       </div>
       <div class="inline-action-bar" style="margin-bottom:10px">
         <label for="extmeta-mangabaka-title-pref" style="font-size:12.5px;color:var(--text-secondary);white-space:nowrap">${esc(_t('标题语言偏好'))}</label>
-        <select id="extmeta-mangabaka-title-pref" style="height:30px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
+        <select id="extmeta-mangabaka-title-pref" ${mb.syncing ? 'disabled' : ''} style="height:30px;padding:0 8px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text)">
           ${renderExtMetaTitleModeOptionsHTML('mangabaka_v2', mb.titlePreference)}
         </select>
       </div>
