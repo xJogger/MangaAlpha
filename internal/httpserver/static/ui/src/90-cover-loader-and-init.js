@@ -223,19 +223,23 @@
   });
 
   const coverRetryDelays = [600, 1000, 1600, 2500, 3500, 5000];
-  const COVER_WARM_MAX_CONCURRENCY = 8;
+  const COVER_WARM_MAX_CONCURRENCY_H1 = 4;
+  const COVER_WARM_MAX_CONCURRENCY_H2 = 8;
   const coverRetries = new WeakMap();
   const coverEmptySrcs = new WeakMap();
   const coverActiveRetries = new Set();
   const coverWarmQueue = [];
   const coverWarmActive = new Set();
 
+  function coverWarmMaxConcurrency() {
+    const nav = typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function' ? performance.getEntriesByType('navigation')?.[0] : null;
+    const proto = String(nav && nav.nextHopProtocol || '').toLowerCase();
+    return (proto === 'h2' || proto === 'h3' || proto.startsWith('h3-')) ? COVER_WARM_MAX_CONCURRENCY_H2 : COVER_WARM_MAX_CONCURRENCY_H1;
+  }
+
   function findCoverWarmFrame(img) {
     if (!img) return null;
-    if (typeof img.closest === 'function') {
-      return img.closest('.poster-thumb, .continue-thumb, .detail-cover, .history-cover, .org-header-cover') || img.parentElement || null;
-    }
-    return img.parentElement || null;
+    return (typeof img.closest === 'function' && img.closest('.poster-thumb, .continue-thumb, .detail-cover, .history-cover, .org-header-cover')) || img.parentElement || null;
   }
 
   function setCoverWarmingClass(img, active) {
@@ -250,9 +254,7 @@
     if (raw != null && String(raw).trim() !== '') {
       const secs = Number(String(raw).trim());
       if (Number.isFinite(secs) && secs >= 0) {
-        if (attempt === 1 && secs <= 1 && headers.get('X-FK115-Cover-Status') === 'warming') {
-          return Math.min(fallbackMs, coverRetryDelays[0]);
-        }
+        if (attempt === 1 && secs <= 1 && headers.get('X-FK115-Cover-Status') === 'warming') return Math.min(fallbackMs, coverRetryDelays[0]);
         return Math.max(fallbackMs, Math.min(10000, Math.round(secs * 1000)));
       }
     }
@@ -270,33 +272,20 @@
   function clearCoverRetry(img, retry) {
     if (!retry) return;
     retry.cancelled = true;
-    if (retry.timer != null) {
-      clearTimeout(retry.timer);
-      retry.timer = null;
-    }
-    if (retry.controller) {
-      try { retry.controller.abort(); } catch (_) {}
-      retry.controller = null;
-    }
+    if (retry.timer != null) { clearTimeout(retry.timer); retry.timer = null; }
+    if (retry.controller) { try { retry.controller.abort(); } catch (_) {} retry.controller = null; }
     if (retry.queued) {
       const idx = coverWarmQueue.indexOf(retry);
       if (idx >= 0) coverWarmQueue.splice(idx, 1);
       retry.queued = false;
     }
-    if (retry.inFlight) {
-      retry.inFlight = false;
-      coverWarmActive.delete(retry);
-    }
+    if (retry.inFlight) { retry.inFlight = false; coverWarmActive.delete(retry); }
     if (retry.objectUrl) {
-      if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
-        try { URL.revokeObjectURL(retry.objectUrl); } catch (_) {}
-      }
+      if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') { try { URL.revokeObjectURL(retry.objectUrl); } catch (_) {} }
       retry.objectUrl = '';
     }
     coverActiveRetries.delete(retry);
-    if (img && coverRetries.get(img) === retry) {
-      coverRetries.delete(img);
-    }
+    if (img && coverRetries.get(img) === retry) coverRetries.delete(img);
     setCoverWarmingClass(img, false);
   }
 
@@ -339,7 +328,8 @@
   }
 
   function drainCoverWarmQueue() {
-    while (coverWarmActive.size < COVER_WARM_MAX_CONCURRENCY && coverWarmQueue.length > 0) {
+    const cap = coverWarmMaxConcurrency();
+    while (coverWarmActive.size < cap && coverWarmQueue.length > 0) {
       const retry = coverWarmQueue.shift();
       retry.queued = false;
       if (!isCoverRetryValid(retry)) {

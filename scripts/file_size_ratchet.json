@@ -253,7 +253,7 @@
     },
     "internal/httpserver/static/ui/src/90-cover-loader-and-init.js": {
       "category": "prod",
-      "max_lines": 2241
+      "max_lines": 2231
     },
     "internal/httpserver/third_party_client_contract_test.go": {
       "category": "test",
@@ -329,7 +329,7 @@
     },
     "scripts/ui-series-and-covers.test.cjs": {
       "category": "test",
-      "max_lines": 3309
+      "max_lines": 3314
     },
     "web/reader/host/BubbleCoreWasm.ts": {
       "category": "prod",

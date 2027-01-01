@@ -5,9 +5,15 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
 )
+
+// DefaultOptimisticR800Timeout caps the optimistic /r/800/ CDN resize fetch so
+// a slow resize worker can never exhaust the outer 20s cover download budget
+// and starve fallback to the authoritative /pic/cover/l/ or common cover.
+const DefaultOptimisticR800Timeout = 6 * time.Second
 
 // CoverTier selects which Bangumi upstream cover resolution tier to fetch.
 type CoverTier string
@@ -69,6 +75,21 @@ func UpgradeLainLargeToR800(rawURL string) (string, bool) {
 		return "", false
 	}
 	return r800, true
+}
+
+// IsOptimisticR800CoverURL reports whether rawURL targets the Bangumi CDN
+// /r/800/pic/cover/l/ dynamic resize endpoint.
+func IsOptimisticR800CoverURL(rawURL string) bool {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" || !IsAllowedBangumiCoverURL(rawURL) {
+		return false
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	rest, ok := strings.CutPrefix(u.Path, "/r/800/pic/cover/l/")
+	return ok && rest != ""
 }
 
 // IsBangumiLargeImageRedirectEndpoint reports whether rawURL targets the official

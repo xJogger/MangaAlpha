@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
 )
@@ -271,6 +272,76 @@ func TestLiveClientFetchCoverBytesHonorsCoverTierAndFallback(t *testing.T) {
 			if strings.Contains(u, "evil.example.invalid") {
 				t.Fatalf("SSRF redirect target must never be requested: %v", requested)
 			}
+		}
+	})
+
+	t.Run("r800_415_500_and_subtimeout_fall_back_to_raw_large", func(t *testing.T) {
+		ctx := database.WithUserScope(WithCoverTier(t.Context(), CoverTierLarge), database.UserScope{
+			UserID: "admin", IsAdmin: true, AllowNSFW: true, ShowNSFW: true,
+		})
+
+		// 1. /r/800/ returns 415 (resize worker unsupported format) -> immediate fallback to /pic/cover/l/.
+		client415 := NewLiveClient()
+		client415.coverRetryWaits = []time.Duration{}
+		client415.http = &http.Client{
+			Transport: coverTierRoundTripper(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.String() {
+				case "https://api.bgm.tv/v0/subjects/604/image?type=large":
+					return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": []string{"https://lain.bgm.tv/pic/cover/l/604.jpg"}}, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+				case "https://lain.bgm.tv/r/800/pic/cover/l/604.jpg":
+					return &http.Response{StatusCode: http.StatusUnsupportedMediaType, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+				case "https://lain.bgm.tv/pic/cover/l/604.jpg":
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("raw-large-after-415")), Request: r}, nil
+				}
+				return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+			}),
+		}
+		if got, err := client415.FetchCoverBytes(ctx, "", 604); err != nil || string(got) != "raw-large-after-415" {
+			t.Fatalf("FetchCoverBytes(r800 415->raw large) = (%q, %v)", got, err)
+		}
+
+		// 2. /r/800/ hangs past sub-timeout (30ms) while outer parent ctx remains alive -> falls back to /pic/cover/l/.
+		clientTimeout := NewLiveClient()
+		clientTimeout.r800Timeout = 30 * time.Millisecond
+		clientTimeout.coverRetryWaits = []time.Duration{}
+		clientTimeout.http = &http.Client{
+			Transport: coverTierRoundTripper(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.String() {
+				case "https://api.bgm.tv/v0/subjects/605/image?type=large":
+					return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": []string{"https://lain.bgm.tv/pic/cover/l/605.jpg"}}, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+				case "https://lain.bgm.tv/r/800/pic/cover/l/605.jpg":
+					<-r.Context().Done()
+					return nil, r.Context().Err()
+				case "https://lain.bgm.tv/pic/cover/l/605.jpg":
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("raw-large-after-subtimeout")), Request: r}, nil
+				}
+				return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+			}),
+		}
+		if got, err := clientTimeout.FetchCoverBytes(ctx, "", 605); err != nil || string(got) != "raw-large-after-subtimeout" {
+			t.Fatalf("FetchCoverBytes(r800 subtimeout->raw large) = (%q, %v)", got, err)
+		}
+
+		// 3. Direct candidate expansion (anonymous item.Images.Large) when /r/800/ returns 500 -> falls back to /pic/cover/l/.
+		clientAnon500 := NewLiveClient()
+		clientAnon500.coverRetryWaits = []time.Duration{}
+		clientAnon500.http = &http.Client{
+			Transport: coverTierRoundTripper(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Path {
+				case "/v0/subjects/606":
+					nsfw := false
+					body, _ := json.Marshal(map[string]any{"id": 606, "nsfw": nsfw, "images": map[string]string{"large": "https://lain.bgm.tv/pic/cover/l/606.jpg", "common": "https://lain.bgm.tv/pic/cover/c/606.jpg"}})
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(body))), Request: r}, nil
+				case "/r/800/pic/cover/l/606.jpg":
+					return &http.Response{StatusCode: http.StatusInternalServerError, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+				case "/pic/cover/l/606.jpg":
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("anon-raw-large-after-500")), Request: r}, nil
+				}
+				return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+			}),
+		}
+		if got, err := clientAnon500.FetchCoverBytes(WithCoverTier(t.Context(), CoverTierLarge), "", 606); err != nil || string(got) != "anon-raw-large-after-500" {
+			t.Fatalf("FetchCoverBytes(anon r800 500->raw large) = (%q, %v)", got, err)
 		}
 	})
 }

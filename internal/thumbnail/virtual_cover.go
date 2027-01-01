@@ -441,7 +441,7 @@ func (s *Service) persistAndDeriveVirtualCover(
 	clearEpoch uint64,
 	raw []byte,
 ) (Data, error) {
-	_, ext, _, _, vErr := validateRawCoverOriginal(raw)
+	decoded, format, _, ext, width, height, vErr := validateAndDecodeCoverOriginal(raw)
 	if vErr != nil {
 		s.recordVirtualCoverFailure(diskName)
 		return Data{}, vErr
@@ -459,5 +459,5 @@ func (s *Service) persistAndDeriveVirtualCover(
 	if err := s.commitVirtualCoverFile(base, ext, diskName, legacyPath, tmpPath, clearEpoch); err != nil {
 		return Data{}, err
 	}
-	return s.deriveCover(dlCtx, "remote", hashDerivedKeyWithBytes("remote:"+base, raw), raw)
+	return s.deriveCoverWithDecoded(dlCtx, "remote", hashDerivedKeyWithBytes("remote:"+base, raw), raw, decoded, format, width, height)
 }

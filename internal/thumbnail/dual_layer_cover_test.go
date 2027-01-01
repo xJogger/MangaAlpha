@@ -1147,4 +1147,14 @@ VALUES(?, ?, 0, 'bangumi', CURRENT_TIMESTAMP)`, first.SeriesID, subjectID); err 
 	if gotDecodes := decodeCount.Load(); gotDecodes != 1 {
 		t.Fatalf("image.Decode count after hot cache hit = %d, want still 1", gotDecodes)
 	}
+
+	// Sibling path: persistAndDeriveVirtualCover must also decode only once.
+	decodeCount.Store(0)
+	vData, vErr := svc.persistAndDeriveVirtualCover(ctx, "remote_series_1", "remote_series_1.jpg", "", 0, largeImg)
+	if vErr != nil || len(vData.Bytes) == 0 || vData.Width > 600 || vData.Height > 600 {
+		t.Fatalf("persistAndDeriveVirtualCover = (%dx%d, len=%d, err=%v)", vData.Width, vData.Height, len(vData.Bytes), vErr)
+	}
+	if gotDecodes := decodeCount.Load(); gotDecodes != 1 {
+		t.Fatalf("persistAndDeriveVirtualCover image.Decode count = %d, want exactly 1", gotDecodes)
+	}
 }

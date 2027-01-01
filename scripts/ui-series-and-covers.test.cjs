@@ -2652,18 +2652,10 @@ test('paginated series uses the whole-series CTA, fetches additional pages and d
 });
 
 // ---------------------------------------------------------------------------
-// 30. 8-way bounded fetch cover warmer: concurrency cap, Retry-After, warming fast first probe & route abort
+// 30. Protocol-adaptive (4 H1 / 8 H2) bounded fetch cover warmer: concurrency cap, Retry-After, warming fast first probe & route abort
 // ---------------------------------------------------------------------------
-test('8-way bounded fetch cover warmer caps concurrency at 8, never appends _r=, honors Retry-After & 600ms warming fast probe, and aborts on route change', async (t) => {
-  const seriesItems = Array.from({ length: 12 }, (_, i) => ({
-    id: `s-${i}`,
-    name: `Series ${i}`,
-    libraryId: 'lib-1',
-    booksCount: 5,
-    booksUnreadCount: 5,
-    booksReadCount: 0,
-    metadata: { title: `Series ${i}` },
-  }));
+test('protocol-adaptive bounded fetch cover warmer caps at 4 on HTTP/1.1 and 8 on HTTP/2, never appends _r=, honors Retry-After & 600ms warming fast probe, and aborts on route change', async (t) => {
+  const seriesItems = Array.from({ length: 12 }, (_, i) => ({ id: `s-${i}`, name: `Series ${i}`, libraryId: 'lib-1', booksCount: 5, booksUnreadCount: 5, booksReadCount: 0, metadata: { title: `Series ${i}` } }));
 
   const inFlight = [];
   const seenUrls = [];
@@ -2684,10 +2676,7 @@ test('8-way bounded fetch cover warmer caps concurrency at 8, never appends _r=,
         inFlight.push(entry);
         maxObservedConcurrency = Math.max(maxObservedConcurrency, inFlight.length);
         if (req.signal) {
-          req.signal.addEventListener('abort', () => {
-            const idx = inFlight.indexOf(entry);
-            if (idx >= 0) inFlight.splice(idx, 1);
-          }, { once: true });
+          req.signal.addEventListener('abort', () => { const idx = inFlight.indexOf(entry); if (idx >= 0) inFlight.splice(idx, 1); }, { once: true });
         }
         return d.promise;
       }
@@ -2699,31 +2688,27 @@ test('8-way bounded fetch cover warmer caps concurrency at 8, never appends _r=,
   const imgs = h.document.querySelectorAll('#library-cards .poster-thumb img');
   assert.equal(imgs.length, 12);
 
-  // Trigger 12 cold cover errors simultaneously
+  // Trigger 12 cold cover errors simultaneously on default HTTP/1.1 protocol
   for (const img of imgs) {
     img.dispatchEvent(new DomEvent('error', { bubbles: false }));
     assert.equal(img.classList.contains('cover-warming'), true);
     assert.equal(img.closest('.poster-thumb').classList.contains('cover-warming-frame'), true);
   }
 
-  // Nothing fires before 600ms initial backoff
+  // Nothing fires before 600ms initial backoff; at 600ms strictly capped at 4 on HTTP/1.1 (reserving 2 TCP slots for in-page JSON)
   await h.advanceTime(599);
   assert.equal(inFlight.length, 0);
-
-  // At 600ms strictly capped at 8 concurrent in-flight probes
   await h.advanceTime(1);
-  assert.equal(inFlight.length, 8);
-  assert.equal(maxObservedConcurrency, 8);
+  assert.equal(inFlight.length, 4);
+  assert.equal(maxObservedConcurrency, 4);
 
-  // First probe returns 503 with Retry-After: 6 -> frees slot for 9th cover and schedules 6000ms backoff
+  // First probe returns 503 with Retry-After: 6 -> frees slot for 5th cover and schedules 6000ms backoff
   const first = inFlight.shift();
   first.d.resolve(mockResponse(503, null, { 'Retry-After': '6' }));
   await h.flushMicrotasks();
+  assert.equal(inFlight.length, 4, 'queued 5th cover must immediately take the freed slot');
+  assert.equal(maxObservedConcurrency, 4, 'HTTP/1.1 concurrency must never exceed 4');
 
-  assert.equal(inFlight.length, 8, 'queued 9th cover must immediately take the freed slot');
-  assert.equal(maxObservedConcurrency, 8, 'concurrency must never exceed 8');
-
-  // Verify every fetch URL is clean without _r= and includes scoped u/v/defer/placeholder
   const expectedVer = h.MA.state.coverVer;
   for (const u of seenUrls) {
     assert.equal(u.includes('_r='), false, `unexpected _r= in ${u}`);
@@ -2731,22 +2716,42 @@ test('8-way bounded fetch cover warmer caps concurrency at 8, never appends _r=,
   }
 
   const activeSnapshot = inFlight.slice();
-
-  // Route transition calls abortCoverWarmers(): aborts all 8 active fetches, cancels scheduled Retry-After timer, strips warming classes
   await h.navigateTo('/account');
-  assert.ok(activeSnapshot.every(({ req }) => req.aborted), 'all 8 in-flight fetch controllers must be aborted on route change');
+  assert.ok(activeSnapshot.every(({ req }) => req.aborted), 'all 4 in-flight fetch controllers must be aborted on route change');
   assert.equal(inFlight.length, 0);
   for (const img of imgs) {
     assert.equal(img.classList.contains('cover-warming'), false);
     assert.equal(img.closest('.poster-thumb').classList.contains('cover-warming-frame'), false);
   }
-
-  // Advancing past 6000ms after route change must fire zero stale cover retries
   const countAfterAbort = seenUrls.length;
   await h.advanceTime(10000);
   assert.equal(seenUrls.length, countAfterAbort, 'aborted Retry-After timer must not fire after route change');
 
-  // Separate check: Retry-After: 6 waits 6000ms, while warming+Retry-After: 1 on attempt 1 fast-probes at 600ms
+  // Verify HTTP/2 lifts concurrency cap to 8, while Retry-After: 6 waits 6000ms and warming+Retry-After: 1 fast-probes at 600ms
+  const h2InFlight = [];
+  let h2MaxConc = 0;
+  const hH2 = await bootSpaHarness({
+    pathname: '/libraries',
+    auth: { claimed: true, authenticated: true, userId: 'u-warm', username: 'warmer', role: 'admin', isAdmin: true },
+    onApi: withApiDefaults((req) => {
+      if (req.pathname === '/api/v1/libraries') return [{ id: 'lib-1', name: '主库', providerType: 'local' }];
+      if (req.pathname === '/api/v1/series') return { content: seriesItems, totalElements: 12, totalPages: 1, number: 0, empty: false, last: true };
+      if (/^\/api\/v1\/series\/[^/]+\/thumbnail$/.test(req.pathname)) {
+        const d = createDeferred();
+        h2InFlight.push(d);
+        h2MaxConc = Math.max(h2MaxConc, h2InFlight.length);
+        return d.promise;
+      }
+      return undefined;
+    }),
+  });
+  t.after(() => hH2.dispose());
+  hH2.window.performance.getEntriesByType = (tName) => (tName === 'navigation' ? [{ nextHopProtocol: 'h2' }] : []);
+  for (const img of hH2.document.querySelectorAll('#library-cards .poster-thumb img')) img.dispatchEvent(new DomEvent('error', { bubbles: false }));
+  await hH2.advanceTime(600);
+  assert.equal(h2InFlight.length, 8, 'HTTP/2 must allow up to 8 concurrent cover warm probes');
+  assert.equal(h2MaxConc, 8);
+
   const s0Fetches = [];
   const s1Fetches = [];
   const hRetry = await bootSpaHarness({

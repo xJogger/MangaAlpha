@@ -16,7 +16,7 @@
 2. **读页热路径降级与取消容错**：
    - 页图与流式下载处理器必须包裹 `database.WithOptionalCacheWrites`；网络/超时/`context.Canceled` 错严禁包装成 `422` 格式错或密码错，取消请求严禁输出 `200` 占位图或刷 `ERROR` 日志。
 3. **封面 URL 唯一入口、缓存头与 OPDS 像素安全**：
-   - SPA 封面统一走 `coverThumbURL`（`?u=<uid>&v=<ver>&defer=1`），严禁手拼裸 `/thumbnail` 或追加 `_r=` 污染缓存键；冷封面满载快返 `503` + 前端 4 并发有界重试。
+   - SPA 封面统一走 `coverThumbURL`（`?u=<uid>&v=<ver>&defer=1`），严禁手拼裸 `/thumbnail` 或追加 `_r=` 污染缓存键；冷封面满载快返 `503`（`Retry-After: 1`）+ 前端按协议自适应 4（HTTP/1.1）/ 8（HTTP/2+）并发有界重试。
    - 受保护页图仅 `?u=<uid>` 匹配的非 `/raw` 允许私有缓存；裸页图、`/raw`、占位图与不匹配请求须 `private, no-store`；OPDS `?convert=jpeg` 必须校验 `maxResamplePixels`（40M）与 `lowBandwidthWorkers`。
 4. **多用户 RBAC、CSRF 与任务生命周期**：
    - 后台与 `/api/agent/v1/*` 必须经 `requireAdmin` 返回 `403`；写请求校验同源 CSRF 与 `X-FK115-User-Id`；隐藏或删除书库立即取消进行中任务；未登录与公开端点不泄露版本号或代号。

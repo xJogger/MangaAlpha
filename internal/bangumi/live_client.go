@@ -44,6 +44,7 @@ type LiveClient struct {
 	readToken           func(context.Context) string
 	coverRetryWaits     []time.Duration
 	coverRetryWait      func(context.Context, time.Duration) error
+	r800Timeout         time.Duration
 }
 
 func NewLiveClient() *LiveClient {
@@ -632,6 +633,20 @@ func (c *LiveClient) resolveCoverCandidates(
 	return candidates, nil
 }
 
+func (c *LiveClient) optimisticR800Timeout() time.Duration {
+	if c != nil && c.r800Timeout > 0 {
+		return c.r800Timeout
+	}
+	return DefaultOptimisticR800Timeout
+}
+
+func shouldFallbackFromOptimisticR800(parentCtx context.Context, err error) bool {
+	if err == nil || parentCtx.Err() != nil {
+		return false
+	}
+	return !errors.Is(err, ErrInvalidProxyURL)
+}
+
 func (c *LiveClient) FetchCoverBytes(ctx context.Context, coverURL string, subjectID int64) ([]byte, error) {
 	tier := CoverTierFromContext(ctx)
 	imageCommon := CoverEndpointURLForBase(subjectID, c.baseURL, CoverTierCommon)
@@ -643,22 +658,30 @@ func (c *LiveClient) FetchCoverBytes(ctx context.Context, coverURL string, subje
 	var lastErr error
 	for idx, candidate := range candidates {
 		sendBearer := candidate == imageCommon || candidate == imageLarge
-		var data []byte
-		if tier == CoverTierLarge && IsBangumiLargeImageRedirectEndpoint(candidate) {
-			data, err = c.fetchLargeRedirectCover(ctx, candidate, sendBearer)
-		} else {
-			data, err = c.fetchSingleCoverCandidate(ctx, candidate, sendBearer)
-		}
-		if err == nil {
+		isOptimisticR800 := idx+1 < len(candidates) && IsOptimisticR800CoverURL(candidate)
+		data, fErr := c.fetchResolvedCoverCandidate(ctx, candidate, tier, sendBearer, isOptimisticR800)
+		if fErr == nil {
 			return data, nil
 		}
-		lastErr = err
-		if idx+1 < len(candidates) && errors.Is(err, ErrCoverUnavailable) {
+		lastErr = fErr
+		if idx+1 < len(candidates) && (errors.Is(fErr, ErrCoverUnavailable) || (isOptimisticR800 && shouldFallbackFromOptimisticR800(ctx, fErr))) {
 			continue
 		}
-		return nil, err
+		return nil, fErr
 	}
 	return nil, lastErr
+}
+
+func (c *LiveClient) fetchResolvedCoverCandidate(ctx context.Context, candidate string, tier CoverTier, sendBearer, isOptimisticR800 bool) ([]byte, error) {
+	if tier == CoverTierLarge && IsBangumiLargeImageRedirectEndpoint(candidate) {
+		return c.fetchLargeRedirectCover(ctx, candidate, sendBearer)
+	}
+	if isOptimisticR800 {
+		r800Ctx, cancel := context.WithTimeout(ctx, c.optimisticR800Timeout())
+		defer cancel()
+		return c.fetchSingleCoverCandidate(r800Ctx, candidate, sendBearer)
+	}
+	return c.fetchSingleCoverCandidate(ctx, candidate, sendBearer)
 }
 
 func isCoverRedirectStatus(code int) bool {
@@ -700,11 +723,13 @@ func (c *LiveClient) fetchLargeRedirectCover(ctx context.Context, target string,
 			return raw, nil
 		}
 		if r800URL, ok := UpgradeLainLargeToR800(nextURL); ok {
-			data, rErr := c.fetchSingleCoverCandidate(ctx, r800URL, false)
+			r800Ctx, cancel := context.WithTimeout(ctx, c.optimisticR800Timeout())
+			data, rErr := c.fetchSingleCoverCandidate(r800Ctx, r800URL, false)
+			cancel()
 			if rErr == nil {
 				return data, nil
 			}
-			if !errors.Is(rErr, ErrCoverUnavailable) {
+			if !shouldFallbackFromOptimisticR800(ctx, rErr) {
 				return nil, rErr
 			}
 			return c.fetchSingleCoverCandidate(ctx, nextURL, false)

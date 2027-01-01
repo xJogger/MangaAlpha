@@ -596,4 +596,80 @@ func TestPublicBangumiCoverFetcherIntercepts302ToR800AndFallsBack(t *testing.T) 
 			}
 		}
 	})
+
+	t.Run("r800_415_502_and_subtimeout_fall_back_to_raw_large", func(t *testing.T) {
+		ctx := bangumi.WithCoverTier(t.Context(), bangumi.CoverTierLarge)
+
+		// 1. 302 -> /r/800/ returns HTTP 415 -> falls back immediately to /pic/cover/l/.
+		fetcher415 := &publicBangumiCoverFetcher{
+			newClient: func(string) *http.Client {
+				return &http.Client{
+					Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+						switch r.URL.String() {
+						case "https://api.bgm.tv/v0/subjects/706/image?type=large":
+							return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": []string{"https://lain.bgm.tv/pic/cover/l/706.jpg"}}, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+						case "https://lain.bgm.tv/r/800/pic/cover/l/706.jpg":
+							return &http.Response{StatusCode: http.StatusUnsupportedMediaType, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+						case "https://lain.bgm.tv/pic/cover/l/706.jpg":
+							return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("public-raw-after-415")), Request: r}, nil
+						}
+						return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+					}),
+				}
+			},
+			retryWaits: []time.Duration{},
+			wait:       func(context.Context, time.Duration) error { return nil },
+		}
+		if got, err := fetcher415.fetch(ctx, "", "", 706); err != nil || string(got) != "public-raw-after-415" {
+			t.Fatalf("fetch(r800 415->raw large) = (%q, %v)", got, err)
+		}
+
+		// 2. 302 -> /r/800/ hangs past sub-timeout (30ms) while parent ctx stays alive -> falls back to /pic/cover/l/.
+		fetcherSubTimeout := &publicBangumiCoverFetcher{
+			newClient: func(string) *http.Client {
+				return &http.Client{
+					Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+						switch r.URL.String() {
+						case "https://api.bgm.tv/v0/subjects/707/image?type=large":
+							return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": []string{"https://lain.bgm.tv/pic/cover/l/707.jpg"}}, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+						case "https://lain.bgm.tv/r/800/pic/cover/l/707.jpg":
+							<-r.Context().Done()
+							return nil, r.Context().Err()
+						case "https://lain.bgm.tv/pic/cover/l/707.jpg":
+							return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("public-raw-after-subtimeout")), Request: r}, nil
+						}
+						return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+					}),
+				}
+			},
+			retryWaits:  []time.Duration{},
+			wait:        func(context.Context, time.Duration) error { return nil },
+			r800Timeout: 30 * time.Millisecond,
+		}
+		if got, err := fetcherSubTimeout.fetch(ctx, "", "", 707); err != nil || string(got) != "public-raw-after-subtimeout" {
+			t.Fatalf("fetch(r800 subtimeout->raw large) = (%q, %v)", got, err)
+		}
+
+		// 3. Explicit CDN URL -> /r/800/ returns 502 -> falls back to /pic/cover/l/.
+		fetcher502 := &publicBangumiCoverFetcher{
+			newClient: func(string) *http.Client {
+				return &http.Client{
+					Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+						switch r.URL.String() {
+						case "https://lain.bgm.tv/r/800/pic/cover/l/708.jpg":
+							return &http.Response{StatusCode: http.StatusBadGateway, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+						case "https://lain.bgm.tv/pic/cover/l/708.jpg":
+							return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("public-explicit-raw-after-502")), Request: r}, nil
+						}
+						return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+					}),
+				}
+			},
+			retryWaits: []time.Duration{},
+			wait:       func(context.Context, time.Duration) error { return nil },
+		}
+		if got, err := fetcher502.fetch(ctx, "", "https://lain.bgm.tv/pic/cover/l/708.jpg", 708); err != nil || string(got) != "public-explicit-raw-after-502" {
+			t.Fatalf("fetch(explicit r800 502->raw large) = (%q, %v)", got, err)
+		}
+	})
 }

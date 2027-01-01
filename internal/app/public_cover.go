@@ -26,6 +26,7 @@ type publicBangumiCoverFetcher struct {
 	sharedTransport func(proxy string) (*http.Transport, error)
 	retryWaits      []time.Duration
 	wait            func(context.Context, time.Duration) error
+	r800Timeout     time.Duration
 }
 
 type errorRoundTripper struct{ err error }
@@ -142,6 +143,22 @@ func resolvePublicCoverCandidates(coverURL string, subjectID int64, tier bangumi
 	return candidates
 }
 
+func (f *publicBangumiCoverFetcher) optimisticR800Timeout() time.Duration {
+	if f != nil && f.r800Timeout > 0 {
+		return f.r800Timeout
+	}
+	return bangumi.DefaultOptimisticR800Timeout
+}
+
+func shouldFallbackPublicR800(parentCtx context.Context, err error) bool {
+	if err == nil || parentCtx.Err() != nil {
+		return false
+	}
+	return !errors.Is(err, extmeta.ErrInvalidProxyURL) &&
+		!errors.Is(err, extmeta.ErrInvalidURL) &&
+		!errors.Is(err, bangumi.ErrInvalidProxyURL)
+}
+
 func (f *publicBangumiCoverFetcher) fetch(ctx context.Context, proxy, coverURL string, subjectID int64) ([]byte, error) {
 	tier := bangumi.CoverTierFromContext(ctx)
 	candidates := resolvePublicCoverCandidates(coverURL, subjectID, tier)
@@ -151,25 +168,30 @@ func (f *publicBangumiCoverFetcher) fetch(ctx context.Context, proxy, coverURL s
 	client := f.httpClient(proxy)
 	var lastErr error
 	for idx, target := range candidates {
-		var (
-			raw []byte
-			err error
-		)
-		if tier == bangumi.CoverTierLarge && bangumi.IsBangumiLargeImageRedirectEndpoint(target) {
-			raw, err = f.fetchLargeRedirectCover(ctx, client, target)
-		} else {
-			raw, err = f.fetchCandidate(ctx, client, target)
-		}
+		isOptimisticR800 := idx+1 < len(candidates) && bangumi.IsOptimisticR800CoverURL(target)
+		raw, err := f.fetchResolvedTarget(ctx, client, target, tier, isOptimisticR800)
 		if err == nil {
 			return raw, nil
 		}
 		lastErr = err
-		if idx+1 < len(candidates) && errors.Is(err, bangumi.ErrCoverUnavailable) {
+		if idx+1 < len(candidates) && (errors.Is(err, bangumi.ErrCoverUnavailable) || (isOptimisticR800 && shouldFallbackPublicR800(ctx, err))) {
 			continue
 		}
 		return nil, err
 	}
 	return nil, lastErr
+}
+
+func (f *publicBangumiCoverFetcher) fetchResolvedTarget(ctx context.Context, client *http.Client, target string, tier bangumi.CoverTier, isOptimisticR800 bool) ([]byte, error) {
+	if tier == bangumi.CoverTierLarge && bangumi.IsBangumiLargeImageRedirectEndpoint(target) {
+		return f.fetchLargeRedirectCover(ctx, client, target)
+	}
+	if isOptimisticR800 {
+		r800Ctx, cancel := context.WithTimeout(ctx, f.optimisticR800Timeout())
+		defer cancel()
+		return f.fetchCandidate(r800Ctx, client, target)
+	}
+	return f.fetchCandidate(ctx, client, target)
 }
 
 func isPublicCoverRedirectStatus(code int) bool {
@@ -197,11 +219,13 @@ func (f *publicBangumiCoverFetcher) fetchLargeRedirectCover(ctx context.Context,
 			return raw, nil
 		}
 		if r800URL, ok := bangumi.UpgradeLainLargeToR800(nextURL); ok {
-			data, rErr := f.fetchCandidate(ctx, client, r800URL)
+			r800Ctx, cancel := context.WithTimeout(ctx, f.optimisticR800Timeout())
+			data, rErr := f.fetchCandidate(r800Ctx, client, r800URL)
+			cancel()
 			if rErr == nil {
 				return data, nil
 			}
-			if !errors.Is(rErr, bangumi.ErrCoverUnavailable) {
+			if !shouldFallbackPublicR800(ctx, rErr) {
 				return nil, rErr
 			}
 			return f.fetchCandidate(ctx, client, nextURL)
