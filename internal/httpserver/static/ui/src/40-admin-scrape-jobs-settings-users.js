@@ -15,6 +15,7 @@
   } = MA.shelf;
   const { runAdminSubRender } = MA.admin;
   const renderLibraryExportCoverQualityHTML = (...a) => MA.admin.renderLibraryExportCoverQualityHTML(...a), syncLibraryExportCoverQuality = (...a) => MA.admin.syncLibraryExportCoverQuality(...a);
+  const renderExtMetaTitleModeFieldHTML = (...a) => MA.admin.renderExtMetaTitleModeFieldHTML(...a), syncExtMetaAddSourceTitleMode = (...a) => MA.admin.syncExtMetaAddSourceTitleMode(...a), resolveExtMetaMangaBakaState = (...a) => MA.admin.resolveExtMetaMangaBakaState(...a), renderExtMetaHeadlinersHTML = (...a) => MA.admin.renderExtMetaHeadlinersHTML(...a), bindExtMetaMangaBakaCard = (...a) => MA.admin.bindExtMetaMangaBakaCard(...a), renderExtMetaMarketSectionsHTML = (...a) => MA.admin.renderExtMetaMarketSectionsHTML(...a), localizeExtMetaSource = (...a) => MA.admin.localizeExtMetaSource(...a);
   // </shard-imports>
 
   // --- Admin Bangumi Scraper Center ---
@@ -49,6 +50,8 @@
         return { label: 'Komga DB', cls: 'badge-accent', raw };
       case 'mangaalpha_meta_v2':
         return { label: _t('开放规范 v2'), cls: 'badge-accent', raw };
+      case 'mangabaka_v2':
+        return { label: 'MangaBaka v2', cls: 'badge-accent', raw };
       case 'mangaalpha_meta_v1':
         return { label: _t('开放规范 v1'), cls: '', raw };
       case 'gallery_v1':
@@ -313,6 +316,26 @@
         </details>`;
   }
 
+  function extSourceModalDisplayName(src) {
+    return typeof localizeExtMetaSource === 'function' ? localizeExtMetaSource(src).name : src.name;
+  }
+
+  function extSourceModalTitleOrDictHTML(src, schemaInfo, dicts, isGallery) {
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
+    if (isGallery || schemaInfo.raw === 'mangabaka_v2') {
+      return typeof renderExtMetaTitleModeFieldHTML === 'function'
+        ? renderExtMetaTitleModeFieldHTML('ems', schemaInfo.raw, src.titleMode)
+        : extGalleryTitleField('ems', src.titleMode);
+    }
+    return `<div class="field">
+            <label for="ems-tag-dict">${esc(_t('关联标签词典'))}</label>
+            <select id="ems-tag-dict">
+              <option value="">${esc(_t('不使用翻译词典'))}</option>
+              ${dicts.map((d) => `<option value="${esc(d.id)}" ${src.tagDictSourceId === d.id ? 'selected' : ''}>${esc(d.name)}${d.ready === false ? esc(_t(' (未就绪)')) : ''}</option>`).join('')}
+            </select>
+          </div>`;
+  }
+
   function openExtMetaSourceModal(src, tagDictSources, onSaved) {
     const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     const dicts = (tagDictSources || []).slice();
@@ -328,7 +351,7 @@
     const isRepoSource = Boolean(src.repoId);
     const hasOnlineConfig = Boolean((src.onlineApiUrl && String(src.onlineApiUrl).trim()) || src.onlineEnabled);
     openModal({
-      title: _t('配置数据源 · {name}', { name: src.name }),
+      title: _t('配置数据源 · {name}', { name: extSourceModalDisplayName(src) }),
       maxWidth: '580px',
       bodyHTML: `
         <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px">
@@ -365,13 +388,7 @@
           ${extUploadPaneHTML('ems')}
         </div>` : ''}
         <div class="grid-2">
-          ${isGallery ? extGalleryTitleField('ems', src.titleMode) : `<div class="field">
-            <label for="ems-tag-dict">${esc(_t('关联标签词典'))}</label>
-            <select id="ems-tag-dict">
-              <option value="">${esc(_t('不使用翻译词典'))}</option>
-              ${dicts.map((d) => `<option value="${esc(d.id)}" ${src.tagDictSourceId === d.id ? 'selected' : ''}>${esc(d.name)}${d.ready === false ? esc(_t(' (未就绪)')) : ''}</option>`).join('')}
-            </select>
-          </div>`}
+          ${extSourceModalTitleOrDictHTML(src, schemaInfo, dicts, isGallery)}
           <div class="field">
             <label for="ems-tag-mode">${esc(_t('标签翻译模式'))}</label>
             <select id="ems-tag-mode">
@@ -701,6 +718,29 @@
     </div>`;
   }
 
+  function extSyncAddSourceTitleFields(isOfflineSQLite, schemaVal, activeTab) {
+    if (typeof syncExtMetaAddSourceTitleMode === 'function') {
+      syncExtMetaAddSourceTitleMode({
+        isOfflineSQLite,
+        schemaValue: schemaVal,
+        activeTab,
+        titleFieldEl: document.getElementById('emas-title-mode-field'),
+        titleSelEl: document.getElementById('emas-title-mode'),
+        tagDictFieldEl: document.getElementById('emas-tag-dict-field'),
+        galleryHintEl: document.getElementById('emas-gallery-dict-hint'),
+      });
+      return;
+    }
+    const maybeGallery = isOfflineSQLite && (activeTab === 'upload' || !schemaVal || schemaVal === 'gallery_v1');
+    document.getElementById('emas-title-mode-field').hidden = !maybeGallery;
+    document.getElementById('emas-tag-dict-field').hidden = maybeGallery;
+    document.getElementById('emas-gallery-dict-hint').hidden = !maybeGallery;
+  }
+
+  function extDefaultImportCoversForSchema(schemaVal) {
+    return schemaVal === 'komga_sqlite_v1' || schemaVal === 'mangabaka_v2';
+  }
+
   function openExtMetaAddSourceModal(tagDictSources, onSaved) {
     const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     const dicts = (tagDictSources || []).slice();
@@ -734,6 +774,7 @@
               <option value="">${esc(_t('自动探测（推荐）'))}</option>
               <option value="komga_sqlite_v1">${esc(_t('komga_sqlite_v1（Komga database.sqlite）'))}</option>
               <option value="mangaalpha_meta_v2">${esc(_t('mangaalpha_meta_v2（开放规范 v2）'))}</option>
+              <option value="mangabaka_v2">${esc(_t('mangabaka_v2（MangaBaka 全球离线库）'))}</option>
               <option value="mangaalpha_meta_v1">${esc(_t('mangaalpha_meta_v1（单表标准）'))}</option>
               <option value="gallery_v1">${esc(_t('gallery_v1（四表图库兼容）'))}</option>
               <option value="tag_translation_text_v1">${esc(_t('tag_translation_text_v1（标签词典）'))}</option>
@@ -821,14 +862,11 @@
         let coversManuallySet = false;
         const syncImportCovers = () => {
           const isOfflineSQLite = kindSel.value === 'offline_sqlite';
-          const maybeGallery = isOfflineSQLite && (activeTab === 'upload' || !schemaSel.value || schemaSel.value === 'gallery_v1');
-          document.getElementById('emas-title-mode-field').hidden = !maybeGallery;
-          document.getElementById('emas-tag-dict-field').hidden = maybeGallery;
-          document.getElementById('emas-gallery-dict-hint').hidden = !maybeGallery;
+          extSyncAddSourceTitleFields(isOfflineSQLite, schemaSel.value, activeTab);
           importCoversWrap.style.display = isOfflineSQLite ? '' : 'none';
           if (!coversManuallySet) {
             importCovers.indeterminate = isOfflineSQLite && (schemaSel.value === '' || schemaSel.value === 'auto');
-            importCovers.checked = importCovers.indeterminate || (isOfflineSQLite && schemaSel.value === 'komga_sqlite_v1');
+            importCovers.checked = importCovers.indeterminate || (isOfflineSQLite && extDefaultImportCoversForSchema(schemaSel.value));
           }
         };
         importCovers.onchange = () => { coversManuallySet = true; };
@@ -1228,7 +1266,12 @@
       } catch (_) {}
     });
     const visibleMarketSources = extSources.filter((s) => s.kind !== 'bangumi_archive' &&
+      !(s.id === 'mangabaka' && !s.repoId) &&
       !(s.kind === 'tag_dictionary' && (attachedDictionaries.has(s.id) || bundledRepoKeys.get(s.repoId)?.has(s.sourceKey))));
+    const mbState = resolveExtMetaMangaBakaState(ov, extSources, activeSyncBySource);
+    const prevSecondaryEl = document.querySelector('[data-extmeta-secondary-headliner]');
+    const prevSecondaryKey = prevSecondaryEl ? String(prevSecondaryEl.getAttribute('data-extmeta-secondary-headliner') || '') : '';
+    const prevSecondaryOpen = Boolean(prevSecondaryEl && prevSecondaryEl.open);
     const sourceByID = new Map(extSources.map((s) => [s.id, s]));
     const openDictStatus = document.getElementById('ems-dict-status');
     const openGallery = openDictStatus && sourceByID.get(openDictStatus.getAttribute('data-gallery-source'));
@@ -1430,9 +1473,14 @@
         </div>
       </div>
 
-      <div class="card">
-        <h3>${esc(_t('Bangumi 离线索引库'))}</h3>
-        <p style="font-size:12.5px;color:var(--text-secondary)">
+      ${renderExtMetaHeadlinersHTML({
+        archReady,
+        archSubjectCount: Number(arch.subjectCount || 0),
+        archUpdating: Boolean(arch.updating),
+        mb: mbState,
+        prevSecondaryKey,
+        prevSecondaryOpen,
+        bangumiInnerHTML: `<p style="font-size:12.5px;color:var(--text-secondary)">
           ${_t('支持默认{mirror}（全站非 NSFW 外文简介 AI 翻译为简体中文，与官方 100% 同构）或切换回 {archive} 官方原版 / 自定义源。拉取快照并校验 SHA256 后流式导入全量书籍主条目，几万部漫画可在本地 SQLite 毫秒级完成匹配，零 API 限流风险。', {
             mirror: `<strong>${esc(_t('中文简介增强镜像'))}</strong>`,
             archive: '<code>bangumi/Archive</code>',
@@ -1506,8 +1554,8 @@
               ? _t('官方原版每周三约 05:04 发布新快照（默认推荐周三 06:00）；快照未更新自动跳过下载，导入新版后自动本地增量同步已匹配作品的未锁定元数据（不重下封面、不覆盖手动锁定字段）。')
               : _t('上游每周三约 05:04 发布，中文增强镜像于周三上午完成增量翻译发布（默认推荐周四 06:00，切换数据源时若未自定义时间会自动同步对应默认日）；快照未更新自动跳过下载，导入新版后自动本地增量同步已匹配作品的未锁定元数据（不重下封面、不覆盖手动锁定字段）。'))}
           </div>
-        </form>
-      </div>
+        </form>`,
+      })}
 
       ${showOnlineEnrichBanner ? `
             <div class="extmeta-enrich-banner">
@@ -1537,120 +1585,19 @@
           <span class="field-hint">${esc(_t('点击仅预填地址，确认无误后再点击「订阅仓库」（不自动发起请求）。'))}</span>
         </div>
 
-        <div class="extmeta-subdivider">
-          <div style="font-size:13px;font-weight:600;margin-bottom:8px">${esc(_t('已订阅仓库（{count}）', { count: repos.length }))}</div>
-          ${repos.length === 0
-            ? `<div class="empty-box" style="padding:18px">${esc(_t('暂未订阅外部元数据仓库。'))}</div>`
-            : `<div class="extmeta-repo-list">
-                ${repos.map((r) => {
-                  const safeHome = extSafeHttpURL(r.homepage);
-                  return `
-                    <div class="extmeta-repo-item">
-                      <div class="extmeta-repo-info">
-                        <div class="extmeta-source-title-row">
-                          <strong>${esc(r.name || r.url)}</strong>
-                          ${r.repoVersion ? `<span class="badge badge-accent">${esc(r.repoVersion)}</span>` : ''}
-                          ${r.enabled === false ? `<span class="badge badge-warn">${esc(_t('已停用'))}</span>` : ''}
-                        </div>
-                        ${r.description ? `<div style="font-size:12px;color:var(--text-secondary);margin-top:3px">${esc(r.description)}</div>` : ''}
-                        <div class="extmeta-repo-url"><code>${esc(r.url)}</code></div>
-                        <div class="extmeta-source-meta">
-                          <span>${esc(_t('上次同步：{time}', { time: fmtTime(r.lastSyncedAt) }))}</span>
-                          ${safeHome ? `<a href="${esc(safeHome)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">${esc(_t('仓库主页 ↗'))}</a>` : ''}
-                        </div>
-                        ${r.lastError ? `<div class="extmeta-source-err">${esc(_t('同步错误：{error}', { error: r.lastError }))}</div>` : ''}
-                      </div>
-                      <div class="extmeta-repo-actions">
-                        <button type="button" class="btn btn-sm" data-extmeta-repo-refresh="${esc(r.id)}">${esc(_t('刷新'))}</button>
-                        <button type="button" class="btn btn-sm" data-extmeta-repo-del="${esc(r.id)}" data-extmeta-repo-name="${esc(r.name || r.url)}">${esc(_t('删除'))}</button>
-                      </div>
-                    </div>`;
-                }).join('')}
-              </div>`}
-        </div>
-
-        <div class="extmeta-subdivider" style="margin-bottom:0">
-          <div class="section-head" style="margin-bottom:8px">
-            <span style="font-size:13px;font-weight:600">${esc(_t('已配置扩展数据源（{count}）', { count: visibleMarketSources.length }))}</span>
-            <span class="badge">${esc(_t('{count} 个已就绪', { count: visibleMarketSources.filter((s) => s.ready).length }))}</span>
-          </div>
-          ${visibleMarketSources.length === 0
-            ? `<div class="empty-box" style="padding:18px">${esc(_t('暂无扩展数据源，请订阅仓库或点击右上角「+ 手动添加自定义源」。'))}</div>`
-            : `<div class="extmeta-source-list">
-                ${visibleMarketSources.map((s) => {
-                  const km = extSourceKindMeta(s.kind);
-                  const sf = extSchemaFormatMeta(s);
-                  const syncJob = activeSyncBySource.get(s.id);
-                  const syncPct = syncJob && syncJob.totalBytes > 0
-                    ? Math.min(100, Math.round((Number(syncJob.downloadedBytes || 0) / Number(syncJob.totalBytes)) * 100))
-                    : 35;
-                  const indexedCount = Number((syncJob && (syncJob.indexedEntries ?? syncJob.indexed)) || 0);
-                  const rawPhase = syncJob ? String(syncJob.phase || syncJob.status || '').trim() : '';
-                  const syncPhaseLabel = ({
-                    downloading: _t('下载中'),
-                    indexing: _t('建索引中'),
-                    syncing: _t('同步中'),
-                    running: _t('同步中'),
-                  }[rawPhase] || rawPhase || _t('同步中'));
-                  const dict = sourceByID.get(s.tagDictSourceId);
-                  const isGallery = sf.raw === 'gallery_v1';
-                  const dictStatus = extGalleryDictionaryStatus(dict, activeSyncBySource.has(s.tagDictSourceId));
-                  return `
-                    <div class="extmeta-source-card">
-                      <div class="extmeta-source-head">
-                        <div class="extmeta-source-info">
-                          <div class="extmeta-source-title-row">
-                            <strong>${esc(s.name)}</strong>
-                            <span class="badge ${km.cls}">${esc(km.label)}</span>
-                            ${sf.label ? `<span class="badge ${sf.cls}" title="${esc(sf.raw)}">${esc(sf.label)}</span>` : ''}
-                            <span class="badge ${s.ready ? 'badge-success' : 'badge-warn'}">${esc(s.ready ? _t('已就绪') : _t('未就绪'))}</span>
-                            <span class="badge ${s.enabled ? 'badge-accent' : ''}">${esc(s.enabled ? _t('已启用') : _t('已停用'))}</span>
-                            ${s.kind === 'offline_sqlite' && s.importCovers ? `<span class="badge badge-accent">${esc(_t('匹配时导入内嵌封面'))}</span>` : ''}
-                            ${s.onlineEnabled ? `<span class="badge badge-warn">${esc(_t('在线补全已开'))}</span>` : ''}
-                          </div>
-                          ${s.description ? `<div style="font-size:12px;color:var(--text-secondary);margin-top:4px">${esc(s.description)}</div>` : ''}
-                          ${extWalWarningHTML(s)}
-                          <div class="extmeta-source-meta">
-                            <span>${_t('条目数：{count}', { count: `<strong>${Number(s.entryCount || 0).toLocaleString()}</strong>` })}</span>
-                            ${Number(s.fileSize || 0) > 0 ? `<span>${esc(_t('体积：{bytes}', { bytes: fmtBytes(s.fileSize) }))}</span>` : ''}
-                            <span>${esc(_t('更新频率：{freq}', { freq: extAutoUpdateLabel(s.autoUpdate) }))}</span>
-                            <span>${esc(_t('上次更新：{time}', { time: fmtTime(s.lastUpdatedAt) }))}</span>
-                            ${isGallery ? `<span>${esc(_t('标题策略：{mode}', { mode: _t((EXT_GALLERY_TITLE_MODES[s.titleMode] || EXT_GALLERY_TITLE_MODES.zh_clean)[0]) }))}</span>
-                              <span>${esc(_t('标签翻译：{mode}', { mode: extTagDisplayModeLabel(s.tagDisplayMode) }))}${s.tagDisplayMode === 'raw' ? '' : esc(_t('（{status}）', { status: dictStatus }))}</span>`
-                              : dict ? `<span>${esc(_t('词典：{name}（{mode}）', { name: dict.name, mode: extTagDisplayModeLabel(s.tagDisplayMode) }))}</span>` : ''}
-                          </div>
-                          ${(s.localPath || s.downloadUrl || s.onlineApiUrl) ? `
-                            <div class="extmeta-source-meta">
-                              ${s.localPath ? `<span>${esc(_t('本地路径：'))}<code>${esc(s.localPath)}</code></span>` : ''}
-                              ${s.downloadUrl ? `<span>${esc(_t('下载地址：'))}<code>${esc(s.downloadUrl)}</code></span>` : ''}
-                              ${s.onlineApiUrl ? `<span>${esc(_t('在线 API：'))}<code>${esc(s.onlineApiUrl)}</code></span>` : ''}
-                            </div>` : ''}
-                          ${syncJob ? `
-                            <div class="extmeta-sync-box">
-                              <div style="font-size:12px;color:var(--accent);margin-bottom:4px">
-                                ${esc(_t('同步状态：{phase}', { phase: syncPhaseLabel }))}
-                                ${syncJob.totalBytes > 0 ? ` · ${fmtBytes(syncJob.downloadedBytes)} / ${fmtBytes(syncJob.totalBytes)} (${syncPct}%)` : ''}
-                                ${indexedCount > 0 ? esc(_t(' · 已建索引 {count} 条', { count: indexedCount.toLocaleString() })) : ''}
-                              </div>
-                              <div class="progress-track"><span style="width:${syncPct}%"></span></div>
-                            </div>` : ''}
-                          ${s.lastError ? `<div class="extmeta-source-err">${esc(_t('最近错误：{error}', { error: s.lastError }))}</div>` : ''}
-                        </div>
-                        <div class="extmeta-source-actions">
-                          <label class="check-row" style="margin-right:4px">
-                            <input type="checkbox" data-extmeta-src-toggle="${esc(s.id)}" ${s.enabled ? 'checked' : ''}>
-                            <span>${esc(_t('启用'))}</span>
-                          </label>
-                          <button type="button" class="btn btn-sm" data-extmeta-src-sync="${esc(s.id)}" data-force="false" ${syncJob ? 'disabled' : ''}>${esc(s.ready ? _t('检查更新') : _t('立即下载'))}</button>
-                          <button type="button" class="btn btn-sm" data-extmeta-src-sync="${esc(s.id)}" data-force="true" ${syncJob ? 'disabled' : ''}>${esc(_t('强制重下'))}</button>
-                          <button type="button" class="btn btn-sm" data-extmeta-src-edit="${esc(s.id)}">${esc(_t('配置'))}</button>
-                          <button type="button" class="btn btn-sm" data-extmeta-src-del="${esc(s.id)}" data-extmeta-src-name="${esc(s.name)}">${esc(_t('删除'))}</button>
-                        </div>
-                      </div>
-                    </div>`;
-                }).join('')}
-              </div>`}
-        </div>
+        ${renderExtMetaMarketSectionsHTML({
+          repos,
+          visibleMarketSources,
+          sourceByID,
+          activeSyncBySource,
+          safeHttpURL: extSafeHttpURL,
+          sourceKindMeta: extSourceKindMeta,
+          schemaFormatMeta: extSchemaFormatMeta,
+          walWarningHTML: extWalWarningHTML,
+          autoUpdateLabel: extAutoUpdateLabel,
+          tagDisplayModeLabel: extTagDisplayModeLabel,
+          galleryDictionaryStatus: extGalleryDictionaryStatus,
+        })}
       </div>
 
       ${typeof renderLibrarySourceExportCardHTML === 'function' ? renderLibrarySourceExportCardHTML(libs) : ''}
@@ -1898,6 +1845,8 @@
         }
       };
     });
+
+    bindExtMetaMangaBakaCard(body, mbState, () => refreshBangumi());
 
     if (typeof bindLibrarySourceExportCard === 'function') bindLibrarySourceExportCard(body, () => void refreshBangumi());
     if (typeof bindMetadataDataToolsCards === 'function') bindMetadataDataToolsCards(body);
@@ -2156,6 +2105,7 @@
     }
 
     const hasActive = Boolean(arch.updating)
+      || Boolean(mbState.syncing)
       || activeSyncs.some((j) => j.status === 'queued' || j.status === 'running')
       || Boolean(onlineEnrich && (onlineEnrich.running || onlineEnrich.status === 'running' || onlineEnrich.status === 'cooldown'));
     const curPollSeq = (typeof state === 'object' && state ? (state.routeSeq || 0) : 0);

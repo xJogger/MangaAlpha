@@ -20,6 +20,8 @@
     return raw.replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n])));
   }
 
+  const COVER_SIZE_PRESET_LEGACY_VALUE = 'legacy_400';
+
   /** @param {any} raw @returns {'compact' | 'hd' | 'uhd'} */
   function normalizeCoverSizePreset(raw) {
     const val = String(raw == null ? '' : raw).trim().toLowerCase();
@@ -27,18 +29,57 @@
     return 'hd';
   }
 
+  /** @param {Record<string, any> | null | undefined} [settings] @returns {boolean} */
+  function isCoverSizePresetLegacy(settings) {
+    if (!settings || typeof settings !== 'object') return false;
+    const raw = settings.cover_size_preset_legacy;
+    return raw === true || String(raw == null ? '' : raw).trim().toLowerCase() === 'true';
+  }
+
+  /** @param {any} selectElOrRaw @returns {'compact' | 'hd' | 'uhd' | undefined} */
+  function collectCoverSizePresetPayload(selectElOrRaw) {
+    const raw = selectElOrRaw && typeof selectElOrRaw === 'object' && 'value' in selectElOrRaw
+      ? selectElOrRaw.value
+      : selectElOrRaw;
+    const val = String(raw == null ? '' : raw).trim().toLowerCase();
+    if (val === COVER_SIZE_PRESET_LEGACY_VALUE) return undefined;
+    return normalizeCoverSizePreset(val);
+  }
+
+  /**
+   * @param {Record<string, any>} payload
+   * @param {any} selectElOrRaw
+   * @returns {Record<string, any>}
+   */
+  function applyCoverSizePresetPayload(payload, selectElOrRaw) {
+    const nextPreset = collectCoverSizePresetPayload(selectElOrRaw);
+    if (nextPreset && payload && typeof payload === 'object') {
+      payload.cover_size_preset = nextPreset;
+    }
+    return payload;
+  }
+
   /** @param {Record<string, any>} [settings] @returns {string} */
   function renderCoverSizePresetFieldHTML(settings) {
     const _t = translateAdminCoverText;
+    const legacy = isCoverSizePresetLegacy(settings);
     const preset = normalizeCoverSizePreset(settings && settings.cover_size_preset);
+    const legacyOpt = legacy
+      ? `<option value="${COVER_SIZE_PRESET_LEGACY_VALUE}" selected>${esc(_t('旧版兼容（约 400px · 当前沿用旧缓存）'))}</option>`
+      : '';
+    const legacyHint = legacy
+      ? `<div class="field-hint">${esc(_t('当前仍沿用旧版 400px 缓存；一旦切换为 420px / 600px / 800px 并保存，此兼容选项将永久隐藏。'))}</div>`
+      : '';
     return `<div class="field">
       <label for="set-cover-size-preset">${esc(_t('封面缩略图清晰度'))}</label>
       <select id="set-cover-size-preset" name="cover_size_preset">
-        <option value="compact" ${preset === 'compact' ? 'selected' : ''}>${esc(_t('紧凑省流（420px）'))}</option>
-        <option value="hd" ${preset === 'hd' ? 'selected' : ''}>${esc(_t('高清（600px · 默认）'))}</option>
-        <option value="uhd" ${preset === 'uhd' ? 'selected' : ''}>${esc(_t('超清（800px）'))}</option>
+        ${legacyOpt}
+        <option value="compact" ${!legacy && preset === 'compact' ? 'selected' : ''}>${esc(_t('紧凑省流（420px）'))}</option>
+        <option value="hd" ${!legacy && preset === 'hd' ? 'selected' : ''}>${esc(_t('高清（600px · 默认）'))}</option>
+        <option value="uhd" ${!legacy && preset === 'uhd' ? 'selected' : ''}>${esc(_t('超清（800px）'))}</option>
       </select>
-      <div class="field-hint">${esc(_t('切档会自动作废旧缩略图并按需懒重压（绝不拆包归档）；超清档 Bangumi 封面按需拉取大图；单页收藏 640px 独立不受影响。'))}</div>
+      <div class="field-hint">${esc(_t('切档会自动作废旧缩略图并按需懒重压（绝不拆包归档）；高清（600px）与超清（800px）档 Bangumi 封面均按需拉取大图（仅 420px 紧凑档拉中图）；单页收藏 640px 独立不受影响。'))}</div>
+      ${legacyHint}
     </div>`;
   }
 
@@ -206,6 +247,9 @@
   // <shard-exports>
   Object.assign(MA.admin, {
     normalizeCoverSizePreset,
+    isCoverSizePresetLegacy,
+    collectCoverSizePresetPayload,
+    applyCoverSizePresetPayload,
     renderCoverSizePresetFieldHTML,
     renderAdminCacheStatsCardHTML,
     bindAdminCacheClearButtons,

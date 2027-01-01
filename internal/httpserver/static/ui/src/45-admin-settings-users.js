@@ -15,8 +15,8 @@
     bindAdminRetainedRecordsCard, renderAdminRetainedRecordsCardHTML,
   } = MA.shelf;
   const { paintAdminUpdateBanner, runAdminSubRender, jumpToSection } = MA.admin;
-  /** @type {MAAdminNamespace['normalizeCoverSizePreset']} */
-  const normalizeCoverSizePreset = (...a) => MA.admin.normalizeCoverSizePreset(...a);
+  /** @type {MAAdminNamespace['applyCoverSizePresetPayload']} */
+  const applyCoverSizePresetPayload = (...a) => MA.admin.applyCoverSizePresetPayload(...a);
   /** @type {MAAdminNamespace['renderCoverSizePresetFieldHTML']} */
   const renderCoverSizePresetFieldHTML = (...a) => MA.admin.renderCoverSizePresetFieldHTML(...a);
   /** @type {MAAdminNamespace['renderAdminCacheStatsCardHTML']} */
@@ -1072,7 +1072,7 @@
       } else {
         payload.default_cover_policy = 'metadata_first';
       }
-      payload.cover_size_preset = normalizeCoverSizePreset(fd.get('cover_size_preset'));
+      applyCoverSizePresetPayload(payload, fd.get('cover_size_preset'));
       ['volume_index_prefetch_enabled']
         .forEach((k) => { payload[k] = e.target.elements[k].checked ? 'true' : 'false'; });
       const offloadEl = e.target.elements && e.target.elements.eink_server_offload_enabled;

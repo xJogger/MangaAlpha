@@ -52,6 +52,7 @@ const STRICT_TYPED_SHARDS = new Set([
   '03-android-download-bridge.js',
   '30c-library-cover-reextract.js',
   '31-admin-remote-mounts.js',
+  '40b-admin-extmeta-bilingual.js',
   '45b-admin-cover-and-cache.js',
   '52-page-favorites.js',
   '90-cover-loader-and-init.js',

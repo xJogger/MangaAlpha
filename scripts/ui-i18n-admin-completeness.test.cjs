@@ -19,6 +19,7 @@ const ADMIN_SHARDS = [
   '30c-library-cover-reextract.js',
   '31-admin-remote-mounts.js',
   '40-admin-scrape-jobs-settings-users.js',
+  '40b-admin-extmeta-bilingual.js',
   '45-admin-settings-users.js',
   '45b-admin-cover-and-cache.js',
 ];

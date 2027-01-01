@@ -813,6 +813,7 @@ def verify(context, origin, root, sid, bid, browser_name="chromium"):
     verify_bilingual_layout_and_no_word_break(page, origin, sid)
     verify_spa_route_event_listener_zero_slope(context, origin, sid, browser_name=browser_name)
     verify_v412_dual_layer_covers_and_export(context, origin, root, page)
+    verify_v413_legacy_cover_preset_and_bilingual_headliners(context, origin, root, page)
     assert not errors, errors
 
     headers = {"Origin": origin, "X-FK115-UI": "1"}
@@ -1314,9 +1315,9 @@ def _verify_v412_preset_switching(context, page, call, root, fx):
     assert m_fmt == "png" and max(m_w, m_h) > 600 and (m_w, m_h) == (1000, 1500), (m_fmt, m_w, m_h)
     master_sha = sha256(master_bytes).hexdigest()
 
-    _fetch_image_checked(context, f"/api/v1/series/{s1_id}/thumbnail?u={uid}&v=e0hd", "jpeg", (400, 600))
-    derived_e0 = root / "data" / "thumbnails" / "derived" / "e0"
-    assert derived_e0.is_dir(), f"expected derived generation dir {derived_e0}"
+    _fetch_image_checked(context, f"/api/v1/series/{s1_id}/thumbnail?u={uid}&v=e1hd", "jpeg", (400, 600))
+    derived_e1 = root / "data" / "thumbnails" / "derived" / "e1"
+    assert derived_e1.is_dir(), f"expected derived generation dir {derived_e1}"
     fav_thumb_before, _, _, _ = _fetch_image_checked(
         context, f"/api/v1/page-favorites/{fav_id}/thumbnail", "jpeg", (426, 640),
     )
@@ -1327,8 +1328,8 @@ def _verify_v412_preset_switching(context, page, call, root, fx):
 
     # 1) hd (600) -> uhd (800)
     _switch_cover_preset_via_admin(page, call, root, uid, "uhd")
-    _wait_path_absent(derived_e0)
-    _fetch_image_checked(context, f"/api/v1/series/{s1_id}/thumbnail?u={uid}&v=e1uhd", "jpeg", (533, 800))
+    _wait_path_absent(derived_e1)
+    _fetch_image_checked(context, f"/api/v1/series/{s1_id}/thumbnail?u={uid}&v=e2uhd", "jpeg", (533, 800))
     assert sha256(master_path.read_bytes()).hexdigest() == master_sha
     page.goto(f"/series/{s1_id}")
     page.wait_for_function(
@@ -1340,20 +1341,20 @@ def _verify_v412_preset_switching(context, page, call, root, fx):
     )
 
     # 2) uhd (800) -> compact (420), while page-favorites thumbnail stays independently at 640px.
-    derived_e1 = root / "data" / "thumbnails" / "derived" / "e1"
+    derived_e2 = root / "data" / "thumbnails" / "derived" / "e2"
     _switch_cover_preset_via_admin(page, call, root, uid, "compact")
-    _wait_path_absent(derived_e1)
-    _fetch_image_checked(context, f"/api/v1/series/{s1_id}/thumbnail?u={uid}&v=e2compact", "jpeg", (280, 420))
+    _wait_path_absent(derived_e2)
+    _fetch_image_checked(context, f"/api/v1/series/{s1_id}/thumbnail?u={uid}&v=e3compact", "jpeg", (280, 420))
     fav_thumb_compact, _, fav_w, fav_h = _fetch_image_checked(
         context, f"/api/v1/page-favorites/{fav_id}/thumbnail", "jpeg", (426, 640),
     )
     assert max(fav_w, fav_h) == 640 and fav_thumb_compact == fav_thumb_before
 
     # 3) compact (420) -> hd (600) restore default
-    derived_e2 = root / "data" / "thumbnails" / "derived" / "e2"
+    derived_e3 = root / "data" / "thumbnails" / "derived" / "e3"
     _switch_cover_preset_via_admin(page, call, root, uid, "hd")
-    _wait_path_absent(derived_e2)
-    _fetch_image_checked(context, f"/api/v1/series/{s1_id}/thumbnail?u={uid}&v=e3hd", "jpeg", (400, 600))
+    _wait_path_absent(derived_e3)
+    _fetch_image_checked(context, f"/api/v1/series/{s1_id}/thumbnail?u={uid}&v=e4hd", "jpeg", (400, 600))
     assert sha256(master_path.read_bytes()).hexdigest() == master_sha
     print("PASS v4.12 dual-layer master & cover_size_preset 600->800->420->600 zero-unpack switching verified")
     return {"s1_master_path": master_path, "s1_master_sha": master_sha, "fav_thumb_sha": sha256(fav_thumb_before).hexdigest()}
@@ -1569,6 +1570,113 @@ def verify_v412_dual_layer_covers_and_export(context, origin, root, page):
     masters.update(_verify_v412_force_reextract_and_protection(context, page, call, root, fx))
     _verify_v412_cache_stats_and_derived_clear(context, page, call, root, fx, masters)
     _verify_v412_sqlite_export_cover_quality(page, root, fx)
+
+
+def verify_v413_legacy_cover_preset_and_bilingual_headliners(context, origin, root, page):
+    """Verify #35 one-time legacy_400 cover transition UI and #30+1A bilingual headliner ordering."""
+    # 1. #35: Simulate legacy upgraded DB (books exist, cover_size_preset & cover_preset_epoch absent -> epoch 0).
+    with closing(_open_main_db(root)) as db:
+        db.execute("DELETE FROM settings WHERE key IN ('cover_size_preset', 'cover_preset_epoch')")
+        db.commit()
+
+    page.goto(f"{origin}/admin?tab=settings")
+    preset_sel = page.locator("#set-cover-size-preset")
+    expect(preset_sel).to_be_visible()
+    page.wait_for_load_state("networkidle")
+    expect(preset_sel.locator('option[value="legacy_400"]')).to_have_count(1)
+    expect(preset_sel).to_have_value("legacy_400")
+
+    # Save an unrelated setting while staying on legacy_400: cover_size_preset must be omitted and legacy_400 preserved.
+    prefetch_input = page.locator('input[name="page_prefetch_count"]')
+    prefetch_input.fill("3")
+    page.evaluate("() => { document.getElementById('sys-settings-form').dataset.e2eStale = '1'; }")
+    with page.expect_response(
+        lambda res: urlsplit(res.url).path == "/admin/api/settings" and res.request.method == "PUT"
+    ) as unrelated_resp:
+        page.locator('#sys-settings-form button[type="submit"]').click()
+    assert unrelated_resp.value.status == 200, unrelated_resp.value.status
+    unrelated_sent = unrelated_resp.value.request.post_data_json
+    assert "cover_size_preset" not in unrelated_sent, unrelated_sent
+    page.wait_for_function(
+        "() => { const f = document.getElementById('sys-settings-form'); return Boolean(f && !f.dataset.e2eStale); }",
+        timeout=10000,
+    )
+    page.wait_for_load_state("networkidle")
+    expect(page.locator('input[name="page_prefetch_count"]')).to_have_value("3")
+    expect(page.locator("#set-cover-size-preset")).to_have_value("legacy_400")
+    expect(page.locator('#set-cover-size-preset option[value="legacy_400"]')).to_have_count(1)
+
+    # Explicitly select hd (600px) and save: legacy_400 must vanish permanently and persist across reload.
+    page.locator("#set-cover-size-preset").select_option("hd")
+    expect(page.locator("#set-cover-size-preset")).to_have_value("hd")
+    page.evaluate("() => { document.getElementById('sys-settings-form').dataset.e2eStale = '1'; }")
+    with page.expect_response(
+        lambda res: urlsplit(res.url).path == "/admin/api/settings" and res.request.method == "PUT"
+    ) as hd_resp:
+        page.locator('#sys-settings-form button[type="submit"]').click()
+    assert hd_resp.value.status == 200, hd_resp.value.status
+    assert hd_resp.value.request.post_data_json.get("cover_size_preset") == "hd", hd_resp.value.request.post_data_json
+    hd_body = hd_resp.value.json()
+    assert hd_body.get("cover_size_preset") == "hd" and hd_body.get("cover_size_preset_legacy") == "false", hd_body
+    page.wait_for_function(
+        "() => { const f = document.getElementById('sys-settings-form'); return Boolean(f && !f.dataset.e2eStale); }",
+        timeout=10000,
+    )
+    page.wait_for_load_state("networkidle")
+    expect(page.locator('#set-cover-size-preset option[value="legacy_400"]')).to_have_count(0)
+    expect(page.locator("#set-cover-size-preset")).to_have_value("hd")
+
+    page.reload()
+    expect(page.locator("#set-cover-size-preset")).to_be_visible()
+    page.wait_for_load_state("networkidle")
+    expect(page.locator('#set-cover-size-preset option[value="legacy_400"]')).to_have_count(0)
+    expect(page.locator("#set-cover-size-preset")).to_have_value("hd")
+    print("PASS v4.13 #35 legacy_400 one-time cover transition verified (keep on unrelated save, disappear after hd save)")
+
+    # 2. #30 + 1A: Language-adaptive offline metadata headliner ordering (EN -> MangaBaka first, zh-CN -> Bangumi first).
+    try:
+        lang_btn = page.locator('[data-lang-btn="1"]').first
+        expect(lang_btn).to_be_visible()
+        lang_btn.click()
+        page.wait_for_function("() => document.documentElement.lang === 'en'", timeout=5000)
+
+        page.goto(f"{origin}/admin?tab=bangumi")
+        mb_primary = page.locator('#extmeta-mangabaka-card[data-extmeta-primary-headliner="mangabaka"]')
+        bgm_secondary = page.locator('details.card-collapse[data-extmeta-secondary-headliner="bangumi"]')
+        expect(mb_primary).to_be_visible()
+        expect(bgm_secondary).to_be_visible()
+        page.wait_for_load_state("networkidle")
+        expect(mb_primary).to_contain_text("MangaBaka Global Offline Database")
+        assert bgm_secondary.evaluate("el => el.open") is False, "Bangumi details must start collapsed in EN"
+        en_order_ok = page.evaluate(
+            """() => {
+                const mb = document.querySelector('#extmeta-mangabaka-card[data-extmeta-primary-headliner="mangabaka"]');
+                const bgm = document.querySelector('details.card-collapse[data-extmeta-secondary-headliner="bangumi"]');
+                return Boolean(mb && bgm && (mb.compareDocumentPosition(bgm) & Node.DOCUMENT_POSITION_FOLLOWING));
+            }"""
+        )
+        assert en_order_ok, "EN locale must place MangaBaka primary card before collapsed Bangumi details"
+
+        # Toggle back to zh-CN and verify Bangumi returns to top while MangaBaka folds below.
+        page.locator('[data-lang-btn="1"]').first.click()
+        page.wait_for_function("() => document.documentElement.lang === 'zh-CN'", timeout=5000)
+        mb_secondary = page.locator('details.card-collapse[data-extmeta-secondary-headliner="mangabaka"]')
+        expect(mb_secondary).to_be_visible()
+        page.wait_for_load_state("networkidle")
+        assert mb_secondary.evaluate("el => el.open") is False, "MangaBaka details must start collapsed in zh-CN"
+        zh_order_ok = page.evaluate(
+            """() => {
+                const bgmH3 = Array.from(document.querySelectorAll('#admin-tab-body h3')).find(el => el.textContent.trim() === 'Bangumi 离线索引库');
+                const mb = document.querySelector('details.card-collapse[data-extmeta-secondary-headliner="mangabaka"]');
+                return Boolean(bgmH3 && mb && (bgmH3.compareDocumentPosition(mb) & Node.DOCUMENT_POSITION_FOLLOWING));
+            }"""
+        )
+        assert zh_order_ok, "zh-CN locale must place Bangumi card before collapsed MangaBaka details"
+        print("PASS v4.13 #30+1A bilingual headliner ordering verified (EN MangaBaka first / zh-CN Bangumi first)")
+    finally:
+        if page.evaluate("() => document.documentElement.lang") != "zh-CN":
+            page.evaluate("() => window.__MA_SET_LANG__ && window.__MA_SET_LANG__('zh-CN')")
+            page.wait_for_function("() => document.documentElement.lang === 'zh-CN'", timeout=5000)
 
 
 def main():

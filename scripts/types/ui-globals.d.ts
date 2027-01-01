@@ -256,7 +256,7 @@ interface MACoreNamespace {
   schedulePoll: (fn: (...args: any[]) => any, delayMs: number, expectedSeq?: any) => void;
   api: (url: string, opts?: any) => Promise<any>;
   fetchAuthenticatedBlob: (url: string, opts?: any) => Promise<{ blob: Blob; resp: Response }>;
-  startOfflineDownload: (url: string, filename?: string) => Promise<any>;
+  startOfflineDownload: (url: string, body?: Record<string, any>) => Promise<boolean>;
   recoverUserContext: () => any;
   recoverUnauthorized: (data?: any) => any;
   closeModal: () => void;
@@ -450,6 +450,48 @@ interface MAAdminNamespace {
   renderAdminBangumi: (body: any) => Promise<void>;
   jumpToSection: (el: any) => void;
   renderAdminJobs: (body: any) => Promise<void>;
+  // 40b-admin-extmeta-bilingual.js
+  isExtMetaGlobalLocale: () => boolean;
+  isMangaBakaV2Schema: (srcOrSchema: any) => boolean;
+  normalizeMangaBakaTitlePref: (raw: any) => 'en_official' | 'romaji' | 'native';
+  renderExtMetaTitleModeOptionsHTML: (schema: any, selectedValue?: any) => string;
+  renderExtMetaTitleModeFieldHTML: (prefix: string, schema: any, selectedValue?: any) => string;
+  syncExtMetaAddSourceTitleMode: (opts: {
+    isOfflineSQLite: boolean;
+    schemaValue: string;
+    activeTab: string;
+    titleFieldEl: HTMLElement | null;
+    titleSelEl: HTMLSelectElement | null;
+    tagDictFieldEl: HTMLElement | null;
+    galleryHintEl: HTMLElement | null;
+  }) => void;
+  localizeExtMetaRepo: (repo?: Record<string, any> | null) => { name: string; description: string };
+  localizeExtMetaSource: (src?: Record<string, any> | null) => { name: string; description: string };
+  renderExtMetaSourceOriginBadgesHTML: (src?: Record<string, any> | null) => string;
+  resolveExtMetaMangaBakaState: (ov: any, extSources: any[], activeSyncBySource: Map<string, any>) => any;
+  renderExtMetaHeadlinersHTML: (opts: {
+    bangumiInnerHTML: string;
+    archReady: boolean;
+    archSubjectCount: number;
+    archUpdating: boolean;
+    mb: any;
+    prevSecondaryKey: string;
+    prevSecondaryOpen: boolean;
+  }) => string;
+  bindExtMetaMangaBakaCard: (body: any, mb: any, refreshFn?: () => any) => void;
+  renderExtMetaMarketSectionsHTML: (opts: {
+    repos: any[];
+    visibleMarketSources: any[];
+    sourceByID: Map<string, any>;
+    activeSyncBySource: Map<string, any>;
+    safeHttpURL: (raw: any) => string;
+    sourceKindMeta: (k: any) => { label: string; cls: string };
+    schemaFormatMeta: (s: any) => { label: string; cls: string; raw: string };
+    walWarningHTML: (s: any) => string;
+    autoUpdateLabel: (m: any) => string;
+    tagDisplayModeLabel: (m: any) => string;
+    galleryDictionaryStatus: (d: any, syncing: boolean) => string;
+  }) => string;
   // 45-admin-settings-users.js
   isSelfUpdateBusyState: (stName: any) => boolean;
   openSelfUpdateConfirmModal: (st: any, onStarted?: any) => void;
@@ -459,6 +501,9 @@ interface MAAdminNamespace {
   renderAdminUsers: (body: any) => Promise<void>;
   // 45b-admin-cover-and-cache.js
   normalizeCoverSizePreset: (raw: any) => 'compact' | 'hd' | 'uhd';
+  isCoverSizePresetLegacy: (settings?: Record<string, any> | null) => boolean;
+  collectCoverSizePresetPayload: (selectElOrRaw: any) => 'compact' | 'hd' | 'uhd' | undefined;
+  applyCoverSizePresetPayload: (payload: Record<string, any>, selectElOrRaw: any) => Record<string, any>;
   renderCoverSizePresetFieldHTML: (settings?: Record<string, any>) => string;
   renderAdminCacheStatsCardHTML: (cache?: Record<string, any>) => string;
   bindAdminCacheClearButtons: (body: any, refreshSettings?: () => Promise<any> | void) => void;
