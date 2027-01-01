@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -1038,5 +1039,112 @@ VALUES(?, ?, 'https://bgm.example/c.jpg', 0, 'manual', '2026-06-01T00:00:00Z')`,
 	}
 	if fetchCalls.Load() != 1 {
 		t.Fatalf("second CacheBookBangumiCover made extra fetch: %d", fetchCalls.Load())
+	}
+}
+
+func TestBangumiColdCoverSingleDecodeAndNoLegacyFallback(t *testing.T) {
+	ctx := t.Context()
+	store, first, _ := thumbnailTestStore(t)
+	dataDir := t.TempDir()
+	svc, err := NewWithDataDir(store, filepath.Join(dataDir, "thumbnails", "series"), dataDir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	// Install deterministic decode counter (restored via t.Cleanup).
+	var decodeCount atomic.Int32
+	origDecode := decodeCoverImageFunc
+	decodeCoverImageFunc = func(raw []byte) (image.Image, string, error) {
+		decodeCount.Add(1)
+		return origDecode(raw)
+	}
+	t.Cleanup(func() { decodeCoverImageFunc = origDecode })
+
+	const subjectID int64 = 66201
+	// 800x1130 JPEG (> hd 600px maxEdge) forces derivation and cannot passthrough.
+	largeImg := makeSolidJPEG(t, 800, 1130, 88, color.RGBA{R: 35, G: 110, B: 210, A: 255})
+	legacy400 := makeSolidJPEG(t, 400, 560, 82, color.RGBA{R: 180, G: 50, B: 50, A: 255})
+
+	// Seed a legacy flat bgm_<id>.jpg + .public on disk while preset is hd (epoch=1).
+	legacyPath := filepath.Join(svc.bgmDir, fmt.Sprintf("bgm_%d.jpg", subjectID))
+	if err := os.WriteFile(legacyPath, legacy400, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyPath+".public", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	svc.ApplyCoverPreset(database.CoverSizePresetHD, 1)
+
+	// 2.1B + 2.3B: Bind series to Bangumi subject; zero background fetches occur and
+	// resolveBangumiDiskCacheLocked must NOT serve the stale 400px legacy cover under hd epoch=1.
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series_metadata(series_id, bgm_subject_id, is_nsfw, cover_source, updated_at)
+VALUES(?, ?, 0, 'bangumi', CURRENT_TIMESTAMP)`, first.SeriesID, subjectID); err != nil {
+		t.Fatal(err)
+	}
+	var fetchCalls atomic.Int32
+	gate := make(chan struct{})
+	fetcher := func(fctx context.Context, _ string, _ int64) ([]byte, error) {
+		fetchCalls.Add(1)
+		select {
+		case <-gate:
+			return largeImg, nil
+		case <-fctx.Done():
+			return nil, fctx.Err()
+		}
+	}
+	svc.SetBangumiCoverFetcher(fetcher)
+	svc.SetPublicBangumiCoverFetcher(fetcher)
+
+	if svc.hasCachedBangumiCover(subjectID, true) {
+		t.Fatal("2.1B violated: hd epoch=1 must not treat legacy 400px flat file as cached")
+	}
+	if fetchCalls.Load() != 0 {
+		t.Fatalf("2.3B violated: unexpected background network fetch before cover request: %d", fetchCalls.Load())
+	}
+
+	// Simulate real shelf ?defer=1 flow: first request returns ErrCoverWarming while background
+	// download is in flight; once download finishes, background singleflight installs master AND
+	// derives e1 thumbnail using the single already-decoded image.Image; subsequent retry hits
+	// derived cache with 0 extra image.Decode calls!
+	deferCtx := WithThumbnailBudgetStart(WithThumbnailDefer(ctx, true), time.Now().Add(-2*time.Second))
+	_, okWarm, errWarm := svc.GetForThumbnail(deferCtx, first.SeriesID)
+	if okWarm || !errors.Is(errWarm, ErrCoverWarming) {
+		t.Fatalf("first defer request = (ok=%v, err=%v), want ErrCoverWarming", okWarm, errWarm)
+	}
+	close(gate)
+
+	// Wait for the background singleflight to complete and retry.
+	var data Data
+	var ok bool
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		data, ok, err = svc.GetForThumbnail(ctx, first.SeriesID)
+		if err == nil && ok && len(data.Bytes) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("cover did not warm in time: ok=%v err=%v", ok, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if data.Width > 600 || data.Height > 600 {
+		t.Fatalf("derived hd cover exceeded 600px maxEdge: %dx%d", data.Width, data.Height)
+	}
+	if fetchCalls.Load() != 1 {
+		t.Fatalf("fetchCalls = %d, want 1", fetchCalls.Load())
+	}
+	if gotDecodes := decodeCount.Load(); gotDecodes != 1 {
+		t.Fatalf("image.Decode count across cold download + defer retry = %d, want exactly 1 (single-decode)", gotDecodes)
+	}
+
+	// Third hot request also incurs 0 extra image.Decode calls.
+	data2, ok2, err2 := svc.GetForThumbnail(ctx, first.SeriesID)
+	if err2 != nil || !ok2 || len(data2.Bytes) == 0 {
+		t.Fatalf("hot request failed: ok=%v err=%v", ok2, err2)
+	}
+	if gotDecodes := decodeCount.Load(); gotDecodes != 1 {
+		t.Fatalf("image.Decode count after hot cache hit = %d, want still 1", gotDecodes)
 	}
 }

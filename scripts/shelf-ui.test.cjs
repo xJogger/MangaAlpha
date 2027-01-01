@@ -932,7 +932,7 @@ test('SPA cover errors retry via clean fetch URLs without _r and fall back once'
         return { content: [{ id: 'volume', libraryId: 'lib1', name: 'Volume 1' }], totalElements: 1, totalPages: 1 };
       }
       if (req.pathname === '/api/v1/series/volume/thumbnail') {
-        return mockResponse(503, null, { 'Retry-After': '2' });
+        return mockResponse(503, null, { 'Retry-After': '1' });
       }
       return undefined;
     },
@@ -950,7 +950,7 @@ test('SPA cover errors retry via clean fetch URLs without _r and fall back once'
   assert.equal(frame.classList.contains('cover-warming-frame'), true);
 
   let expectedCount = 0;
-  for (const delay of [1200, 2000, 3000, 4000, 5000, 5000]) {
+  for (const delay of [600, 1000, 1600, 2500, 3500, 5000]) {
     await h.advanceTime(delay - 1);
     assert.equal(
       h.requests.filter((r) => r.pathname === '/api/v1/series/volume/thumbnail').length,
@@ -1011,7 +1011,7 @@ test('SPA cover retry renders 200 blob via ObjectURL and clears on load, disconn
   // 1. 200 blob turns into ObjectURL and is revoked on load.
   const first = mountBookImg();
   first.img.dispatchEvent(new DomEvent('error', { bubbles: false }));
-  await h.advanceTime(1200);
+  await h.advanceTime(600);
   assert.match(first.img.src, /^blob:https:\/\/fixture\.example\//);
   const blobUrl = first.img.src;
   first.img.dispatchEvent(new DomEvent('load', { bubbles: false }));
@@ -1029,7 +1029,7 @@ test('SPA cover retry renders 200 blob via ObjectURL and clears on load, disconn
     sample.img.dispatchEvent(new DomEvent('error', { bubbles: false }));
     mutate(sample.img);
     const expectedSrc = sample.img.src;
-    await h.advanceTime(1200);
+    await h.advanceTime(600);
     assert.equal(sample.img.src, expectedSrc);
     assert.equal(sample.img.classList.contains('cover-warming'), false);
     assert.equal(
@@ -1092,7 +1092,7 @@ test('SPA cover retry ignores malformed URLs and cancels requests scoped to the 
     if (mode === 'second-error') {
       img.dispatchEvent(new DomEvent('error', { bubbles: false }));
     } else {
-      await h.advanceTime(1200);
+      await h.advanceTime(600);
     }
     assert.equal(img.src, origSrc);
     assert.equal(img.classList.contains('cover-warming'), false);

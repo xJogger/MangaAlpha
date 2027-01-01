@@ -67,7 +67,7 @@ func writeKomgaThumbnailErrorOrHead(w http.ResponseWriter, r *http.Request, stat
 }
 
 // writeKomgaThumbnailFallback implements the 1A cover response contract for Komga thumbnail endpoints:
-//   - ErrCoverWarming -> 503 Service Unavailable (Retry-After: 2, X-FK115-Cover-Status: warming)
+//   - ErrCoverWarming -> 503 Service Unavailable (Retry-After: 1, X-FK115-Cover-Status: warming)
 //   - ?placeholder=1  -> 200 OK with pre-compiled 1x1 transparent PNG (private, no-store)
 //   - bare or ?placeholder=0 -> 404 Not Found (X-FK115-Cover-Status: missing, private, no-store)
 func (s *Server) writeKomgaThumbnailFallback(w http.ResponseWriter, r *http.Request, err error) {
@@ -76,7 +76,7 @@ func (s *Server) writeKomgaThumbnailFallback(w http.ResponseWriter, r *http.Requ
 	}
 	if errors.Is(err, thumbnail.ErrCoverWarming) {
 		w.Header().Set("Cache-Control", "private, no-store")
-		w.Header().Set("Retry-After", "2")
+		w.Header().Set("Retry-After", "1")
 		w.Header().Set("X-FK115-Cover-Status", "warming")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return

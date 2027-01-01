@@ -422,3 +422,178 @@ func TestPublicBangumiCoverFetcherSharesLiveClientTransportPool(t *testing.T) {
 		t.Fatalf("LiveClient and publicBangumiCoverFetcher diverged after proxy switch: err=%v same=%v", err, liveTr2 == tr2)
 	}
 }
+
+func TestPublicBangumiCoverFetcherIntercepts302ToR800AndFallsBack(t *testing.T) {
+	t.Run("302_rewrites_to_r800_zero_raw_large_bytes_and_closes_body", func(t *testing.T) {
+		var requested []string
+		var redirectBodyClosed atomic.Int32
+		fetcher := &publicBangumiCoverFetcher{
+			newClient: func(string) *http.Client {
+				return &http.Client{
+					Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+						requested = append(requested, r.URL.String())
+						switch r.URL.String() {
+						case "https://api.bgm.tv/v0/subjects/701/image?type=large":
+							return &http.Response{
+								StatusCode: http.StatusFound,
+								Header:     http.Header{"Location": []string{"https://lain.bgm.tv/pic/cover/l/11/22/701.jpg"}},
+								Body:       &trackingReadCloser{reader: strings.NewReader(""), closed: &redirectBodyClosed},
+								Request:    r,
+							}, nil
+						case "https://lain.bgm.tv/r/800/pic/cover/l/11/22/701.jpg":
+							return &http.Response{
+								StatusCode: http.StatusOK,
+								Body:       io.NopCloser(strings.NewReader("r800-public-bytes")),
+								Request:    r,
+							}, nil
+						case "https://lain.bgm.tv/pic/cover/l/11/22/701.jpg":
+							t.Fatal("raw /pic/cover/l/ must NOT be downloaded when /r/800/ succeeds")
+						}
+						return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+					}),
+				}
+			},
+			retryWaits: []time.Duration{time.Millisecond},
+			wait:       func(context.Context, time.Duration) error { return nil },
+		}
+
+		ctx := bangumi.WithCoverTier(t.Context(), bangumi.CoverTierLarge)
+		got, err := fetcher.fetch(ctx, "", "", 701)
+		if err != nil || string(got) != "r800-public-bytes" {
+			t.Fatalf("got=(%q, %v), want r800-public-bytes", got, err)
+		}
+		if redirectBodyClosed.Load() != 1 {
+			t.Fatalf("redirectBodyClosed = %d, want 1", redirectBodyClosed.Load())
+		}
+		if len(requested) != 2 || requested[0] != "https://api.bgm.tv/v0/subjects/701/image?type=large" || requested[1] != "https://lain.bgm.tv/r/800/pic/cover/l/11/22/701.jpg" {
+			t.Fatalf("unexpected request order: %v", requested)
+		}
+	})
+
+	t.Run("r800_404_falls_back_to_raw_large_location", func(t *testing.T) {
+		var requested []string
+		fetcher := &publicBangumiCoverFetcher{
+			newClient: func(string) *http.Client {
+				return &http.Client{
+					Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+						requested = append(requested, r.URL.String())
+						switch r.URL.String() {
+						case "https://api.bgm.tv/v0/subjects/702/image?type=large":
+							return &http.Response{
+								StatusCode: http.StatusFound,
+								Header:     http.Header{"Location": []string{"https://lain.bgm.tv/pic/cover/l/702.jpg"}},
+								Body:       io.NopCloser(strings.NewReader("")),
+								Request:    r,
+							}, nil
+						case "https://lain.bgm.tv/r/800/pic/cover/l/702.jpg":
+							return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+						case "https://lain.bgm.tv/pic/cover/l/702.jpg":
+							return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("raw-large-ok")), Request: r}, nil
+						}
+						return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+					}),
+				}
+			},
+			retryWaits: []time.Duration{time.Millisecond},
+			wait:       func(context.Context, time.Duration) error { return nil },
+		}
+
+		ctx := bangumi.WithCoverTier(t.Context(), bangumi.CoverTierLarge)
+		got, err := fetcher.fetch(ctx, "", "", 702)
+		if err != nil || string(got) != "raw-large-ok" {
+			t.Fatalf("got=(%q, %v), want raw-large-ok", got, err)
+		}
+		if len(requested) != 3 || requested[1] != "https://lain.bgm.tv/r/800/pic/cover/l/702.jpg" || requested[2] != "https://lain.bgm.tv/pic/cover/l/702.jpg" {
+			t.Fatalf("unexpected request order: %v", requested)
+		}
+	})
+
+	t.Run("r800_and_raw_large_404_fall_back_to_common", func(t *testing.T) {
+		var requested []string
+		fetcher := &publicBangumiCoverFetcher{
+			newClient: func(string) *http.Client {
+				return &http.Client{
+					Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+						requested = append(requested, r.URL.String())
+						switch r.URL.String() {
+						case "https://api.bgm.tv/v0/subjects/703/image?type=large":
+							return &http.Response{
+								StatusCode: http.StatusFound,
+								Header:     http.Header{"Location": []string{"https://lain.bgm.tv/pic/cover/l/703.jpg"}},
+								Body:       io.NopCloser(strings.NewReader("")),
+								Request:    r,
+							}, nil
+						case "https://api.bgm.tv/v0/subjects/703/image?type=common":
+							return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("common-ok")), Request: r}, nil
+						}
+						return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+					}),
+				}
+			},
+			retryWaits: []time.Duration{time.Millisecond},
+			wait:       func(context.Context, time.Duration) error { return nil },
+		}
+
+		ctx := bangumi.WithCoverTier(t.Context(), bangumi.CoverTierLarge)
+		got, err := fetcher.fetch(ctx, "", "", 703)
+		if err != nil || string(got) != "common-ok" {
+			t.Fatalf("got=(%q, %v), want common-ok", got, err)
+		}
+		want := []string{
+			"https://api.bgm.tv/v0/subjects/703/image?type=large",
+			"https://lain.bgm.tv/r/800/pic/cover/l/703.jpg",
+			"https://lain.bgm.tv/pic/cover/l/703.jpg",
+			"https://api.bgm.tv/v0/subjects/703/image?type=common",
+		}
+		if len(requested) != len(want) {
+			t.Fatalf("got=%v want=%v", requested, want)
+		}
+		for i := range want {
+			if requested[i] != want[i] {
+				t.Fatalf("requested[%d]=%q want=%q (all=%v)", i, requested[i], want[i], requested)
+			}
+		}
+	})
+
+	t.Run("302_ssrf_disallowed_and_no_icon_blocked_immediately", func(t *testing.T) {
+		for _, badLoc := range []string{
+			"https://evil.example.invalid/pic/cover/l/704.jpg",
+			"https://lain.bgm.tv/img/no_icon_subject.png",
+		} {
+			var requested []string
+			fetcher := &publicBangumiCoverFetcher{
+				newClient: func(string) *http.Client {
+					return &http.Client{
+						Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+							requested = append(requested, r.URL.String())
+							if r.URL.String() == "https://api.bgm.tv/v0/subjects/704/image?type=large" {
+								return &http.Response{
+									StatusCode: http.StatusFound,
+									Header:     http.Header{"Location": []string{badLoc}},
+									Body:       io.NopCloser(strings.NewReader("")),
+									Request:    r,
+								}, nil
+							}
+							return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+						}),
+					}
+				},
+				retryWaits: []time.Duration{time.Millisecond},
+				wait: func(context.Context, time.Duration) error {
+					t.Fatal("disallowed/no_icon 302 must not retry")
+					return nil
+				},
+			}
+			ctx := bangumi.WithCoverTier(t.Context(), bangumi.CoverTierLarge)
+			_, err := fetcher.fetch(ctx, "", "", 704)
+			if !errors.Is(err, bangumi.ErrCoverUnavailable) {
+				t.Fatalf("badLoc=%q: got err=%v, want ErrCoverUnavailable", badLoc, err)
+			}
+			for _, u := range requested {
+				if u == badLoc {
+					t.Fatalf("must not fetch blocked 302 target %q (requested=%v)", badLoc, requested)
+				}
+			}
+		}
+	})
+}

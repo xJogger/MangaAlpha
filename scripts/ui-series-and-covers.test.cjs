@@ -2652,10 +2652,10 @@ test('paginated series uses the whole-series CTA, fetches additional pages and d
 });
 
 // ---------------------------------------------------------------------------
-// 30. 4-way bounded fetch cover warmer: concurrency cap, Retry-After, zero _r= & route abort
+// 30. 8-way bounded fetch cover warmer: concurrency cap, Retry-After, warming fast first probe & route abort
 // ---------------------------------------------------------------------------
-test('4-way bounded fetch cover warmer caps concurrency at 4, never appends _r=, honors Retry-After, and aborts on route change', async (t) => {
-  const seriesItems = Array.from({ length: 10 }, (_, i) => ({
+test('8-way bounded fetch cover warmer caps concurrency at 8, never appends _r=, honors Retry-After & 600ms warming fast probe, and aborts on route change', async (t) => {
+  const seriesItems = Array.from({ length: 12 }, (_, i) => ({
     id: `s-${i}`,
     name: `Series ${i}`,
     libraryId: 'lib-1',
@@ -2671,26 +2671,11 @@ test('4-way bounded fetch cover warmer caps concurrency at 4, never appends _r=,
 
   const h = await bootSpaHarness({
     pathname: '/libraries',
-    auth: {
-      claimed: true,
-      authenticated: true,
-      userId: 'u-warm',
-      username: 'warmer',
-      role: 'admin',
-      isAdmin: true,
-      allowNsfw: true,
-      showNsfw: true,
-    },
-    localStorage: {
-      'fk115_cover_ver_u-warm': '42',
-      fk115_cover_user_id: 'u-warm',
-      'fk115_cover_nsfw_u-warm': 'true',
-    },
+    auth: { claimed: true, authenticated: true, userId: 'u-warm', username: 'warmer', role: 'admin', isAdmin: true, allowNsfw: true, showNsfw: true },
+    localStorage: { 'fk115_cover_ver_u-warm': '42', fk115_cover_user_id: 'u-warm', 'fk115_cover_nsfw_u-warm': 'true' },
     onApi: withApiDefaults((req) => {
       if (req.pathname === '/api/v1/libraries') return [{ id: 'lib-1', name: '主库', providerType: 'local' }];
-      if (req.pathname === '/api/v1/series') {
-        return { content: seriesItems, totalElements: 10, totalPages: 1, number: 0, empty: false, last: true };
-      }
+      if (req.pathname === '/api/v1/series') return { content: seriesItems, totalElements: 12, totalPages: 1, number: 0, empty: false, last: true };
       if (req.pathname === '/admin/api/me') return makeAccountMePayload({ user: { id: 'u-warm', username: 'warmer', role: 'admin' }, isAdmin: true });
       if (/^\/api\/v1\/series\/[^/]+\/thumbnail$/.test(req.pathname)) {
         seenUrls.push(req.url);
@@ -2712,31 +2697,31 @@ test('4-way bounded fetch cover warmer caps concurrency at 4, never appends _r=,
   t.after(() => h.dispose());
 
   const imgs = h.document.querySelectorAll('#library-cards .poster-thumb img');
-  assert.equal(imgs.length, 10);
+  assert.equal(imgs.length, 12);
 
-  // Trigger 10 cold cover errors simultaneously
+  // Trigger 12 cold cover errors simultaneously
   for (const img of imgs) {
     img.dispatchEvent(new DomEvent('error', { bubbles: false }));
     assert.equal(img.classList.contains('cover-warming'), true);
     assert.equal(img.closest('.poster-thumb').classList.contains('cover-warming-frame'), true);
   }
 
-  // Nothing fires before 1200ms initial backoff
-  await h.advanceTime(1199);
+  // Nothing fires before 600ms initial backoff
+  await h.advanceTime(599);
   assert.equal(inFlight.length, 0);
 
-  // At 1200ms strictly capped at 4 concurrent in-flight probes
+  // At 600ms strictly capped at 8 concurrent in-flight probes
   await h.advanceTime(1);
-  assert.equal(inFlight.length, 4);
-  assert.equal(maxObservedConcurrency, 4);
+  assert.equal(inFlight.length, 8);
+  assert.equal(maxObservedConcurrency, 8);
 
-  // First probe returns 503 with Retry-After: 6 -> frees slot for 5th cover and schedules 6000ms backoff
+  // First probe returns 503 with Retry-After: 6 -> frees slot for 9th cover and schedules 6000ms backoff
   const first = inFlight.shift();
   first.d.resolve(mockResponse(503, null, { 'Retry-After': '6' }));
   await h.flushMicrotasks();
 
-  assert.equal(inFlight.length, 4, 'queued 5th cover must immediately take the freed slot');
-  assert.equal(maxObservedConcurrency, 4, 'concurrency must never exceed 4');
+  assert.equal(inFlight.length, 8, 'queued 9th cover must immediately take the freed slot');
+  assert.equal(maxObservedConcurrency, 8, 'concurrency must never exceed 8');
 
   // Verify every fetch URL is clean without _r= and includes scoped u/v/defer/placeholder
   const expectedVer = h.MA.state.coverVer;
@@ -2745,12 +2730,11 @@ test('4-way bounded fetch cover warmer caps concurrency at 4, never appends _r=,
     assert.match(u, new RegExp(`\\?u=u-warm&v=${expectedVer}&defer=1&placeholder=1$`));
   }
 
-  // Verify Retry-After: 6 waits full 6000ms (still 1 fetch for s-0 after 5999ms when other slots finish)
   const activeSnapshot = inFlight.slice();
 
-  // Route transition calls abortCoverWarmers(): aborts all 4 active fetches, cancels scheduled Retry-After timer, strips warming classes
+  // Route transition calls abortCoverWarmers(): aborts all 8 active fetches, cancels scheduled Retry-After timer, strips warming classes
   await h.navigateTo('/account');
-  assert.ok(activeSnapshot.every(({ req }) => req.aborted), 'all 4 in-flight fetch controllers must be aborted on route change');
+  assert.ok(activeSnapshot.every(({ req }) => req.aborted), 'all 8 in-flight fetch controllers must be aborted on route change');
   assert.equal(inFlight.length, 0);
   for (const img of imgs) {
     assert.equal(img.classList.contains('cover-warming'), false);
@@ -2762,30 +2746,34 @@ test('4-way bounded fetch cover warmer caps concurrency at 4, never appends _r=,
   await h.advanceTime(10000);
   assert.equal(seenUrls.length, countAfterAbort, 'aborted Retry-After timer must not fire after route change');
 
-  // Separate check: verify Retry-After: 6 genuinely waits 6000ms before retrying when staying on route
+  // Separate check: Retry-After: 6 waits 6000ms, while warming+Retry-After: 1 on attempt 1 fast-probes at 600ms
   const s0Fetches = [];
+  const s1Fetches = [];
   const hRetry = await bootSpaHarness({
     pathname: '/libraries',
     auth: { claimed: true, authenticated: true, userId: 'u-warm', username: 'warmer', role: 'admin', isAdmin: true },
     onApi: withApiDefaults((req) => {
       if (req.pathname === '/api/v1/libraries') return [{ id: 'lib-1', name: '主库', providerType: 'local' }];
-      if (req.pathname === '/api/v1/series') {
-        return { content: [seriesItems[0]], totalElements: 1, totalPages: 1, number: 0, empty: false, last: true };
-      }
-      if (req.pathname === '/api/v1/series/s-0/thumbnail') {
-        s0Fetches.push(req.url);
-        return mockResponse(503, null, { 'Retry-After': '6' });
-      }
+      if (req.pathname === '/api/v1/series') return { content: [seriesItems[0], seriesItems[1]], totalElements: 2, totalPages: 1, number: 0, empty: false, last: true };
+      if (req.pathname === '/api/v1/series/s-0/thumbnail') { s0Fetches.push(req.url); return mockResponse(503, null, { 'Retry-After': '6' }); }
+      if (req.pathname === '/api/v1/series/s-1/thumbnail') { s1Fetches.push(req.url); return mockResponse(503, null, { 'Retry-After': '1', 'X-FK115-Cover-Status': 'warming' }); }
       return undefined;
     }),
   });
   t.after(() => hRetry.dispose());
 
-  const singleImg = hRetry.assertNodePresent('#library-cards .poster-thumb img');
-  singleImg.dispatchEvent(new DomEvent('error', { bubbles: false }));
-  await hRetry.advanceTime(1200);
+  const [img0, img1] = hRetry.document.querySelectorAll('#library-cards .poster-thumb img');
+  img0.dispatchEvent(new DomEvent('error', { bubbles: false }));
+  img1.dispatchEvent(new DomEvent('error', { bubbles: false }));
+  await hRetry.advanceTime(600);
   assert.equal(s0Fetches.length, 1);
-  await hRetry.advanceTime(5999);
+  assert.equal(s1Fetches.length, 1);
+  await hRetry.advanceTime(599);
+  assert.equal(s1Fetches.length, 1, 'warming fast probe must wait full 600ms');
+  await hRetry.advanceTime(1);
+  assert.equal(s1Fetches.length, 2, 'warming + Retry-After: 1 on attempt 1 must fast-probe at 600ms instead of 1000ms');
+  assert.equal(s0Fetches.length, 1, 'Retry-After: 6 must still wait');
+  await hRetry.advanceTime(5399);
   assert.equal(s0Fetches.length, 1, 'Retry-After: 6 must hold retry until 6000ms');
   await hRetry.advanceTime(1);
   assert.equal(s0Fetches.length, 2, 'Retry-After: 6 must retry at 6000ms');
@@ -2837,10 +2825,10 @@ test('collections and readlists render coverThumbURL and cold covers warm via 50
   colImg.dispatchEvent(new DomEvent('error', { bubbles: false }));
   assert.equal(colImg.classList.contains('cover-warming'), true);
 
-  await h.advanceTime(1200);
+  await h.advanceTime(600);
   assert.equal(probeCounts.get('/api/v1/collections/col-1/thumbnail'), 1);
-  await h.advanceTime(1999);
-  assert.equal(probeCounts.get('/api/v1/collections/col-1/thumbnail'), 1, 'second backoff must wait 2000ms');
+  await h.advanceTime(999);
+  assert.equal(probeCounts.get('/api/v1/collections/col-1/thumbnail'), 1, 'second backoff must wait 1000ms');
   await h.advanceTime(1);
   assert.equal(probeCounts.get('/api/v1/collections/col-1/thumbnail'), 2);
   assert.match(colImg.src, /^blob:http:\/\/127\.0\.0\.1:25600\/mock-blob-/);
@@ -2864,9 +2852,9 @@ test('collections and readlists render coverThumbURL and cold covers warm via 50
   assert.equal(rlImg.getAttribute('src'), `/api/v1/readlists/rl-1/thumbnail?u=u-org&v=${ver}&defer=1&placeholder=1`);
 
   rlImg.dispatchEvent(new DomEvent('error', { bubbles: false }));
-  await h.advanceTime(1200);
+  await h.advanceTime(600);
   assert.equal(probeCounts.get('/api/v1/readlists/rl-1/thumbnail'), 1);
-  await h.advanceTime(2000);
+  await h.advanceTime(1000);
   assert.equal(probeCounts.get('/api/v1/readlists/rl-1/thumbnail'), 2);
   assert.match(rlImg.src, /^blob:http:\/\/127\.0\.0\.1:25600\/mock-blob-/);
   assert.equal(h.objectUrls.size, 1);
@@ -3111,7 +3099,7 @@ test('coverThumbURL scopes u/v/defer/placeholder, auto-bumps on account or showN
   const img404 = imgs[0];
   const origSrc = img404.src;
   img404.dispatchEvent(new DomEvent('error', { bubbles: false }));
-  await h.advanceTime(1200);
+  await h.advanceTime(600);
 
   assert.equal(fetchCalls.length, 1);
   assert.equal(img404.src, origSrc, '404 fallback must NOT strip defer or rewrite img.src');
@@ -3127,11 +3115,11 @@ test('coverThumbURL scopes u/v/defer/placeholder, auto-bumps on account or showN
   img404.dispatchEvent(new DomEvent('load', { bubbles: false }));
   assert.equal(img404.classList.contains('cover-empty'), false);
 
-  // 2. Exhausted 503 retries across all 6 delays [1200, 2000, 3000, 4000, 5000, 5000] -> falls back to cover-empty
+  // 2. Exhausted 503 retries across all 6 delays [600, 1000, 1600, 2500, 3500, 5000] -> falls back to cover-empty
   const imgExhaust = imgs[1];
   const callsBeforeExhaust = fetchCalls.length;
   imgExhaust.dispatchEvent(new DomEvent('error', { bubbles: false }));
-  for (const delay of [1200, 2000, 3000, 4000, 5000, 5000]) {
+  for (const delay of [600, 1000, 1600, 2500, 3500, 5000]) {
     await h.advanceTime(delay);
   }
   assert.equal(fetchCalls.length - callsBeforeExhaust, 6, 'exhausted 503 warmer must stop after 6 probes');

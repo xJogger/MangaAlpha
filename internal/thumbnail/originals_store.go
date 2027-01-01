@@ -66,21 +66,30 @@ func masterFileName(key, ext string) string {
 	return hex.EncodeToString(sum[:]) + ext
 }
 
+// validateAndDecodeCoverOriginal validates raw cover bytes via CheckImageSafe + a single
+// full image.Decode, returning the decoded image so callers can immediately derive thumbnails
+// without decoding the same bytes a second time.
+func validateAndDecodeCoverOriginal(raw []byte) (decoded image.Image, format, mediaType, ext string, width, height int, err error) {
+	cfg, fmtName, cErr := einkimg.CheckImageSafe(raw)
+	if cErr != nil {
+		return nil, "", "", "", 0, 0, fmt.Errorf("%w: validate cover image: %w", ErrInvalidCoverImage, cErr)
+	}
+	ext, ok := coverExtForFormat(fmtName)
+	if !ok {
+		return nil, "", "", "", 0, 0, fmt.Errorf("%w: unsupported format %q", ErrInvalidCoverImage, fmtName)
+	}
+	img, _, dErr := decodeCoverImage(raw)
+	if dErr != nil {
+		return nil, "", "", "", 0, 0, fmt.Errorf("%w: decode cover image: %w", ErrInvalidCoverImage, dErr)
+	}
+	return img, fmtName, coverMediaTypeForFormat(fmtName), ext, cfg.Width, cfg.Height, nil
+}
+
 // validateRawCoverOriginal validates raw cover bytes via CheckImageSafe + full decode
 // so zero-transcode master storage never persists corrupt payloads or pixel bombs.
 func validateRawCoverOriginal(raw []byte) (mediaType, ext string, width, height int, err error) {
-	cfg, format, cErr := einkimg.CheckImageSafe(raw)
-	if cErr != nil {
-		return "", "", 0, 0, fmt.Errorf("%w: validate cover image: %w", ErrInvalidCoverImage, cErr)
-	}
-	ext, ok := coverExtForFormat(format)
-	if !ok {
-		return "", "", 0, 0, fmt.Errorf("%w: unsupported format %q", ErrInvalidCoverImage, format)
-	}
-	if _, _, dErr := image.Decode(bytes.NewReader(raw)); dErr != nil {
-		return "", "", 0, 0, fmt.Errorf("%w: decode cover image: %w", ErrInvalidCoverImage, dErr)
-	}
-	return coverMediaTypeForFormat(format), ext, cfg.Width, cfg.Height, nil
+	_, _, mediaType, ext, width, height, err = validateAndDecodeCoverOriginal(raw)
+	return mediaType, ext, width, height, err
 }
 
 // prepareLocalArchiveMaster builds the 1600px/Q92 local archive master:
@@ -390,9 +399,16 @@ func (s *Service) cleanupLegacyBangumiFlatLocked(subjectID int64) {
 }
 
 type fetchedBangumiMaster struct {
-	raw      []byte
-	tier     string
-	isLegacy bool
+	raw        []byte
+	tier       string
+	isLegacy   bool
+	decoded    image.Image
+	format     string
+	width      int
+	height     int
+	derived    Data
+	derivedDir string
+	cleared    bool
 }
 
 type bangumiMasterFetchReq struct {
@@ -426,8 +442,18 @@ func (s *Service) deriveBangumiMaster(ctx context.Context, subjectID int64, m fe
 	if m.isLegacy {
 		return Data{Bytes: m.raw, MediaType: "image/jpeg"}, nil
 	}
+	spec, _, activeDir := s.activeDerivedTarget()
+	if len(m.derived.Bytes) > 0 && m.derivedDir == activeDir {
+		return m.derived, nil
+	}
+	if m.cleared {
+		if m.format == "jpeg" && m.width > 0 && m.height > 0 && m.width <= spec.MaxEdge && m.height <= spec.MaxEdge && len(m.raw) <= CoverDerivedPassthroughMax {
+			return Data{Bytes: m.raw, MediaType: "image/jpeg", Width: m.width, Height: m.height}, nil
+		}
+		return encodeDerivedInMemoryWithDecoded(m.raw, m.decoded, spec)
+	}
 	key := hashDerivedKeyWithBytes(fmt.Sprintf("bgm:%d:%s", subjectID, m.tier), m.raw)
-	return s.deriveCover(ctx, "bangumi", key, m.raw)
+	return s.deriveCoverWithDecoded(ctx, "bangumi", key, m.raw, m.decoded, m.format, m.width, m.height)
 }
 
 func (s *Service) fetchCanonicalBangumiCover(ctx context.Context, subjectID int64, coverURL string, nsfwSeries, knownPublic bool) (Data, error) {
@@ -529,7 +555,11 @@ func (s *Service) loadOrFetchBangumiMaster(ctx context.Context, req bangumiMaste
 	if err != nil {
 		return fetchedBangumiMaster{}, err
 	}
-	defer releaseSlot()
+	var releaseOnce sync.Once
+	releaseSlotClean := func() {
+		releaseOnce.Do(releaseSlot)
+	}
+	defer releaseSlotClean()
 
 	dlCtx, dlCleanup := s.detachWithServiceLifecycle(ctx, 20*time.Second)
 	defer dlCleanup()
@@ -543,29 +573,45 @@ func (s *Service) loadOrFetchBangumiMaster(ctx context.Context, req bangumiMaste
 		return fetchedBangumiMaster{}, errBangumiCoverUnavailable
 	}
 
-	fetched, ext, err := s.fetchAndValidateBangumiRaw(dlCtx, req, bgmEpoch, userEpoch)
+	fetched, decoded, format, width, height, ext, err := s.fetchAndValidateBangumiRaw(dlCtx, req, bgmEpoch, userEpoch)
+	releaseSlotClean()
 	if err != nil {
 		return fetchedBangumiMaster{}, err
 	}
-	return s.installBangumiMaster(req, clearEpoch, fetched, ext)
+	master, persisted, err := s.installBangumiMaster(req, clearEpoch, fetched, decoded, format, width, height, ext)
+	if err != nil {
+		return fetchedBangumiMaster{}, err
+	}
+	if persisted && master.decoded != nil && s.derivedDir != "" && !s.serviceClosing() {
+		_, _, dirBefore := s.activeDerivedTarget()
+		key := hashDerivedKeyWithBytes(fmt.Sprintf("bgm:%d:%s", req.subjectID, master.tier), master.raw)
+		if derived, dErr := s.deriveCoverWithDecoded(dlCtx, "bangumi", key, master.raw, master.decoded, master.format, master.width, master.height); dErr == nil && len(derived.Bytes) > 0 {
+			_, _, dirAfter := s.activeDerivedTarget()
+			if dirAfter == dirBefore {
+				master.derived = derived
+				master.derivedDir = dirAfter
+			}
+		}
+	}
+	return master, nil
 }
 
-func (s *Service) fetchAndValidateBangumiRaw(dlCtx context.Context, req bangumiMasterFetchReq, bgmEpoch, userEpoch uint64) ([]byte, string, error) {
+func (s *Service) fetchAndValidateBangumiRaw(dlCtx context.Context, req bangumiMasterFetchReq, bgmEpoch, userEpoch uint64) ([]byte, image.Image, string, int, int, string, error) {
 	tierCtx := database.WithBangumiCoverTier(dlCtx, req.targetTier)
 	fetched, err := s.fetchBangumiCoverRaw(tierCtx, req.scope, req.coverURL, req.subjectID, req.knownPublic)
 	if err != nil {
 		s.recordBangumiFetchFailure(req, bgmEpoch, userEpoch, err)
-		return nil, "", err
+		return nil, nil, "", 0, 0, "", err
 	}
-	_, ext, _, _, vErr := validateRawCoverOriginal(fetched)
+	decoded, format, _, ext, width, height, vErr := validateAndDecodeCoverOriginal(fetched)
 	if req.nsfwSeries {
 		s.recordBangumiNSFWResult(req.scope.UserID, bgmEpoch, userEpoch, vErr)
 	}
 	if vErr != nil {
 		s.cacheBangumiCoverFailure(req.flightKey, req.scope.UserID, req.publicOnly, bgmEpoch, userEpoch, bgmFailureTTL)
-		return nil, "", vErr
+		return nil, nil, "", 0, 0, "", vErr
 	}
-	return fetched, ext, nil
+	return fetched, decoded, format, width, height, ext, nil
 }
 
 func (s *Service) recordBangumiFetchFailure(req bangumiMasterFetchReq, bgmEpoch, userEpoch uint64, err error) {
@@ -582,11 +628,19 @@ func (s *Service) recordBangumiFetchFailure(req bangumiMasterFetchReq, bgmEpoch,
 	s.cacheBangumiCoverFailure(req.flightKey, req.scope.UserID, req.publicOnly, bgmEpoch, userEpoch, ttl)
 }
 
-func (s *Service) installBangumiMaster(req bangumiMasterFetchReq, clearEpoch uint64, fetched []byte, ext string) (fetchedBangumiMaster, error) {
+func (s *Service) installBangumiMaster(
+	req bangumiMasterFetchReq,
+	clearEpoch uint64,
+	fetched []byte,
+	decoded image.Image,
+	format string,
+	width, height int,
+	ext string,
+) (fetchedBangumiMaster, bool, error) {
 	// Write temp files outside s.bgmMu so concurrent hot cover reads are never blocked by disk I/O.
 	tmpCover, err := writeTempCacheFile(s.bgmOrigDir, ".bgm-orig-*", fetched)
 	if err != nil {
-		return fetchedBangumiMaster{}, err
+		return fetchedBangumiMaster{}, false, err
 	}
 	defer os.Remove(tmpCover)
 
@@ -594,7 +648,7 @@ func (s *Service) installBangumiMaster(req bangumiMasterFetchReq, clearEpoch uin
 	if req.publicOnly {
 		tmpPub, err = writeTempCacheFile(s.bgmOrigDir, ".bgm-pub-*", nil)
 		if err != nil {
-			return fetchedBangumiMaster{}, err
+			return fetchedBangumiMaster{}, false, err
 		}
 		defer os.Remove(tmpPub)
 	}
@@ -604,32 +658,38 @@ func (s *Service) installBangumiMaster(req bangumiMasterFetchReq, clearEpoch uin
 	s.bgmMu.Lock()
 	defer s.bgmMu.Unlock()
 	if s.bgmClearEpoch != clearEpoch {
-		return fetchedBangumiMaster{raw: fetched, tier: req.targetTier}, nil
+		return fetchedBangumiMaster{
+			raw: fetched, tier: req.targetTier,
+			decoded: decoded, format: format, width: width, height: height, cleared: true,
+		}, false, nil
 	}
 	if existing, _, exists := s.readBangumiMasterLocked(req.subjectID, req.targetTier, req.publicOnly); exists && len(existing) > 0 {
-		return fetchedBangumiMaster{raw: existing, tier: req.targetTier}, nil
+		return fetchedBangumiMaster{raw: existing, tier: req.targetTier}, false, nil
 	}
 	// Clean any older extension for this same tier before installing the new master.
 	s.cleanupBangumiTierFilesLocked(req.subjectID, req.targetTier, ext)
 	if !req.publicOnly {
 		if err := os.Remove(targetPath + ".public"); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fetchedBangumiMaster{}, err
+			return fetchedBangumiMaster{}, false, err
 		}
 	}
 	if err := os.Rename(tmpCover, targetPath); err != nil {
-		return fetchedBangumiMaster{}, err
+		return fetchedBangumiMaster{}, false, err
 	}
 	if s.bgmStatsLoaded {
 		s.recordBangumiCoverStatLocked("originals/"+filepath.Base(targetPath), int64(len(fetched)))
 	}
 	if req.publicOnly {
 		if err := os.Rename(tmpPub, targetPath+".public"); err != nil {
-			return fetchedBangumiMaster{}, err
+			return fetchedBangumiMaster{}, false, err
 		}
 	}
 	s.cleanupSupersededBangumiFilesLocked(req.subjectID, req.targetTier, req.epoch)
 	delete(s.bgmFailures, req.flightKey)
-	return fetchedBangumiMaster{raw: fetched, tier: req.targetTier}, nil
+	return fetchedBangumiMaster{
+		raw: fetched, tier: req.targetTier,
+		decoded: decoded, format: format, width: width, height: height,
+	}, true, nil
 }
 
 func (s *Service) cleanupSupersededBangumiFilesLocked(subjectID int64, targetTier string, epoch uint64) {

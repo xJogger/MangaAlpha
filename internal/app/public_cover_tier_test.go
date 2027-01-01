@@ -43,14 +43,14 @@ func TestPublicBangumiCoverFetcherCoverTierLargeAndFallback(t *testing.T) {
 		}
 	})
 
-	t.Run("large_404_falls_back_to_common", func(t *testing.T) {
+	t.Run("r800_and_large_404_fall_back_to_common", func(t *testing.T) {
 		var seen []string
 		fetcher := &publicBangumiCoverFetcher{
 			newClient: func(string) *http.Client {
 				return &http.Client{
 					Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 						seen = append(seen, r.URL.String())
-						if r.URL.String() == "https://lain.bgm.tv/pic/cover/l/01/02/702.jpg" {
+						if r.URL.String() == "https://lain.bgm.tv/r/800/pic/cover/l/01/02/702.jpg" || r.URL.String() == "https://lain.bgm.tv/pic/cover/l/01/02/702.jpg" {
 							return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
 						}
 						if r.URL.String() == "https://lain.bgm.tv/r/400/pic/cover/l/01/02/702.jpg" {
@@ -70,10 +70,15 @@ func TestPublicBangumiCoverFetcherCoverTierLargeAndFallback(t *testing.T) {
 		ctx := bangumi.WithCoverTier(t.Context(), bangumi.CoverTierLarge)
 		got, err := fetcher.fetch(ctx, "", "https://lain.bgm.tv/r/400/pic/cover/l/01/02/702.jpg", 702)
 		if err != nil || string(got) != "public-common-fallback" {
-			t.Fatalf("fetch(large->common) = (%q, %v)", got, err)
+			t.Fatalf("fetch(r800->large->common) = (%q, %v)", got, err)
 		}
-		if len(seen) != 2 || seen[0] != "https://lain.bgm.tv/pic/cover/l/01/02/702.jpg" || seen[1] != "https://lain.bgm.tv/r/400/pic/cover/l/01/02/702.jpg" {
-			t.Fatalf("unexpected requests: %v", seen)
+		want := []string{
+			"https://lain.bgm.tv/r/800/pic/cover/l/01/02/702.jpg",
+			"https://lain.bgm.tv/pic/cover/l/01/02/702.jpg",
+			"https://lain.bgm.tv/r/400/pic/cover/l/01/02/702.jpg",
+		}
+		if len(seen) != len(want) || seen[0] != want[0] || seen[1] != want[1] || seen[2] != want[2] {
+			t.Fatalf("unexpected requests: got=%v want=%v", seen, want)
 		}
 	})
 }

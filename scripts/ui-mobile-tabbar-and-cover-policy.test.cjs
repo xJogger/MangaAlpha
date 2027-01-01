@@ -1375,8 +1375,8 @@ test('cover policy enforces user isolation (u=), NSFW toggle coverVer bump, 503 
   assert.equal(warmImg.classList.contains('cover-warming'), true);
   assert.equal(warmThumb.classList.contains('cover-warming-frame'), true);
 
-  // First retry fires at 1200ms -> 503 with Retry-After: 3
-  await h.advanceTime(1200);
+  // First retry fires at 600ms -> 503 with Retry-After: 3
+  await h.advanceTime(600);
   const warmProbes1 = findRequests(h, 'GET', '/api/v1/series/s-warm/thumbnail');
   assert.equal(warmProbes1.length, 1);
   assert.equal(warmProbes1[0].searchParams.get('u'), 'u2');
@@ -1384,7 +1384,7 @@ test('cover policy enforces user isolation (u=), NSFW toggle coverVer bump, 503 
   assert.equal(warmProbes1[0].searchParams.get('placeholder'), '1');
   assert.equal(warmProbes1[0].searchParams.get('_r'), null, 'cover retry must never pollute cache key with _r=');
 
-  // Retry-After: 3s overrides default 2000ms backoff
+  // Retry-After: 3s overrides default 1000ms backoff
   await h.advanceTime(2900);
   assert.equal(findRequests(h, 'GET', '/api/v1/series/s-warm/thumbnail').length, 1);
   await h.advanceTime(150);
@@ -1404,7 +1404,7 @@ test('cover policy enforces user isolation (u=), NSFW toggle coverVer bump, 503 
   const missImg = h.assertNodePresent(missCard.querySelector('.poster-thumb img'));
   missImg.dispatchEvent(new DomEvent('error', { bubbles: false }));
   assert.equal(missImg.classList.contains('cover-warming'), true);
-  await h.advanceTime(1200);
+  await h.advanceTime(600);
   assert.equal(findRequests(h, 'GET', '/api/v1/series/s-miss/thumbnail').length, 1);
   assert.equal(missImg.classList.contains('cover-empty'), true);
   assert.equal(missImg.classList.contains('cover-warming'), false);
@@ -1414,7 +1414,7 @@ test('cover policy enforces user isolation (u=), NSFW toggle coverVer bump, 503 
   const offlineImg = h.assertNodePresent(offlineCard.querySelector('.poster-thumb img'));
   offlineImg.dispatchEvent(new DomEvent('error', { bubbles: false }));
   assert.equal(offlineImg.classList.contains('cover-warming'), true);
-  await h.advanceTime(1200);
+  await h.advanceTime(600);
   assert.equal(findRequests(h, 'GET', '/api/v1/series/s-offline/thumbnail').length, 1);
   assert.equal(offlineImg.classList.contains('cover-empty'), true);
   assert.equal(offlineImg.classList.contains('cover-warming'), false);

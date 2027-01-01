@@ -203,32 +203,51 @@ func (s *Service) loadInitialCoverPreset(store *database.Store) {
 	s.presetMu.Unlock()
 }
 
-func encodeCoverJPEG(data []byte, maxEdge, quality int) ([]byte, int, int, error) {
+var decodeCoverImageFunc = func(data []byte) (image.Image, string, error) {
+	return image.Decode(bytes.NewReader(data))
+}
+
+func decodeCoverImage(data []byte) (image.Image, string, error) {
+	return decodeCoverImageFunc(data)
+}
+
+func encodeDecodedCoverJPEG(source image.Image, maxEdge, quality int) ([]byte, int, int, error) {
+	if source == nil {
+		return nil, 0, 0, ErrInvalidCoverImage
+	}
 	if maxEdge <= 0 {
 		maxEdge = defaultMaxEdge
 	}
 	if quality <= 0 || quality > 100 {
 		quality = jpegQuality
 	}
-	config, _, err := einkimg.CheckImageSafe(data)
-	if err != nil {
-		return nil, 0, 0, fmt.Errorf("%w: validate cover image: %w", ErrInvalidCoverImage, err)
+	b := source.Bounds()
+	origW, origH := b.Dx(), b.Dy()
+	if origW <= 0 || origH <= 0 {
+		return nil, 0, 0, ErrInvalidCoverImage
 	}
-	source, _, err := image.Decode(bytes.NewReader(data))
-	if err != nil {
-		return nil, 0, 0, fmt.Errorf("%w: decode cover image: %w", ErrInvalidCoverImage, err)
-	}
-	width, height := scaledSize(config.Width, config.Height, maxEdge)
+	width, height := scaledSize(origW, origH, maxEdge)
 	target := image.NewRGBA(image.Rect(0, 0, width, height))
 	stddraw.Draw(target, target.Bounds(), &image.Uniform{C: color.White}, image.Point{}, stddraw.Src)
-	if width != config.Width || height != config.Height {
-		xdraw.CatmullRom.Scale(target, target.Bounds(), source, source.Bounds(), stddraw.Over, nil)
+	if width != origW || height != origH {
+		xdraw.CatmullRom.Scale(target, target.Bounds(), source, b, stddraw.Over, nil)
 	} else {
-		stddraw.Draw(target, target.Bounds(), source, source.Bounds().Min, stddraw.Over)
+		stddraw.Draw(target, target.Bounds(), source, b.Min, stddraw.Over)
 	}
 	var output bytes.Buffer
 	if err := jpeg.Encode(&output, target, &jpeg.Options{Quality: quality}); err != nil {
 		return nil, 0, 0, err
 	}
 	return output.Bytes(), width, height, nil
+}
+
+func encodeCoverJPEG(data []byte, maxEdge, quality int) ([]byte, int, int, error) {
+	if _, _, err := einkimg.CheckImageSafe(data); err != nil {
+		return nil, 0, 0, fmt.Errorf("%w: validate cover image: %w", ErrInvalidCoverImage, err)
+	}
+	source, _, err := decodeCoverImage(data)
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("%w: decode cover image: %w", ErrInvalidCoverImage, err)
+	}
+	return encodeDecodedCoverJPEG(source, maxEdge, quality)
 }

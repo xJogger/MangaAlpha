@@ -93,7 +93,6 @@
     "internal/bangumi/conformal_v3.go::applyMondrianConformalDecision": 36,
     "internal/bangumi/crosslingual_dict.go::LoadCrossLingualDict": 50,
     "internal/bangumi/issue.go::extractMagazineIssueSpan": 44,
-    "internal/bangumi/live_client.go::(*LiveClient).FetchCoverBytes": 26,
     "internal/bangumi/live_client.go::mapAPISubject": 34,
     "internal/bangumi/masm_v2_cascade.go::matchMultiPublisher": 33,
     "internal/bangumi/match_decision.go::EvaluateOfflineMatch": 98,

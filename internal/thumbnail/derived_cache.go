@@ -141,7 +141,20 @@ func (s *Service) getDerivedCachedOnly(bucket, key string) (Data, bool) {
 }
 
 func encodeDerivedInMemory(raw []byte, spec CoverPresetSpec) (Data, error) {
-	jpg, w, h, err := encodeCoverJPEG(raw, spec.MaxEdge, spec.Quality)
+	return encodeDerivedInMemoryWithDecoded(raw, nil, spec)
+}
+
+func encodeDerivedInMemoryWithDecoded(raw []byte, decoded image.Image, spec CoverPresetSpec) (Data, error) {
+	var (
+		jpg  []byte
+		w, h int
+		err  error
+	)
+	if decoded != nil {
+		jpg, w, h, err = encodeDecodedCoverJPEG(decoded, spec.MaxEdge, spec.Quality)
+	} else {
+		jpg, w, h, err = encodeCoverJPEG(raw, spec.MaxEdge, spec.Quality)
+	}
 	if err != nil {
 		return Data{}, err
 	}
@@ -169,6 +182,10 @@ func (s *Service) serviceClosing() bool {
 //   - All other formats (png/webp/gif) or larger JPEGs are never upscaled and are encoded as
 //     JPEG at the active preset quality, cached atomically under derived/e<epoch>/<bucket>/<key>.jpg.
 func (s *Service) deriveCover(ctx context.Context, bucket, key string, raw []byte) (Data, error) {
+	return s.deriveCoverWithDecoded(ctx, bucket, key, raw, nil, "", 0, 0)
+}
+
+func (s *Service) deriveCoverWithDecoded(ctx context.Context, bucket, key string, raw []byte, decoded image.Image, format string, origW, origH int) (Data, error) {
 	if len(raw) == 0 {
 		return Data{}, ErrInvalidCoverImage
 	}
@@ -176,36 +193,39 @@ func (s *Service) deriveCover(ctx context.Context, bucket, key string, raw []byt
 		ctx = context.Background()
 	}
 	spec, _, dirName := s.activeDerivedTarget()
-	cfg, format, err := einkimg.CheckImageSafe(raw)
-	if err != nil {
-		return Data{}, fmt.Errorf("%w: validate cover image: %w", ErrInvalidCoverImage, err)
+	if decoded == nil || format == "" || origW <= 0 || origH <= 0 {
+		cfg, fmtName, err := einkimg.CheckImageSafe(raw)
+		if err != nil {
+			return Data{}, fmt.Errorf("%w: validate cover image: %w", ErrInvalidCoverImage, err)
+		}
+		format, origW, origH = fmtName, cfg.Width, cfg.Height
 	}
-	if format == "jpeg" && cfg.Width <= spec.MaxEdge && cfg.Height <= spec.MaxEdge && len(raw) <= CoverDerivedPassthroughMax {
-		return Data{Bytes: raw, MediaType: "image/jpeg", Width: cfg.Width, Height: cfg.Height}, nil
+	if format == "jpeg" && origW <= spec.MaxEdge && origH <= spec.MaxEdge && len(raw) <= CoverDerivedPassthroughMax {
+		return Data{Bytes: raw, MediaType: "image/jpeg", Width: origW, Height: origH}, nil
 	}
 	if s == nil || s.derivedDir == "" {
-		return encodeDerivedInMemory(raw, spec)
+		return encodeDerivedInMemoryWithDecoded(raw, decoded, spec)
 	}
 	dst := s.derivedFilePath(dirName, bucket, key)
-	if data, hit := readCachedDerivedFile(dst, cfg.Width, cfg.Height, spec.MaxEdge); hit {
+	if data, hit := readCachedDerivedFile(dst, origW, origH, spec.MaxEdge); hit {
 		return data, nil
 	}
 	coverWarmProbeFromContext(ctx).markLocalDisk()
 	flightKey := dirName + "/" + bucket + "/" + key
-	return s.runDerivedFlight(ctx, flightKey, dirName, dst, raw, cfg.Width, cfg.Height, spec)
+	return s.runDerivedFlight(ctx, flightKey, dirName, dst, raw, decoded, origW, origH, spec)
 }
 
-func (s *Service) runDerivedFlight(ctx context.Context, flightKey, dirName, dst string, raw []byte, origW, origH int, spec CoverPresetSpec) (Data, error) {
+func (s *Service) runDerivedFlight(ctx context.Context, flightKey, dirName, dst string, raw []byte, decoded image.Image, origW, origH int, spec CoverPresetSpec) (Data, error) {
 	for ctx.Err() == nil {
 		if s.serviceClosing() {
 			// Service is closing/closed: derive purely in memory without spawning
 			// untracked goroutines or writing to disk after Close().
-			return encodeDerivedInMemory(raw, spec)
+			return encodeDerivedInMemoryWithDecoded(raw, decoded, spec)
 		}
 		ch := s.derivedFlight.DoChan(flightKey, func() (any, error) {
-			return s.loadOrEncodeDerived(ctx, dirName, dst, raw, origW, origH, spec)
+			return s.loadOrEncodeDerived(ctx, dirName, dst, raw, decoded, origW, origH, spec)
 		})
-		data, retry, err := s.awaitDerivedFlight(ctx, ch, raw, spec)
+		data, retry, err := s.awaitDerivedFlight(ctx, ch, raw, decoded, spec)
 		if !retry {
 			return data, err
 		}
@@ -213,7 +233,7 @@ func (s *Service) runDerivedFlight(ctx context.Context, flightKey, dirName, dst 
 	return Data{}, ctx.Err()
 }
 
-func (s *Service) loadOrEncodeDerived(ctx context.Context, dirName, dst string, raw []byte, origW, origH int, spec CoverPresetSpec) (Data, error) {
+func (s *Service) loadOrEncodeDerived(ctx context.Context, dirName, dst string, raw []byte, decoded image.Image, origW, origH int, spec CoverPresetSpec) (Data, error) {
 	if !s.tryTrackBackground() {
 		return Data{}, context.Canceled
 	}
@@ -221,10 +241,10 @@ func (s *Service) loadOrEncodeDerived(ctx context.Context, dirName, dst string, 
 	if data, hit := readCachedDerivedFile(dst, origW, origH, spec.MaxEdge); hit {
 		return data, nil
 	}
-	return s.encodeAndCacheDerived(ctx, dirName, dst, raw, spec)
+	return s.encodeAndCacheDerived(ctx, dirName, dst, raw, decoded, spec)
 }
 
-func (s *Service) awaitDerivedFlight(ctx context.Context, ch <-chan singleflight.Result, raw []byte, spec CoverPresetSpec) (Data, bool, error) {
+func (s *Service) awaitDerivedFlight(ctx context.Context, ch <-chan singleflight.Result, raw []byte, decoded image.Image, spec CoverPresetSpec) (Data, bool, error) {
 	select {
 	case <-ctx.Done():
 		return Data{}, false, ctx.Err()
@@ -239,7 +259,7 @@ func (s *Service) awaitDerivedFlight(ctx context.Context, ch <-chan singleflight
 			return Data{}, false, ctx.Err()
 		}
 		if s.serviceClosing() {
-			data, err := encodeDerivedInMemory(raw, spec)
+			data, err := encodeDerivedInMemoryWithDecoded(raw, decoded, spec)
 			return data, false, err
 		}
 		// Another caller's canceled context aborted the shared flight; retry with ours.
@@ -247,7 +267,7 @@ func (s *Service) awaitDerivedFlight(ctx context.Context, ch <-chan singleflight
 	}
 }
 
-func (s *Service) encodeAndCacheDerived(ctx context.Context, dirName, dst string, raw []byte, spec CoverPresetSpec) (Data, error) {
+func (s *Service) encodeAndCacheDerived(ctx context.Context, dirName, dst string, raw []byte, decoded image.Image, spec CoverPresetSpec) (Data, error) {
 	sem := s.derivedSem
 	if sem == nil {
 		sem = s.importedSem
@@ -263,7 +283,16 @@ func (s *Service) encodeAndCacheDerived(ctx context.Context, dirName, dst string
 	if err := ctx.Err(); err != nil {
 		return Data{}, err
 	}
-	jpg, w, h, err := encodeCoverJPEG(raw, spec.MaxEdge, spec.Quality)
+	var (
+		jpg  []byte
+		w, h int
+		err  error
+	)
+	if decoded != nil {
+		jpg, w, h, err = encodeDecodedCoverJPEG(decoded, spec.MaxEdge, spec.Quality)
+	} else {
+		jpg, w, h, err = encodeCoverJPEG(raw, spec.MaxEdge, spec.Quality)
+	}
 	if err != nil {
 		return Data{}, err
 	}

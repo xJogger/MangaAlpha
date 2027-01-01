@@ -112,9 +112,8 @@ func (f *publicBangumiCoverFetcher) closeIdleConnections() {
 	}
 }
 
-func (f *publicBangumiCoverFetcher) fetch(ctx context.Context, proxy, coverURL string, subjectID int64) ([]byte, error) {
-	tier := bangumi.CoverTierFromContext(ctx)
-	candidates := make([]string, 0, 2)
+func resolvePublicCoverCandidates(coverURL string, subjectID int64, tier bangumi.CoverTier) []string {
+	candidates := make([]string, 0, 3)
 	appendCandidate := func(u string) {
 		u = strings.TrimSpace(u)
 		if u == "" || !bangumi.IsAllowedBangumiCoverURL(u) {
@@ -129,24 +128,38 @@ func (f *publicBangumiCoverFetcher) fetch(ctx context.Context, proxy, coverURL s
 	}
 	if !bangumi.IsAllowedBangumiCoverURL(coverURL) {
 		if subjectID <= 0 {
-			return nil, bangumi.ErrCoverUnavailable
+			return nil
 		}
 		if tier == bangumi.CoverTierLarge {
 			appendCandidate(bangumi.CoverEndpointURLForTier(subjectID, bangumi.CoverTierLarge))
 		}
 		appendCandidate(bangumi.CoverEndpointURL(subjectID))
-	} else {
-		primary, fallback := bangumi.UpgradeCoverURLForTier(coverURL, subjectID, tier)
-		appendCandidate(primary)
-		appendCandidate(fallback)
+		return candidates
 	}
+	for _, expanded := range bangumi.ExpandCoverCandidatesForTier(coverURL, subjectID, tier) {
+		appendCandidate(expanded)
+	}
+	return candidates
+}
+
+func (f *publicBangumiCoverFetcher) fetch(ctx context.Context, proxy, coverURL string, subjectID int64) ([]byte, error) {
+	tier := bangumi.CoverTierFromContext(ctx)
+	candidates := resolvePublicCoverCandidates(coverURL, subjectID, tier)
 	if len(candidates) == 0 {
 		return nil, bangumi.ErrCoverUnavailable
 	}
 	client := f.httpClient(proxy)
 	var lastErr error
 	for idx, target := range candidates {
-		raw, err := f.fetchCandidate(ctx, client, target)
+		var (
+			raw []byte
+			err error
+		)
+		if tier == bangumi.CoverTierLarge && bangumi.IsBangumiLargeImageRedirectEndpoint(target) {
+			raw, err = f.fetchLargeRedirectCover(ctx, client, target)
+		} else {
+			raw, err = f.fetchCandidate(ctx, client, target)
+		}
 		if err == nil {
 			return raw, nil
 		}
@@ -157,6 +170,102 @@ func (f *publicBangumiCoverFetcher) fetch(ctx context.Context, proxy, coverURL s
 		return nil, err
 	}
 	return nil, lastErr
+}
+
+func isPublicCoverRedirectStatus(code int) bool {
+	switch code {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		return true
+	default:
+		return false
+	}
+}
+
+func (f *publicBangumiCoverFetcher) fetchLargeRedirectCover(ctx context.Context, client *http.Client, target string) ([]byte, error) {
+	const maxRedirectHops = 5
+	noFollow := *client
+	noFollow.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	current := target
+	for hop := 0; hop < maxRedirectHops; hop++ {
+		raw, nextURL, err := f.probeLargeRedirectHop(ctx, &noFollow, current)
+		if err != nil {
+			return nil, err
+		}
+		if nextURL == "" {
+			return raw, nil
+		}
+		if r800URL, ok := bangumi.UpgradeLainLargeToR800(nextURL); ok {
+			data, rErr := f.fetchCandidate(ctx, client, r800URL)
+			if rErr == nil {
+				return data, nil
+			}
+			if !errors.Is(rErr, bangumi.ErrCoverUnavailable) {
+				return nil, rErr
+			}
+			return f.fetchCandidate(ctx, client, nextURL)
+		}
+		current = nextURL
+	}
+	return nil, bangumi.ErrCoverUnavailable
+}
+
+func (f *publicBangumiCoverFetcher) probeLargeRedirectHop(ctx context.Context, noFollow *http.Client, target string) ([]byte, string, error) {
+	waits := f.retryWaits
+	if waits == nil {
+		waits = []time.Duration{250 * time.Millisecond, 600 * time.Millisecond}
+	}
+	waitFn := f.wait
+	if waitFn == nil {
+		waitFn = waitPublicCoverRetry
+	}
+	for attempt := 0; ; attempt++ {
+		raw, nextURL, retry, err := f.probeLargeRedirectHopAttempt(ctx, noFollow, target)
+		if err == nil {
+			return raw, nextURL, nil
+		}
+		if !retry || attempt >= len(waits) {
+			return nil, "", err
+		}
+		if wErr := waitFn(ctx, waits[attempt]); wErr != nil {
+			return nil, "", wErr
+		}
+	}
+}
+
+func (f *publicBangumiCoverFetcher) probeLargeRedirectHopAttempt(ctx context.Context, noFollow *http.Client, target string) ([]byte, string, bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, "", false, err
+	}
+	req.Header.Set("User-Agent", "MangaAlpha")
+	resp, err := noFollow.Do(req)
+	if err != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		retry, mappedErr := classifyPublicCoverTransportError(ctx, err)
+		return nil, "", retry, mappedErr
+	}
+	if isPublicCoverRedirectStatus(resp.StatusCode) {
+		loc := strings.TrimSpace(resp.Header.Get("Location"))
+		_, _ = io.CopyN(io.Discard, resp.Body, 4096)
+		_ = resp.Body.Close()
+		if loc == "" {
+			return nil, "", false, bangumi.ErrCoverUnavailable
+		}
+		resolved, pErr := req.URL.Parse(loc)
+		if pErr != nil || !bangumi.IsAllowedBangumiCoverURL(resolved.String()) {
+			return nil, "", false, bangumi.ErrCoverUnavailable
+		}
+		if strings.HasPrefix(path.Base(resolved.Path), "no_icon_subject") {
+			return nil, "", false, bangumi.ErrCoverUnavailable
+		}
+		return nil, resolved.String(), false, nil
+	}
+	raw, retry, rErr := readPublicCoverResponse(ctx, resp)
+	return raw, "", retry, rErr
 }
 
 func (f *publicBangumiCoverFetcher) fetchCandidate(ctx context.Context, client *http.Client, coverURL string) ([]byte, error) {

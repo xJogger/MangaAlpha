@@ -321,7 +321,7 @@ VALUES('volume',43,'bangumi',CURRENT_TIMESTAMP)`)
 		got := <-responses
 		rec := got.rec
 		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Cache-Control") != "private, no-store" ||
-			rec.Header().Get("Retry-After") != "2" || rec.Header().Get("X-FK115-Cover-Status") != "warming" ||
+			rec.Header().Get("Retry-After") != "1" || rec.Header().Get("X-FK115-Cover-Status") != "warming" ||
 			rec.Body.Len() != 0 {
 			t.Errorf("%s warming response: status=%d headers=%v bytes=%d", got.path, rec.Code, rec.Header(), rec.Body.Len())
 		}

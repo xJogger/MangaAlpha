@@ -222,8 +222,8 @@
     }
   });
 
-  const coverRetryDelays = [1200, 2000, 3000, 4000, 5000, 5000];
-  const COVER_WARM_MAX_CONCURRENCY = 4;
+  const coverRetryDelays = [600, 1000, 1600, 2500, 3500, 5000];
+  const COVER_WARM_MAX_CONCURRENCY = 8;
   const coverRetries = new WeakMap();
   const coverEmptySrcs = new WeakMap();
   const coverActiveRetries = new Set();
@@ -240,24 +240,19 @@
 
   function setCoverWarmingClass(img, active) {
     if (!img) return;
-    if (img.classList) {
-      if (active) img.classList.add('cover-warming');
-      else img.classList.remove('cover-warming');
-    }
-    const frame = findCoverWarmFrame(img);
-    if (frame && frame.classList) {
-      if (active) frame.classList.add('cover-warming-frame');
-      else frame.classList.remove('cover-warming-frame');
-    }
+    img.classList?.toggle('cover-warming', Boolean(active));
+    findCoverWarmFrame(img)?.classList?.toggle('cover-warming-frame', Boolean(active));
   }
 
-  function parseCoverRetryAfterMs(resp, fallbackMs) {
-    const raw = resp && resp.headers && typeof resp.headers.get === 'function'
-      ? resp.headers.get('Retry-After')
-      : null;
+  function parseCoverRetryAfterMs(resp, fallbackMs, attempt) {
+    const headers = resp && resp.headers && typeof resp.headers.get === 'function' ? resp.headers : null;
+    const raw = headers ? headers.get('Retry-After') : null;
     if (raw != null && String(raw).trim() !== '') {
       const secs = Number(String(raw).trim());
       if (Number.isFinite(secs) && secs >= 0) {
+        if (attempt === 1 && secs <= 1 && headers.get('X-FK115-Cover-Status') === 'warming') {
+          return Math.min(fallbackMs, coverRetryDelays[0]);
+        }
         return Math.max(fallbackMs, Math.min(10000, Math.round(secs * 1000)));
       }
     }
@@ -441,7 +436,7 @@
         applyCoverFallback(retry.img, retry);
         return;
       }
-      const nextDelay = parseCoverRetryAfterMs(resp, coverRetryDelays[retry.attempt]);
+      const nextDelay = parseCoverRetryAfterMs(resp, coverRetryDelays[retry.attempt], retry.attempt);
       scheduleCoverWarm(retry, nextDelay);
       return;
     }

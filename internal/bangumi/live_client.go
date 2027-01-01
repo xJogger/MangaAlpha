@@ -586,24 +586,22 @@ func (c *LiveClient) subjectRelations(ctx context.Context, subjectID int64, allB
 	return out, nil
 }
 
-func (c *LiveClient) FetchCoverBytes(ctx context.Context, coverURL string, subjectID int64) ([]byte, error) {
-	tier := CoverTierFromContext(ctx)
-	target := strings.TrimSpace(coverURL)
-	candidates := make([]string, 0, 3)
+func (c *LiveClient) resolveCoverCandidates(
+	ctx context.Context,
+	coverURL string,
+	subjectID int64,
+	tier CoverTier,
+	imageCommon, imageLarge string,
+) ([]string, error) {
+	candidates := make([]string, 0, 4)
 	appendCandidate := func(u string) {
-		u = strings.TrimSpace(u)
-		if u == "" || !IsAllowedBangumiCoverURL(u) {
-			return
-		}
-		for _, existing := range candidates {
-			if existing == u {
-				return
-			}
-		}
-		candidates = append(candidates, u)
+		candidates = appendUniqueAllowedCoverURL(candidates, u)
 	}
-	imageCommon := CoverEndpointURLForBase(subjectID, c.baseURL, CoverTierCommon)
-	imageLarge := CoverEndpointURLForBase(subjectID, c.baseURL, CoverTierLarge)
+	appendExpanded := func(u string) {
+		for _, expanded := range ExpandCoverCandidatesForTier(u, subjectID, tier) {
+			appendCandidate(expanded)
+		}
+	}
 	if !showLiveNSFW(ctx) {
 		// A local NSFW lock can override the upstream flag. Verify public
 		// visibility anonymously before downloading an image for this scope.
@@ -615,14 +613,12 @@ func (c *LiveClient) FetchCoverBytes(ctx context.Context, coverURL string, subje
 			return nil, err
 		}
 		if tier == CoverTierLarge {
-			appendCandidate(item.Images.Large)
+			appendExpanded(item.Images.Large)
 		}
 		appendCandidate(item.Images.Common)
 		appendCandidate(item.Images.Medium)
-	} else if IsAllowedBangumiCoverURL(target) {
-		primary, fallback := UpgradeCoverURLForTier(target, subjectID, tier)
-		appendCandidate(primary)
-		appendCandidate(fallback)
+	} else if IsAllowedBangumiCoverURL(coverURL) {
+		appendExpanded(coverURL)
 	}
 	if len(candidates) == 0 && subjectID > 0 {
 		if tier == CoverTierLarge {
@@ -633,10 +629,26 @@ func (c *LiveClient) FetchCoverBytes(ctx context.Context, coverURL string, subje
 	if len(candidates) == 0 {
 		return nil, ErrCoverUnavailable
 	}
+	return candidates, nil
+}
+
+func (c *LiveClient) FetchCoverBytes(ctx context.Context, coverURL string, subjectID int64) ([]byte, error) {
+	tier := CoverTierFromContext(ctx)
+	imageCommon := CoverEndpointURLForBase(subjectID, c.baseURL, CoverTierCommon)
+	imageLarge := CoverEndpointURLForBase(subjectID, c.baseURL, CoverTierLarge)
+	candidates, err := c.resolveCoverCandidates(ctx, strings.TrimSpace(coverURL), subjectID, tier, imageCommon, imageLarge)
+	if err != nil {
+		return nil, err
+	}
 	var lastErr error
 	for idx, candidate := range candidates {
 		sendBearer := candidate == imageCommon || candidate == imageLarge
-		data, err := c.fetchSingleCoverCandidate(ctx, candidate, sendBearer)
+		var data []byte
+		if tier == CoverTierLarge && IsBangumiLargeImageRedirectEndpoint(candidate) {
+			data, err = c.fetchLargeRedirectCover(ctx, candidate, sendBearer)
+		} else {
+			data, err = c.fetchSingleCoverCandidate(ctx, candidate, sendBearer)
+		}
 		if err == nil {
 			return data, nil
 		}
@@ -647,6 +659,132 @@ func (c *LiveClient) FetchCoverBytes(ctx context.Context, coverURL string, subje
 		return nil, err
 	}
 	return nil, lastErr
+}
+
+func isCoverRedirectStatus(code int) bool {
+	switch code {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *LiveClient) doCoverSingleHop(req *http.Request, token string) (*http.Response, error) {
+	setBangumiBearer(req, token)
+	client, _ := c.httpClient()
+	hopClient := *client
+	hopClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	resp, err := hopClient.Do(req)
+	if err != nil {
+		if req.Context().Err() != nil {
+			return nil, req.Context().Err()
+		}
+		return nil, errors.New("Bangumi request failed")
+	}
+	return resp, nil
+}
+
+func (c *LiveClient) fetchLargeRedirectCover(ctx context.Context, target string, sendBearer bool) ([]byte, error) {
+	const maxRedirectHops = 5
+	current := target
+	allowBearer := sendBearer
+	for hop := 0; hop < maxRedirectHops; hop++ {
+		raw, nextURL, err := c.probeLargeRedirectHop(ctx, current, allowBearer)
+		if err != nil {
+			return nil, err
+		}
+		if nextURL == "" {
+			return raw, nil
+		}
+		if r800URL, ok := UpgradeLainLargeToR800(nextURL); ok {
+			data, rErr := c.fetchSingleCoverCandidate(ctx, r800URL, false)
+			if rErr == nil {
+				return data, nil
+			}
+			if !errors.Is(rErr, ErrCoverUnavailable) {
+				return nil, rErr
+			}
+			return c.fetchSingleCoverCandidate(ctx, nextURL, false)
+		}
+		curParsed, _ := url.Parse(current)
+		nextParsed, _ := url.Parse(nextURL)
+		if curParsed == nil || nextParsed == nil || curParsed.Host != nextParsed.Host || curParsed.Scheme != nextParsed.Scheme || !trustedBangumiAPI(nextParsed) {
+			allowBearer = false
+		}
+		current = nextURL
+	}
+	return nil, ErrCoverUnavailable
+}
+
+func (c *LiveClient) probeLargeRedirectHop(ctx context.Context, target string, sendBearer bool) ([]byte, string, error) {
+	waits := c.coverRetryWaits
+	if waits == nil {
+		waits = []time.Duration{250 * time.Millisecond, 600 * time.Millisecond}
+	}
+	waitFn := c.coverRetryWait
+	if waitFn == nil {
+		waitFn = waitCoverRetry
+	}
+	for attempt := 0; ; attempt++ {
+		raw, nextURL, retry, err := c.probeLargeRedirectHopAttempt(ctx, target, sendBearer)
+		if err == nil {
+			return raw, nextURL, nil
+		}
+		if !retry || attempt >= len(waits) {
+			return nil, "", err
+		}
+		if wErr := waitFn(ctx, waits[attempt]); wErr != nil {
+			return nil, "", wErr
+		}
+	}
+}
+
+func (c *LiveClient) probeLargeRedirectHopAttempt(ctx context.Context, target string, sendBearer bool) ([]byte, string, bool, error) {
+	if c.coverLimiter != nil {
+		if err := c.coverLimiter.Wait(ctx); err != nil {
+			return nil, "", false, err
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, "", false, err
+	}
+	req.Header.Set("User-Agent", archiveUserAgent)
+	token := ""
+	if sendBearer {
+		token = c.bearer(ctx, req.URL)
+	}
+	resp, err := c.doCoverSingleHop(req, token)
+	if err != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, "", false, err
+		}
+		return nil, "", true, err
+	}
+	if isCoverRedirectStatus(resp.StatusCode) {
+		loc := strings.TrimSpace(resp.Header.Get("Location"))
+		_, _ = io.CopyN(io.Discard, resp.Body, 4096)
+		_ = resp.Body.Close()
+		if loc == "" {
+			return nil, "", false, ErrCoverUnavailable
+		}
+		resolved, pErr := req.URL.Parse(loc)
+		if pErr != nil || !IsAllowedBangumiCoverURL(resolved.String()) {
+			return nil, "", false, ErrCoverUnavailable
+		}
+		if strings.HasPrefix(path.Base(resolved.Path), "no_icon_subject") {
+			return nil, "", false, ErrCoverUnavailable
+		}
+		return nil, resolved.String(), false, nil
+	}
+	data, retry, rErr := readLiveCoverResponse(ctx, resp)
+	return data, "", retry, rErr
 }
 
 func (c *LiveClient) fetchSingleCoverCandidate(ctx context.Context, target string, sendBearer bool) ([]byte, error) {
@@ -706,7 +844,7 @@ func readLiveCoverResponse(ctx context.Context, resp *http.Response) ([]byte, bo
 
 	status := resp.StatusCode
 	switch {
-	case IsPermanentCoverHTTPStatus(status):
+	case IsPermanentCoverHTTPStatus(status), isCoverRedirectStatus(status):
 		return nil, false, ErrCoverUnavailable
 	case status == http.StatusOK:
 		if resp.Request != nil && strings.HasPrefix(path.Base(resp.Request.URL.Path), "no_icon_subject") {
