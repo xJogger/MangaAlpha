@@ -43,7 +43,7 @@ docker run -d \
   xjogger/mangaalpha:latest
 ```
 
-> For production deployments, pin a specific stable release tag (e.g., `xjogger/mangaalpha:v4.12.0`) instead of `:latest`.
+> For production deployments, pin a specific stable release tag (e.g., `xjogger/mangaalpha:v4.13.0`) instead of `:latest`.
 
 #### `docker-compose.yml`
 
