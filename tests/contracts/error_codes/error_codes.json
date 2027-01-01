@@ -2116,6 +2116,16 @@
       }
     },
     {
+      "code": "PROGRESS_CONFLICT",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "A newer reading progression timestamp already exists for this book.",
+      "messages": {
+        "zh-CN": "该书籍已存在更新的阅读进度，请刷新后重试。",
+        "en": "A newer reading progression already exists for this book. Refresh and try again."
+      }
+    },
+    {
       "code": "QUEUE_FULL",
       "layer": "httpserver",
       "httpOrScope": "429",

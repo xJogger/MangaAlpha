@@ -226,6 +226,7 @@ This document is the canonical registry of MangaAlpha machine-readable error cod
 | `PPROF_CAPTURE_FAILED` | `httpserver` | 500 | Failed to capture or sanitize an administrator on-demand pprof snapshot. |
 | `PPROF_CAPTURE_IN_PROGRESS` | `httpserver` | 429 | Another administrator on-demand pprof snapshot capture is already running. |
 | `PPROF_UNAVAILABLE` | `httpserver` | 500 | Requested runtime pprof profile is unavailable in the current runtime. |
+| `PROGRESS_CONFLICT` | `httpserver` | 409 | A newer reading progression timestamp already exists for this book. |
 | `QUEUE_FULL` | `httpserver` | 429 | Machine-readable API or subsystem error code. |
 | `RANGE_ERROR` | `diagnostics` | diagnostics / internal | Sanitized diagnostic error classification code emitted by diagnostics.ClassifyError. |
 | `RANGE_NOT_SUPPORTED` | `httpserver, webdav` | 501 | Upstream storage server does not support HTTP Range requests required for streaming reads. |

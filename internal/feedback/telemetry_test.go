@@ -74,7 +74,7 @@ func TestVerifyMaintainerAndOrdinaryCodesAndTriStateTelemetryPreference(t *testi
 					"telemetry": map[string]any{
 						"autoUploadDefault": true,
 						"serverAllowed":     true,
-						"expiresAt":         "2027-01-01T00:00:00Z",
+						"expiresAt":         time.Now().UTC().Add(365 * 24 * time.Hour).Format(time.RFC3339),
 						"lastUploadedAt":    "2026-12-20T00:00:00Z",
 					},
 				})

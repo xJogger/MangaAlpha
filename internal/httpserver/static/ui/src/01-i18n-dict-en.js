@@ -1588,6 +1588,7 @@
       "PPROF_CAPTURE_FAILED": "Failed to capture or sanitize the performance snapshot. Please try again later.",
       "PPROF_CAPTURE_IN_PROGRESS": "Another performance snapshot capture is already in progress. Please try again shortly.",
       "PPROF_UNAVAILABLE": "The requested runtime profile is unavailable in this environment.",
+      "PROGRESS_CONFLICT": "A newer reading progression already exists for this book. Refresh and try again.",
       "QUEUE_FULL": "The processing queue is full. Please try again shortly.",
       "RANGE_ERROR": "Remote HTTP Range read failed.",
       "RANGE_NOT_SUPPORTED": "The upstream storage server does not support HTTP Range requests required for streaming reads.",
@@ -1666,7 +1667,6 @@
       "ZIP_ERROR": "Failed to read or extract from the ZIP/CBZ archive.",
     };
   }
-
   if (MA && MA.i18n && typeof MA.i18n.registerLocale === 'function') {
     MA.i18n.registerLocale(
       {
