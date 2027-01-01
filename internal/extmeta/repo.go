@@ -81,13 +81,15 @@ func (e *HTTPStatusError) DiagnosticCode() string {
 
 // RepoManifest describes a Mihon-style declarative external metadata repository.
 type RepoManifest struct {
-	Schema      string       `json:"schema"`
-	Name        string       `json:"name,omitempty"`
-	Description string       `json:"description,omitempty"`
-	Homepage    string       `json:"homepage,omitempty"`
-	Version     string       `json:"version,omitempty"`
-	UpdatedAt   string       `json:"updatedAt,omitempty"`
-	Sources     []RepoSource `json:"sources"`
+	Schema        string       `json:"schema"`
+	Name          string       `json:"name,omitempty"`
+	NameEn        string       `json:"nameEn,omitempty"`
+	Description   string       `json:"description,omitempty"`
+	DescriptionEn string       `json:"descriptionEn,omitempty"`
+	Homepage      string       `json:"homepage,omitempty"`
+	Version       string       `json:"version,omitempty"`
+	UpdatedAt     string       `json:"updatedAt,omitempty"`
+	Sources       []RepoSource `json:"sources"`
 }
 
 // AutoUpdatePreference is the default update schedule declared by a source.
@@ -120,9 +122,15 @@ type RepoSource struct {
 	Kind              string               `json:"kind"`
 	Schema            string               `json:"schema,omitempty"`
 	Name              string               `json:"name"`
+	NameEn            string               `json:"nameEn,omitempty"`
 	Description       string               `json:"description,omitempty"`
+	DescriptionEn     string               `json:"descriptionEn,omitempty"`
+	Language          string               `json:"language,omitempty"`
+	Region            string               `json:"region,omitempty"`
 	ManifestURL       string               `json:"manifestUrl,omitempty"`
 	DownloadURL       string               `json:"downloadUrl,omitempty"`
+	MirrorManifestURL string               `json:"mirrorManifestUrl,omitempty"`
+	MirrorDownloadURL string               `json:"mirrorDownloadUrl,omitempty"`
 	ReleaseAPIURL     string               `json:"releaseApiUrl,omitempty"`
 	AssetName         string               `json:"assetName,omitempty"`
 	Compression       string               `json:"compression,omitempty"`
@@ -131,6 +139,7 @@ type RepoSource struct {
 	DefaultTagDictID  string               `json:"defaultTagDictId,omitempty"`
 	NSFWRule          string               `json:"nsfwRule,omitempty"`
 	AutoUpdateDefault AutoUpdatePreference `json:"autoUpdateDefault,omitempty"`
+	ImportCovers      *bool                `json:"importCovers,omitempty"`
 	Homepage          string               `json:"homepage,omitempty"`
 	ContributeURL     string               `json:"contributeUrl,omitempty"`
 	Default           bool                 `json:"default,omitempty"`
@@ -179,7 +188,9 @@ func parseRepoManifest(data []byte) (*RepoManifest, error) {
 		return nil, fmt.Errorf("unsupported repo manifest schema %q (want %q)", manifest.Schema, RepoSchemaV1)
 	}
 	manifest.Name = strings.TrimSpace(manifest.Name)
+	manifest.NameEn = strings.TrimSpace(manifest.NameEn)
 	manifest.Description = strings.TrimSpace(manifest.Description)
+	manifest.DescriptionEn = strings.TrimSpace(manifest.DescriptionEn)
 	manifest.Homepage = strings.TrimSpace(manifest.Homepage)
 	manifest.Version = strings.TrimSpace(manifest.Version)
 	manifest.UpdatedAt = strings.TrimSpace(manifest.UpdatedAt)
@@ -196,9 +207,15 @@ func parseRepoManifest(data []byte) (*RepoManifest, error) {
 		src.Kind = strings.TrimSpace(src.Kind)
 		src.Schema = strings.TrimSpace(src.Schema)
 		src.Name = strings.TrimSpace(src.Name)
+		src.NameEn = strings.TrimSpace(src.NameEn)
 		src.Description = strings.TrimSpace(src.Description)
+		src.DescriptionEn = strings.TrimSpace(src.DescriptionEn)
+		src.Language = strings.TrimSpace(src.Language)
+		src.Region = strings.TrimSpace(src.Region)
 		src.ManifestURL = strings.TrimSpace(src.ManifestURL)
 		src.DownloadURL = strings.TrimSpace(src.DownloadURL)
+		src.MirrorManifestURL = strings.TrimSpace(src.MirrorManifestURL)
+		src.MirrorDownloadURL = strings.TrimSpace(src.MirrorDownloadURL)
 		src.ReleaseAPIURL = strings.TrimSpace(src.ReleaseAPIURL)
 		src.AssetName = strings.TrimSpace(src.AssetName)
 		src.Compression = strings.ToLower(strings.TrimSpace(src.Compression))
@@ -226,17 +243,22 @@ func parseRepoManifest(data []byte) (*RepoManifest, error) {
 		}
 
 		for field, rawURL := range map[string]string{
-			"manifestUrl":   src.ManifestURL,
-			"downloadUrl":   src.DownloadURL,
-			"releaseApiUrl": src.ReleaseAPIURL,
-			"homepage":      src.Homepage,
-			"contributeUrl": src.ContributeURL,
+			"manifestUrl":       src.ManifestURL,
+			"downloadUrl":       src.DownloadURL,
+			"mirrorManifestUrl": src.MirrorManifestURL,
+			"mirrorDownloadUrl": src.MirrorDownloadURL,
+			"releaseApiUrl":     src.ReleaseAPIURL,
+			"homepage":          src.Homepage,
+			"contributeUrl":     src.ContributeURL,
 		} {
 			if rawURL == "" || field == "manifestUrl" && src.Kind == KindBangumiArchive && (rawURL == "zh_cn" || rawURL == "official") {
 				continue
 			}
 			if u, err := validateHTTPURL(rawURL); err != nil || u.User != nil {
 				return nil, fmt.Errorf("source %q invalid %s: %w", src.ID, field, ErrInvalidURL)
+			}
+			if strings.EqualFold(src.Schema, SchemaMangaBakaV2) && isBlockedMangaBakaMirrorURL(rawURL) {
+				return nil, fmt.Errorf("source %q must not use dl.malpha.cc mirror for %s", src.ID, SchemaMangaBakaV2)
 			}
 		}
 	}

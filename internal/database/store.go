@@ -840,10 +840,7 @@ LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id`
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if err := s.populateUnionLayers(ctx, out); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return s.finalizeLibraryList(ctx, out)
 }
 
 func (s *Store) Libraries(ctx context.Context, enabledOnly bool) ([]Library, error) {
@@ -911,10 +908,7 @@ LEFT JOIN library_metadata_chain_state mcs ON mcs.library_id=l.id`
 		count := counts[out[i].ID]
 		out[i].SeriesCount, out[i].BookCount, out[i].ComicBytes = count.series, count.books, count.bytes
 	}
-	if err := s.populateUnionLayers(ctx, out); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return s.finalizeLibraryList(ctx, out)
 }
 
 type libraryCounts struct {

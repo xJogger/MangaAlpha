@@ -42,11 +42,23 @@ type sidecarSearchPlan struct {
 	artistRaw        []string
 	queryIssue       bangumi.MagazineIssue
 	hasQueryIssue    bool
+	westernYear      int
+	hasWesternYear   bool
 	queryMods        map[string]struct{}
 }
 
 func (p sidecarSearchPlan) isChapterInMagazine() bool {
 	return len(p.primaryCoreKeys) > 0 && len(p.parenContextKeys) > 0
+}
+
+type openMetaScoreRow struct {
+	title     string
+	titleAlt  string
+	origName  string
+	altTitles []string
+	authors   []string
+	rating    float64
+	hasCover  bool
 }
 
 type openMetaMatch struct {
@@ -57,6 +69,8 @@ type openMetaMatch struct {
 	exactRaw          bool
 	issueMatched      bool
 	issueConflict     bool
+	yearMatched       bool
+	yearConflict      bool
 	authorMatched     bool
 	authorConflict    bool
 	fileKeyMatchCount int
@@ -146,10 +160,37 @@ func buildSidecarSearchPlan(titles, authors []string, gallery bool, explicitRawI
 		if k := cjk.ExactTitleKey(raw); k != "" {
 			plan.exactRawKeys[k] = true
 		}
+		if !gallery {
+			if tagStripped := stripWesternReleaseTagsOnly(raw); tagStripped != "" {
+				if k := cjk.ExactTitleKey(tagStripped); k != "" {
+					plan.exactRawKeys[k] = true
+				}
+				if volStripped := stripWesternVolumeMarker(tagStripped); volStripped != "" {
+					if k := cjk.ExactTitleKey(volStripped); k != "" {
+						plan.exactRawKeys[k] = true
+					}
+				}
+			}
+			if !plan.hasWesternYear {
+				if y, ok := extractWesternLaunchYear(raw); ok {
+					plan.westernYear = y
+					plan.hasWesternYear = true
+				}
+			}
+		}
 		if !plan.hasQueryIssue {
 			if issue, ok := bangumi.ExtractMagazineIssue(raw); ok {
 				plan.queryIssue = issue
 				plan.hasQueryIssue = true
+			}
+		}
+	}
+	if !gallery && !plan.hasWesternYear {
+		for _, t := range cleanedTitles {
+			if y, ok := extractWesternLaunchYear(t); ok {
+				plan.westernYear = y
+				plan.hasWesternYear = true
+				break
 			}
 		}
 	}
@@ -373,6 +414,10 @@ func buildSidecarSearchPlan(titles, authors []string, gallery bool, explicitRawI
 				for _, variant := range bangumi.MagazineIssueQueryVariants(title) {
 					addRecallQuery(variant, false)
 				}
+			}
+			for _, wv := range cleanWesternComicTitleVariants(title) {
+				addRecallQuery(wv, true)
+				addCoreKey(wv)
 			}
 		}
 	}
@@ -666,101 +711,101 @@ func compareModifiers(queryMods, candMods map[string]struct{}) (matched, extra i
 }
 
 func (s *SidecarStore) scoreOpenMetaMatches(ctx context.Context, hits map[string]SearchMatch, plan sidecarSearchPlan) error {
-	type openRow struct {
-		title     string
-		titleAlt  string
-		origName  string
-		altTitles []string
-		authors   []string
-		rating    float64
-		hasCover  bool
-	}
-	loaded := make(map[string]openRow, len(hits))
-	if s.upstreamDB != nil && len(hits) > 0 {
-		cols, err := tableColumns(ctx, s.upstreamDB, "entries")
+	var loaded map[string]openMetaScoreRow
+	if s.schema == SchemaMangaBakaV2 {
+		var err error
+		loaded, err = s.loadMangaBakaScoreRows(ctx, hits)
 		if err != nil {
 			return err
 		}
-		ids := make([]string, 0, len(hits))
-		for id := range hits {
-			ids = append(ids, id)
-		}
-		batch, err := json.Marshal(ids)
-		if err != nil {
-			return err
-		}
-		selTitle := "''"
-		if cols["title"] {
-			selTitle = "COALESCE(title,'')"
-		}
-		selAlt := "''"
-		if cols["title_alt"] {
-			selAlt = "COALESCE(title_alt,'')"
-		}
-		selOrig := "''"
-		if cols["orig_name"] {
-			selOrig = "COALESCE(orig_name,'')"
-		}
-		selAltJSON := "''"
-		if cols["alt_titles_json"] {
-			selAltJSON = "COALESCE(alt_titles_json,'')"
-		}
-		selAuthors := "''"
-		if cols["authors"] {
-			selAuthors = "COALESCE(authors,'')"
-		}
-		selRating := "0"
-		if cols["rating"] {
-			selRating = "COALESCE(rating,0)"
-		}
-		selCover := "0"
-		switch {
-		case cols["cover_url"] && cols["cover_blob"]:
-			selCover = "(trim(COALESCE(cover_url,'')) <> '' OR (cover_blob IS NOT NULL AND length(cover_blob) > 0))"
-		case cols["cover_url"]:
-			selCover = "(trim(COALESCE(cover_url,'')) <> '')"
-		case cols["cover_blob"]:
-			selCover = "(cover_blob IS NOT NULL AND length(cover_blob) > 0)"
-		}
-		query := "SELECT COALESCE(id,''), " + selTitle + ", " + selAlt + ", " + selOrig + ", " + selAltJSON + ", " + selAuthors + ", " + selRating + ", " + selCover +
-			" FROM entries WHERE id IN (SELECT value FROM json_each(?))"
-		rows, err := s.upstreamDB.QueryContext(ctx, query, string(batch))
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var id, title, titleAlt, origName, altTitlesRaw, authorsRaw string
-			var rating float64
-			var hasCover bool
-			if err := rows.Scan(&id, &title, &titleAlt, &origName, &altTitlesRaw, &authorsRaw, &rating, &hasCover); err != nil {
+	} else {
+		loaded = make(map[string]openMetaScoreRow, len(hits))
+		if s.upstreamDB != nil && len(hits) > 0 {
+			cols, err := tableColumns(ctx, s.upstreamDB, "entries")
+			if err != nil {
 				return err
 			}
-			var altList []string
-			for _, at := range parseOpenAlternateTitlesJSON(altTitlesRaw) {
-				if t := strings.TrimSpace(at.Title); t != "" {
-					altList = append(altList, t)
+			ids := make([]string, 0, len(hits))
+			for id := range hits {
+				ids = append(ids, id)
+			}
+			batch, err := json.Marshal(ids)
+			if err != nil {
+				return err
+			}
+			selTitle := "''"
+			if cols["title"] {
+				selTitle = "COALESCE(title,'')"
+			}
+			selAlt := "''"
+			if cols["title_alt"] {
+				selAlt = "COALESCE(title_alt,'')"
+			}
+			selOrig := "''"
+			if cols["orig_name"] {
+				selOrig = "COALESCE(orig_name,'')"
+			}
+			selAltJSON := "''"
+			if cols["alt_titles_json"] {
+				selAltJSON = "COALESCE(alt_titles_json,'')"
+			}
+			selAuthors := "''"
+			if cols["authors"] {
+				selAuthors = "COALESCE(authors,'')"
+			}
+			selRating := "0"
+			if cols["rating"] {
+				selRating = "COALESCE(rating,0)"
+			}
+			selCover := "0"
+			switch {
+			case cols["cover_url"] && cols["cover_blob"]:
+				selCover = "(trim(COALESCE(cover_url,'')) <> '' OR (cover_blob IS NOT NULL AND length(cover_blob) > 0))"
+			case cols["cover_url"]:
+				selCover = "(trim(COALESCE(cover_url,'')) <> '')"
+			case cols["cover_blob"]:
+				selCover = "(cover_blob IS NOT NULL AND length(cover_blob) > 0)"
+			}
+			query := "SELECT COALESCE(id,''), " + selTitle + ", " + selAlt + ", " + selOrig + ", " + selAltJSON + ", " + selAuthors + ", " + selRating + ", " + selCover +
+				" FROM entries WHERE id IN (SELECT value FROM json_each(?))"
+			rows, err := s.upstreamDB.QueryContext(ctx, query, string(batch))
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var id, title, titleAlt, origName, altTitlesRaw, authorsRaw string
+				var rating float64
+				var hasCover bool
+				if err := rows.Scan(&id, &title, &titleAlt, &origName, &altTitlesRaw, &authorsRaw, &rating, &hasCover); err != nil {
+					return err
+				}
+				var altList []string
+				for _, at := range parseOpenAlternateTitlesJSON(altTitlesRaw) {
+					if t := strings.TrimSpace(at.Title); t != "" {
+						altList = append(altList, t)
+					}
+				}
+				loaded[id] = openMetaScoreRow{
+					title:     title,
+					titleAlt:  titleAlt,
+					origName:  origName,
+					altTitles: altList,
+					authors:   parseFlexibleAuthorNames(authorsRaw),
+					rating:    rating,
+					hasCover:  hasCover,
 				}
 			}
-			loaded[id] = openRow{
-				title:     title,
-				titleAlt:  titleAlt,
-				origName:  origName,
-				altTitles: altList,
-				authors:   parseFlexibleAuthorNames(authorsRaw),
-				rating:    rating,
-				hasCover:  hasCover,
+			if err := rows.Err(); err != nil {
+				return err
 			}
-		}
-		if err := rows.Err(); err != nil {
-			return err
 		}
 	}
 
 	for id, hit := range hits {
 		row, ok := loaded[id]
 		if !ok {
-			row = openRow{title: hit.Title}
+			row = openMetaScoreRow{title: hit.Title}
 		}
 		var om openMetaMatch
 		om.rating = row.rating
@@ -781,6 +826,10 @@ func (s *SidecarStore) scoreOpenMetaMatches(ctx context.Context, hits map[string
 		om.cores = collectCoreKeys(coreInputs...)
 		om.issues = collectMagazineIssues(row.title, row.titleAlt)
 		om.issueMatched, om.issueConflict = evaluateIssueRelation(plan.queryIssue, plan.hasQueryIssue, om.issues)
+		if plan.hasWesternYear && !plan.hasQueryIssue {
+			candYearInputs := append([]string{row.title, row.titleAlt, row.origName}, row.altTitles...)
+			om.yearMatched, om.yearConflict = evaluateWesternYearRelation(plan.westernYear, plan.hasWesternYear, collectWesternLaunchYears(candYearInputs...))
+		}
 
 		allAuthors := append(titleKeys(row.authors), titleAuthors...)
 		allAuthors = append(allAuthors, altAuthors...)
@@ -805,7 +854,7 @@ func (s *SidecarStore) scoreOpenMetaMatches(ctx context.Context, hits map[string
 				}
 			}
 		}
-		om.exactRaw = !om.issueConflict && exactRawHit
+		om.exactRaw = !om.issueConflict && !om.yearConflict && exactRawHit
 
 		sharesCore := sharesKey(plan.queryCoreKeys, om.cores)
 		// When a series folder was renamed after relocation, its distinctive volume
@@ -816,7 +865,7 @@ func (s *SidecarStore) scoreOpenMetaMatches(ctx context.Context, hits map[string
 		}
 
 		switch {
-		case om.issueConflict:
+		case om.issueConflict || om.yearConflict:
 			om.tier = matchTierIssueConflict
 			best := bestFuzzyScore(plan, rawTitleKey, rawAltKey, om.cores)
 			if best <= 0 {
@@ -875,7 +924,7 @@ func (s *SidecarStore) scoreOpenMetaMatches(ctx context.Context, hits map[string
 			hit.MatchType = "fts"
 		}
 		hit.tier = om.tier
-		hit.issueConflict = om.issueConflict
+		hit.issueConflict = om.issueConflict || om.yearConflict
 		hit.openMeta = &om
 		hits[id] = hit
 	}
@@ -910,6 +959,11 @@ func compareOpenMetaVersions(a, b *openMetaMatch) int {
 	switch {
 	case a.fileKeyMatchCount != b.fileKeyMatchCount:
 		if a.fileKeyMatchCount > b.fileKeyMatchCount {
+			return -1
+		}
+		return 1
+	case a.yearMatched != b.yearMatched:
+		if a.yearMatched {
 			return -1
 		}
 		return 1
@@ -981,4 +1035,74 @@ func compareSearchMatches(a, b SearchMatch) int {
 		return 1
 	}
 	return strings.Compare(a.EntryID, b.EntryID)
+}
+
+func selectOpenMetaMatch(hits []SearchMatch, requireCover bool) (best SearchMatch, found bool) {
+	if len(hits) == 0 {
+		return best, false
+	}
+	var tier1 []SearchMatch
+	for _, hit := range hits {
+		om := hit.openMeta
+		if om == nil || hit.issueConflict || om.issueConflict || om.yearConflict || !om.exactRaw {
+			continue
+		}
+		if requireCover && !om.hasCover {
+			continue
+		}
+		tier1 = append(tier1, hit)
+	}
+	if len(tier1) == 1 {
+		return tier1[0], true
+	}
+	if len(tier1) > 1 {
+		for i, hit := range tier1 {
+			om := hit.openMeta
+			for _, prev := range tier1[:i] {
+				other := prev.openMeta
+				authorConflict := len(om.authors) > 0 && len(other.authors) > 0 && !sharesKey(om.authors, other.authors)
+				if authorConflict || !sharesKey(om.cores, other.cores) {
+					return SearchMatch{}, false
+				}
+			}
+			if !found || compareOpenMetaVersions(om, best.openMeta) < 0 {
+				best, found = hit, true
+			}
+		}
+		return best, found
+	}
+
+	valid := make([]SearchMatch, 0, len(hits))
+	for _, hit := range hits {
+		om := hit.openMeta
+		if om == nil || hit.issueConflict || om.issueConflict || om.yearConflict || hit.Score < 0.95 || (requireCover && !om.hasCover) {
+			continue
+		}
+		valid = append(valid, hit)
+	}
+	if len(valid) == 0 {
+		return SearchMatch{}, false
+	}
+	topScore := valid[0].Score
+	topFileCount := valid[0].openMeta.fileKeyMatchCount
+	for i, hit := range valid {
+		if topFileCount > 0 && hit.openMeta.fileKeyMatchCount < topFileCount {
+			break
+		}
+		if topScore-hit.Score >= 0.05 {
+			break
+		}
+		om := hit.openMeta
+		for _, prev := range valid[:i] {
+			other := prev.openMeta
+			authorConflict := len(om.authors) > 0 && len(other.authors) > 0 && !sharesKey(om.authors, other.authors)
+			if authorConflict || !sharesKey(om.cores, other.cores) {
+				return SearchMatch{}, false
+			}
+		}
+		if !found || compareOpenMetaVersions(om, best.openMeta) < 0 {
+			best, found = hit, true
+		}
+	}
+	return best, found
 }

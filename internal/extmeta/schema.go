@@ -204,6 +204,11 @@ func DetectSchema(ctx context.Context, db *sql.DB, requested string) (string, er
 			return "", fmt.Errorf("%w: missing Komga tables for %s", ErrUnsupportedSchema, SchemaKomgaSQLiteV1)
 		}
 		return SchemaKomgaSQLiteV1, nil
+	case SchemaMangaBakaV2:
+		if !hasMangaBakaRequiredTables(ctx, db, tables) {
+			return "", fmt.Errorf("%w: missing MangaBaka tables for %s", ErrUnsupportedSchema, SchemaMangaBakaV2)
+		}
+		return SchemaMangaBakaV2, nil
 	case "":
 		if tables["entries"] {
 			return SchemaMangaAlphaMetaV1, nil
@@ -214,7 +219,10 @@ func DetectSchema(ctx context.Context, db *sql.DB, requested string) (string, er
 		if hasKomgaRequiredTables(tables) {
 			return SchemaKomgaSQLiteV1, nil
 		}
-		return "", fmt.Errorf("%w: no recognized entries, gallery, or Komga tables found", ErrUnsupportedSchema)
+		if hasMangaBakaRequiredTables(ctx, db, tables) {
+			return SchemaMangaBakaV2, nil
+		}
+		return "", fmt.Errorf("%w: no recognized entries, gallery, Komga, or MangaBaka tables found", ErrUnsupportedSchema)
 	default:
 		return "", fmt.Errorf("%w: %q", ErrUnsupportedSchema, requested)
 	}
@@ -321,6 +329,11 @@ func ProbeSQLiteFile(ctx context.Context, filePath string) (SQLiteProbeResult, e
 		_ = db.QueryRowContext(ctx, `SELECT count(*) FROM gallery`).Scan(&res.EntryCount)
 		return res, nil
 
+	case hasMangaBakaRequiredTables(ctx, db, tables):
+		res.Format = SchemaMangaBakaV2
+		_ = db.QueryRowContext(ctx, `SELECT count(*) FROM series`).Scan(&res.EntryCount)
+		return res, nil
+
 	default:
 		return SQLiteProbeResult{}, fmt.Errorf("%w: unrecognized SQLite tables", ErrUnsupportedSchema)
 	}
@@ -416,6 +429,8 @@ func getEntryFromUpstream(ctx context.Context, db *sql.DB, sourceID, schema, ent
 		return getMangaAlphaMetaV1Entry(ctx, db, sourceID, entryID)
 	case SchemaGalleryV1:
 		return getGalleryV1Entry(ctx, db, sourceID, entryID)
+	case SchemaMangaBakaV2:
+		return getMangaBakaV2Entry(ctx, db, sourceID, entryID)
 	default:
 		return nil, fmt.Errorf("%w: %q", ErrUnsupportedSchema, schema)
 	}

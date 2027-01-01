@@ -185,16 +185,7 @@ CREATE VIRTUAL TABLE ext_fts USING fts5(
 		return fmt.Errorf("init sidecar schema: %w", err)
 	}
 
-	switch resolvedSchema {
-	case SchemaMangaAlphaMetaV1, SchemaMangaAlphaMetaV2:
-		indexedCount, err = buildSidecarFromMangaAlphaMetaV1(ctx, upDB, sideDB, onProgress)
-	case SchemaGalleryV1:
-		indexedCount, err = buildSidecarFromGalleryV1(ctx, upDB, sideDB, onProgress)
-	case SchemaKomgaSQLiteV1:
-		indexedCount, err = buildSidecarFromKomgaSQLiteV1(ctx, upDB, sideDB, onProgress)
-	default:
-		return fmt.Errorf("%w: %q", ErrUnsupportedSchema, resolvedSchema)
-	}
+	indexedCount, err = buildSidecarForSchema(ctx, upDB, sideDB, resolvedSchema, onProgress)
 	if err != nil {
 		return err
 	}
@@ -1080,7 +1071,7 @@ func (s *SidecarStore) searchWithPlanOpts(ctx context.Context, titles, authors, 
 		return nil, errors.New("sidecar store is not open")
 	}
 	gallery := s.schema == SchemaGalleryV1 && s.upstreamDB != nil
-	openMeta := s.schema == SchemaMangaAlphaMetaV1 || s.schema == SchemaMangaAlphaMetaV2
+	openMeta := s.schema == SchemaMangaAlphaMetaV1 || s.schema == SchemaMangaAlphaMetaV2 || s.schema == SchemaMangaBakaV2
 	plan := buildSidecarSearchPlan(titles, authors, gallery, explicitRawInputs)
 	candidates := make(map[string]SearchMatch)
 

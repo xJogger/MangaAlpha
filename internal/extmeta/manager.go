@@ -62,42 +62,43 @@ type Manager struct {
 	wg     sync.WaitGroup
 	stop   sync.Once
 
-	mu                      sync.RWMutex
-	closed                  bool
-	scheduler               bool
-	galleryWorker           bool
-	galleryWake             chan struct{}
-	galleryRefreshRequested bool
-	activeTitleRefresh      map[string]bool
-	activeAuthorRefresh     map[string]bool
-	activeSync              map[string]bool
-	sourceSyncWork          map[string]sourceSyncWork
-	syncs                   []SyncRun
-	scrapes                 []ScrapeRun
-	scrapeCancel            context.CancelFunc
-	scrapeFlush             chan struct{}
-	ingestWorker            bool
-	ingestWake              chan struct{}
-	ingestDebounce          time.Duration
-	ingestImmediate         bool
-	pendingIngestSeries     map[string]struct{}
-	ingestCancel            context.CancelFunc
-	ingestDone              chan struct{}
-	ingestHookForTest       func(context.Context, string)
-	online                  OnlineStatus
-	nextOnline              time.Time
-	sidecars                map[string]*SidecarStore
-	patching                map[string]chan struct{}
-	startupRebuildDone      chan struct{}
-	patchPhase2HookForTest  func(context.Context, string)
-	dictionaries            map[string]*TagDictionary
-	mappings                map[string][]MappingRecord
-	mappingIndex            *MappingIndex
-	fallbackCovers          map[string]fallbackCoverLookup
-	fallbackEpoch           uint64
-	fallbackFlight          singleflight.Group
-	exportInProgress        atomic.Bool
-	exportHookForTest       func(context.Context)
+	mu                        sync.RWMutex
+	closed                    bool
+	scheduler                 bool
+	galleryWorker             bool
+	galleryWake               chan struct{}
+	galleryRefreshRequested   bool
+	activeTitleRefresh        map[string]bool
+	activeAuthorRefresh       map[string]bool
+	activeSync                map[string]bool
+	sourceSyncWork            map[string]sourceSyncWork
+	syncs                     []SyncRun
+	scrapes                   []ScrapeRun
+	scrapeCancel              context.CancelFunc
+	scrapeFlush               chan struct{}
+	ingestWorker              bool
+	ingestWake                chan struct{}
+	ingestDebounce            time.Duration
+	ingestImmediate           bool
+	pendingIngestSeries       map[string]struct{}
+	ingestCancel              context.CancelFunc
+	ingestDone                chan struct{}
+	ingestHookForTest         func(context.Context, string)
+	online                    OnlineStatus
+	nextOnline                time.Time
+	sidecars                  map[string]*SidecarStore
+	patching                  map[string]chan struct{}
+	startupRebuildDone        chan struct{}
+	patchPhase2HookForTest    func(context.Context, string)
+	dictionaries              map[string]*TagDictionary
+	mappings                  map[string][]MappingRecord
+	mappingIndex              *MappingIndex
+	fallbackCovers            map[string]fallbackCoverLookup
+	fallbackEpoch             uint64
+	fallbackFlight            singleflight.Group
+	exportInProgress          atomic.Bool
+	exportHookForTest         func(context.Context)
+	mangaBakaManifestOverride string
 }
 
 func NewManager(store *database.Store, bgm *bangumi.Service, covers *CoverService, dataDir string, logger *slog.Logger, opts ManagerOptions) (*Manager, error) {
@@ -381,6 +382,16 @@ func (m *Manager) fetchRepo(ctx context.Context, repo database.MetadataRepo) (re
 		if !found || !src.Ready {
 			src.SchemaType = item.Schema
 		}
+		if item.ImportCovers != nil {
+			src.ImportCovers = *item.ImportCovers
+			src.ImportCoversAuto = false
+		} else if !found && src.Kind == KindOfflineSQLite && item.Schema == SchemaMangaBakaV2 {
+			src.ImportCovers = true
+			src.ImportCoversAuto = false
+		}
+		if !found && item.Schema == SchemaMangaBakaV2 && src.TitleMode == "" {
+			src.TitleMode = MangaBakaTitlePrefEnOfficial
+		}
 		src.Compression, src.NSFWRule = item.Compression, item.NSFWRule
 		updates = append(updates, database.MetadataRepoSourceUpdate{Source: src, TagDictionaryKey: dictionaryKey})
 	}
@@ -405,16 +416,27 @@ func validateSource(src database.MetadataSource, local bool) error {
 	default:
 		return ErrInvalidConfig
 	}
-	switch strings.ToLower(strings.TrimSpace(src.TitleMode)) {
-	case "", "zh_clean", "jpn_raw", "en_raw":
-	default:
-		return ErrInvalidConfig
+	if strings.EqualFold(strings.TrimSpace(src.SchemaType), SchemaMangaBakaV2) {
+		switch strings.ToLower(strings.TrimSpace(src.TitleMode)) {
+		case "", MangaBakaTitlePrefEnOfficial, MangaBakaTitlePrefRomaji, MangaBakaTitlePrefNative:
+		default:
+			return ErrInvalidConfig
+		}
+	} else {
+		switch strings.ToLower(strings.TrimSpace(src.TitleMode)) {
+		case "", "zh_clean", "jpn_raw", "en_raw":
+		default:
+			return ErrInvalidConfig
+		}
 	}
 	for _, raw := range []string{src.DownloadURL, src.ReleaseAPIURL, src.OnlineAPIURL, src.ManifestURL} {
 		if raw == "" || raw == src.ManifestURL && src.Kind == KindBangumiArchive && (raw == bangumi.ArchiveSourceZH || raw == bangumi.ArchiveSourceOfficial) {
 			continue
 		}
 		if u, err := validateHTTPURL(raw); err != nil || u.User != nil {
+			return ErrInvalidConfig
+		}
+		if strings.EqualFold(strings.TrimSpace(src.SchemaType), SchemaMangaBakaV2) && isBlockedMangaBakaMirrorURL(raw) {
 			return ErrInvalidConfig
 		}
 	}
@@ -445,23 +467,30 @@ func checkedLocalFile(path string) (os.FileInfo, error) {
 
 const walWarningMessage = "检测到同目录存在非空 -wal 日志，可能缺少最新数据。请先停止 Komga 或在 Komga 端执行 WAL Checkpoint，再复制或同步。"
 
-// SourceView enriches a MetadataSource record with resolved SQLite schema format
-// and un-checkpointed WAL status for API responses.
+// SourceView enriches a MetadataSource record with resolved SQLite schema format,
+// bilingual repository metadata, mirror endpoints, and un-checkpointed WAL status for API responses.
 type SourceView struct {
 	database.MetadataSource
 	ImportCoversAuto  bool   `json:"importCoversAuto,omitempty"`
 	SchemaFormat      string `json:"schemaFormat,omitempty"`
+	NameEn            string `json:"nameEn,omitempty"`
+	DescriptionEn     string `json:"descriptionEn,omitempty"`
+	Language          string `json:"language,omitempty"`
+	Region            string `json:"region,omitempty"`
+	MirrorManifestURL string `json:"mirrorManifestUrl,omitempty"`
+	MirrorDownloadURL string `json:"mirrorDownloadUrl,omitempty"`
 	WALWarning        bool   `json:"walWarning"`
 	WALWarningBytes   int64  `json:"walWarningBytes"`
 	WALWarningMessage string `json:"walWarningMessage,omitempty"`
 }
 
-func (m *Manager) SourceView(ctx context.Context, src database.MetadataSource) SourceView {
+func (m *Manager) sourceViewWithRepoMeta(ctx context.Context, src database.MetadataSource, meta repoSourceMeta) SourceView {
 	view := SourceView{
 		MetadataSource:   src,
 		ImportCoversAuto: src.ImportCoversAuto,
 		SchemaFormat:     strings.TrimSpace(src.SchemaType),
 	}
+	applyRepoSourceMeta(&view, meta)
 	if strings.EqualFold(view.SchemaFormat, "auto") {
 		view.SchemaFormat = ""
 	}
@@ -497,10 +526,19 @@ func (m *Manager) SourceView(ctx context.Context, src database.MetadataSource) S
 	return view
 }
 
+func (m *Manager) SourceView(ctx context.Context, src database.MetadataSource) SourceView {
+	return m.sourceViewWithRepoMeta(ctx, src, m.repoSourceMetaFor(ctx, src))
+}
+
 func (m *Manager) SourceViews(ctx context.Context, sources []database.MetadataSource) []SourceView {
+	metaMap := m.loadRepoSourceMetaMap(ctx)
 	out := make([]SourceView, len(sources))
 	for i, src := range sources {
-		out[i] = m.SourceView(ctx, src)
+		var meta repoSourceMeta
+		if metaMap != nil && src.RepoID != "" && src.SourceKey != "" {
+			meta = metaMap[repoSourceMetaKey(src.RepoID, src.SourceKey)]
+		}
+		out[i] = m.sourceViewWithRepoMeta(ctx, src, meta)
 	}
 	return out
 }
@@ -524,7 +562,7 @@ func probeOfflineCatalogSQLite(ctx context.Context, path, requestedSchema string
 		return SQLiteProbeResult{}, "", err
 	}
 	switch probe.Format {
-	case SchemaKomgaSQLiteV1, SchemaMangaAlphaMetaV1, SchemaMangaAlphaMetaV2, SchemaGalleryV1:
+	case SchemaKomgaSQLiteV1, SchemaMangaAlphaMetaV1, SchemaMangaAlphaMetaV2, SchemaGalleryV1, SchemaMangaBakaV2:
 	default:
 		return SQLiteProbeResult{}, "", fmt.Errorf("%w: %s", ErrUnsupportedSchema, probe.Format)
 	}
@@ -565,7 +603,7 @@ func (m *Manager) AddConfiguredSource(ctx context.Context, src database.Metadata
 		if importCovers != nil {
 			src.ImportCovers = *importCovers
 		} else {
-			src.ImportCovers = src.SchemaType == SchemaKomgaSQLiteV1
+			src.ImportCovers = src.SchemaType == SchemaKomgaSQLiteV1 || src.SchemaType == SchemaMangaBakaV2
 			src.ImportCoversAuto = src.SchemaType == "" || strings.EqualFold(src.SchemaType, "auto")
 		}
 	}
@@ -663,7 +701,7 @@ func (m *Manager) UpdateSourceConfig(ctx context.Context, id string, cfg SourceC
 		}
 	}
 	if src.ImportCoversAuto && src.SchemaType != "" && !strings.EqualFold(src.SchemaType, "auto") {
-		src.ImportCovers = src.SchemaType == SchemaKomgaSQLiteV1
+		src.ImportCovers = src.SchemaType == SchemaKomgaSQLiteV1 || src.SchemaType == SchemaMangaBakaV2
 		src.ImportCoversAuto = false
 	}
 	if src.LocalPath != before.LocalPath || src.DownloadURL != before.DownloadURL || src.ManifestURL != before.ManifestURL ||

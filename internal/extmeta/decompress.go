@@ -818,14 +818,24 @@ func extractFirstSQLiteFromZipStream(
 		if f.FileInfo().IsDir() {
 			continue
 		}
-		base := path.Base(strings.ReplaceAll(f.Name, "\\", "/"))
-		if strings.HasPrefix(f.Name, "__MACOSX/") || strings.HasPrefix(base, "._") {
+		cleanPath, pathErr := validateArchiveEntryPath(f.Name)
+		if pathErr != nil {
+			return 0, pathErr
+		}
+		isMatch, isPref := isSQLiteArchiveEntryName(cleanPath)
+		if f.Mode()&os.ModeSymlink != 0 {
+			if isMatch {
+				return 0, fmt.Errorf("symlink zip SQLite entry rejected: %q", f.Name)
+			}
 			continue
 		}
-		ext := strings.ToLower(path.Ext(base))
-		if ext == ".sqlite" || ext == ".sqlite3" || ext == ".db" {
-			target = f
-			break
+		if isMatch {
+			if target == nil || isPref {
+				target = f
+				if isPref {
+					break
+				}
+			}
 		}
 	}
 	if target == nil {

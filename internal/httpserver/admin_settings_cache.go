@@ -349,6 +349,7 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 	settings[database.LowBandwidthPolicyKey] = database.NormalizeLowBandwidthPolicy(settings[database.LowBandwidthPolicyKey])
 	settings[database.DefaultCoverPolicyKey] = database.NormalizeDefaultCoverPolicy(settings[database.DefaultCoverPolicyKey])
 	settings[database.CoverSizePresetKey] = database.NormalizeCoverSizePreset(settings[database.CoverSizePresetKey])
+	settings[database.CoverSizePresetLegacyKey] = strconv.FormatBool(database.IsCoverSizePresetLegacy(settings[database.CoverPresetEpochKey]))
 	settings[database.EinkServerOffloadEnabledKey] = strconv.FormatBool(database.NormalizeEinkServerOffloadEnabled(settings[database.EinkServerOffloadEnabledKey]))
 	settings[database.AllowDownstreamMountKey] = strconv.FormatBool(database.NormalizeAllowDownstreamMount(settings[database.AllowDownstreamMountKey]))
 	for key, fallback := range koboSettingDefaults {

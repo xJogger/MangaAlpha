@@ -70,15 +70,13 @@ func TestMeteredOfflineDownloadsRequireConfirmation(t *testing.T) {
 	request(bangumiPath, `{"allowCellular":true}`, http.StatusAccepted)
 	request(metadataPath+"?allow_cellular=1", "", http.StatusAccepted)
 	seen := map[string]bool{}
-	for range 2 {
+	deadline := time.After(3 * time.Second)
+	for !seen["packs.example.test"] || (!seen["dl.malpha.cc"] && !seen["raw.githubusercontent.com"]) {
 		select {
 		case provider := <-downloads:
 			seen[provider] = true
-		case <-time.After(3 * time.Second):
-			t.Fatal("confirmed requests did not reach the download transports")
+		case <-deadline:
+			t.Fatalf("confirmed requests did not reach both download transports: %v", seen)
 		}
-	}
-	if len(seen) != 2 || !seen["packs.example.test"] {
-		t.Fatalf("confirmed transports: %v", seen)
 	}
 }

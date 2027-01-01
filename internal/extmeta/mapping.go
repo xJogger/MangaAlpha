@@ -20,9 +20,10 @@ const (
 	MappingSchemaV1 = "mangaalpha_mapping_v1"
 
 	// Allowed TargetSource values for MappingRecord.
-	TargetSourceBangumi   = "bangumi"
-	TargetSourceGalleryV1 = "gallery_v1"
-	TargetSourceMetaV1    = "mangaalpha_meta_v1"
+	TargetSourceBangumi     = "bangumi"
+	TargetSourceGalleryV1   = "gallery_v1"
+	TargetSourceMetaV1      = "mangaalpha_meta_v1"
+	TargetSourceMangaBakaV2 = SchemaMangaBakaV2
 
 	maxMappingsStreamBytes int64 = 64 << 20
 )
@@ -430,7 +431,7 @@ func sanitizeMappingRecord(rec MappingRecord, requireSchema bool) (MappingRecord
 
 func isValidTargetSource(src string) bool {
 	switch src {
-	case TargetSourceBangumi, TargetSourceGalleryV1, TargetSourceMetaV1:
+	case TargetSourceBangumi, TargetSourceGalleryV1, TargetSourceMetaV1, TargetSourceMangaBakaV2:
 		return true
 	default:
 		return false

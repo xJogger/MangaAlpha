@@ -290,15 +290,15 @@ VALUES(?,777,0,'bangumi',CURRENT_TIMESTAMP)`, first.SeriesID); err != nil {
 		t.Fatalf("expected common .public sidecar: %v", err)
 	}
 
-	// 3. Switch preset to uhd (800, epoch=1): MUST skip common & legacy, fetch large, write originals/bgm_778.large.jpg + .public,
-	//    AND P2-4 delete old common.* AND common.*.public!
-	svc.ApplyCoverPreset(database.CoverSizePresetUHD, 1)
-	dUHD, ok, err := svc.Get(pubCtx, first.SeriesID)
+	// 3. Transition legacy hd (epoch=0) -> hd (600, epoch=1): MUST skip common & legacy, fetch large (1A rule),
+	//    write originals/bgm_778.large.jpg + .public, AND P2-4 delete old common.* AND common.*.public!
+	svc.ApplyCoverPreset(database.CoverSizePresetHD, 1)
+	dHD, ok, err := svc.Get(pubCtx, first.SeriesID)
 	if err != nil || !ok || fetchCalls.Load() != 2 || lastTier.Load() != database.BangumiCoverTierLarge {
-		t.Fatalf("uhd fetch: ok=%v calls=%d tier=%v err=%v", ok, fetchCalls.Load(), lastTier.Load(), err)
+		t.Fatalf("hd(epoch=1) fetch: ok=%v calls=%d tier=%v err=%v", ok, fetchCalls.Load(), lastTier.Load(), err)
 	}
-	if dUHD.Width != 600 || dUHD.Height != 800 {
-		t.Fatalf("uhd derived dimensions = %dx%d, want 600x800", dUHD.Width, dUHD.Height)
+	if dHD.Width != 450 || dHD.Height != 600 {
+		t.Fatalf("hd(epoch=1) derived dimensions = %dx%d, want 450x600", dHD.Width, dHD.Height)
 	}
 	largeMaster := filepath.Join(svc.bgmOrigDir, "bgm_778.large.jpg")
 	rawLargeOnDisk, err := os.ReadFile(largeMaster)
@@ -310,10 +310,17 @@ VALUES(?,777,0,'bangumi',CURRENT_TIMESTAMP)`, first.SeriesID); err != nil {
 	}
 	// P2-4: old common master AND its .public sidecar MUST be removed!
 	if _, err := os.Stat(commonMaster); !os.IsNotExist(err) {
-		t.Fatalf("old common master still exists after uhd upgrade: err=%v", err)
+		t.Fatalf("old common master still exists after hd(epoch=1) large upgrade: err=%v", err)
 	}
 	if _, err := os.Stat(commonMaster + ".public"); !os.IsNotExist(err) {
-		t.Fatalf("P2-4 violation: old common .public sidecar leaked after uhd upgrade: err=%v", err)
+		t.Fatalf("P2-4 violation: old common .public sidecar leaked after hd(epoch=1) large upgrade: err=%v", err)
+	}
+
+	// Switch to uhd (800, epoch=2): reuses subject 778's large master with ZERO network calls!
+	svc.ApplyCoverPreset(database.CoverSizePresetUHD, 2)
+	dUHD, ok, err := svc.Get(pubCtx, first.SeriesID)
+	if err != nil || !ok || fetchCalls.Load() != 2 || dUHD.Width != 600 || dUHD.Height != 800 {
+		t.Fatalf("uhd reuse of hd large master: ok=%v calls=%d dim=%dx%d err=%v", ok, fetchCalls.Load(), dUHD.Width, dUHD.Height, err)
 	}
 
 	// Verify subject 777 in uhd skips legacy bgm_777.jpg AND removes legacy bgm_777.jpg + .public after fetching large!
@@ -331,13 +338,13 @@ VALUES(?,777,0,'bangumi',CURRENT_TIMESTAMP)`, first.SeriesID); err != nil {
 		t.Fatalf("legacy bgm_777.jpg.public still exists after uhd upgrade: err=%v", err)
 	}
 
-	// 4. Downgrade uhd (800) -> hd (600, epoch=2) and compact (420, epoch=3): MUST reuse large master locally with ZERO network calls!
-	svc.ApplyCoverPreset(database.CoverSizePresetHD, 2)
+	// 4. Downgrade uhd (800) -> hd (600, epoch=3) and compact (420, epoch=4): MUST reuse large master locally with ZERO network calls!
+	svc.ApplyCoverPreset(database.CoverSizePresetHD, 3)
 	dDowngradeHD, ok, err := svc.Get(pubCtx, first.SeriesID)
 	if err != nil || !ok || fetchCalls.Load() != 3 || dDowngradeHD.Width != 450 || dDowngradeHD.Height != 600 {
 		t.Fatalf("downgrade hd: ok=%v calls=%d dim=%dx%d err=%v", ok, fetchCalls.Load(), dDowngradeHD.Width, dDowngradeHD.Height, err)
 	}
-	svc.ApplyCoverPreset(database.CoverSizePresetCompact, 3)
+	svc.ApplyCoverPreset(database.CoverSizePresetCompact, 4)
 	dDowngradeCompact, ok, err := svc.Get(pubCtx, first.SeriesID)
 	if err != nil || !ok || fetchCalls.Load() != 3 || dDowngradeCompact.Width != 315 || dDowngradeCompact.Height != 420 {
 		t.Fatalf("downgrade compact: ok=%v calls=%d dim=%dx%d err=%v", ok, fetchCalls.Load(), dDowngradeCompact.Width, dDowngradeCompact.Height, err)
@@ -687,16 +694,16 @@ VALUES(?,779,0,1,'bangumi',CURRENT_TIMESTAMP)`, first.SeriesID); err != nil {
 		t.Fatalf("admin private large master must NOT have .public sidecar: err=%v", err)
 	}
 
-	// 2. Downgrade preset to HD (epoch=2).
-	svc.ApplyCoverPreset(database.CoverSizePresetHD, 2)
+	// 2. Downgrade preset to Compact (420, epoch=2) — the common-tier preset under 1A.
+	svc.ApplyCoverPreset(database.CoverSizePresetCompact, 2)
 
 	// 3. Public reader first access: private large must NOT be returned; fetches public common (+ .public).
 	gotPub1, ok, err := svc.Get(pubCtx, first.SeriesID)
 	if err != nil || !ok || fetchCalls.Load() != 2 {
-		t.Fatalf("public reader first hd fetch: ok=%v calls=%d err=%v", ok, fetchCalls.Load(), err)
+		t.Fatalf("public reader first compact fetch: ok=%v calls=%d err=%v", ok, fetchCalls.Load(), err)
 	}
-	if !bytes.Equal(gotPub1.Bytes, publicCommon) || bytes.Equal(gotPub1.Bytes, privateLarge) {
-		t.Fatalf("public reader got unexpected bytes (len=%d, want publicCommon=%d)", len(gotPub1.Bytes), len(publicCommon))
+	if gotPub1.Height != 420 || bytes.Equal(gotPub1.Bytes, privateLarge) {
+		t.Fatalf("public reader got unexpected bytes (dim=%dx%d len=%d)", gotPub1.Width, gotPub1.Height, len(gotPub1.Bytes))
 	}
 	commonMaster := filepath.Join(svc.bgmOrigDir, "bgm_779.common.jpg")
 	if _, err := os.Stat(commonMaster + ".public"); err != nil {
@@ -710,15 +717,88 @@ VALUES(?,779,0,1,'bangumi',CURRENT_TIMESTAMP)`, first.SeriesID); err != nil {
 		if err != nil || !ok || fetchCalls.Load() != 2 {
 			t.Fatalf("public reader repeat #%d: ok=%v calls=%d (want 2) err=%v", i+1, ok, fetchCalls.Load(), err)
 		}
-		if !bytes.Equal(gotPubN.Bytes, publicCommon) {
-			t.Fatalf("public reader repeat #%d did not receive public common cover", i+1)
+		if !bytes.Equal(gotPubN.Bytes, gotPub1.Bytes) {
+			t.Fatalf("public reader repeat #%d did not receive cached public common cover", i+1)
 		}
 	}
 
-	// 5. Admin in HD still reuses large master locally with ZERO network calls!
-	gotAdminHD, ok, err := svc.Get(adminCtx, first.SeriesID)
-	if err != nil || !ok || fetchCalls.Load() != 2 || gotAdminHD.Width != 450 || gotAdminHD.Height != 600 {
-		t.Fatalf("admin hd reuse of large master: ok=%v dim=%dx%d calls=%d err=%v", ok, gotAdminHD.Width, gotAdminHD.Height, fetchCalls.Load(), err)
+	// 5. Admin in Compact still reuses large master locally with ZERO network calls!
+	gotAdminCompact, ok, err := svc.Get(adminCtx, first.SeriesID)
+	if err != nil || !ok || fetchCalls.Load() != 2 || gotAdminCompact.Width != 315 || gotAdminCompact.Height != 420 {
+		t.Fatalf("admin compact reuse of large master: ok=%v dim=%dx%d calls=%d err=%v", ok, gotAdminCompact.Width, gotAdminCompact.Height, fetchCalls.Load(), err)
+	}
+}
+
+func TestFreshInstallInitializesEpochOneAndFetchesBangumiLarge(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := database.Open(filepath.Join(dataDir, "fresh.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// Fresh blank DB + empty dataDir -> NewWithDataDir initializes hd at epoch 1 (legacy=false).
+	svc, err := NewWithDataDir(store, filepath.Join(dataDir, "thumbnails", "series"), dataDir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	if spec := svc.ActiveCoverPreset(); spec.Name != database.CoverSizePresetHD || spec.MaxEdge != 600 {
+		t.Fatalf("fresh ActiveCoverPreset = %+v, want hd/600", spec)
+	}
+	if ep := svc.ActiveCoverPresetEpoch(); ep != 1 {
+		t.Fatalf("fresh ActiveCoverPresetEpoch = %d, want 1", ep)
+	}
+	if leg, err := store.CoverSizePresetLegacy(ctx); err != nil || leg {
+		t.Fatalf("fresh CoverSizePresetLegacy = (%v, %v), want (false, nil)", leg, err)
+	}
+
+	// Cold Bangumi fetch on fresh install (hd, epoch=1) MUST request large master!
+	var gotTier atomic.Value
+	large1200 := makeSolidJPEG(t, 900, 1200, 92, color.RGBA{R: 30, G: 110, B: 220, A: 255})
+	fetcher := func(fctx context.Context, _ string, _ int64) ([]byte, error) {
+		gotTier.Store(database.BangumiCoverTierFromContext(fctx))
+		return large1200, nil
+	}
+	svc.SetBangumiCoverFetcher(fetcher)
+	svc.SetPublicBangumiCoverFetcher(fetcher)
+
+	adminCtx := database.WithUserScope(ctx, database.UserScope{
+		UserID: database.PrimaryAdminUserID, IsAdmin: true, AllowNSFW: true, ShowNSFW: true,
+	})
+	d, err := svc.GetOrFetchBangumiCover(adminCtx, 888, "")
+	if err != nil || d.Width != 450 || d.Height != 600 {
+		t.Fatalf("fresh hd Bangumi cover = %dx%d err=%v, want 450x600", d.Width, d.Height, err)
+	}
+	if gotTier.Load() != database.BangumiCoverTierLarge {
+		t.Fatalf("fresh hd Bangumi tier = %v, want %q", gotTier.Load(), database.BangumiCoverTierLarge)
+	}
+
+	// Verify legacy flat cover file on disk prevents fresh epoch=1 initialization even when books==0.
+	legacyDir := t.TempDir()
+	legacyStore, err := database.Open(filepath.Join(legacyDir, "legacy-flat.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacyStore.Close()
+	if err := os.MkdirAll(filepath.Join(legacyDir, "thumbnails", "series"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyDir, "thumbnails", "series", "legacy.jpg"), large1200, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacySvc, err := NewWithDataDir(legacyStore, filepath.Join(legacyDir, "thumbnails", "series"), legacyDir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacySvc.Close()
+	if ep := legacySvc.ActiveCoverPresetEpoch(); ep != 0 {
+		t.Fatalf("legacy flat disk epoch = %d, want 0", ep)
+	}
+	if leg, _ := legacyStore.CoverSizePresetLegacy(ctx); !leg {
+		t.Fatal("legacy flat disk DB must remain legacy=true")
 	}
 }
 

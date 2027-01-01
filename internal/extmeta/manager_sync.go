@@ -78,7 +78,8 @@ func (m *Manager) startSourceSyncLocked(ctx context.Context, src database.Metada
 	phase := "downloading"
 	if src.Kind == KindOfflineSQLite &&
 		((src.LocalPath != "" && filepath.Clean(src.LocalPath) != m.sqlitePath(src.ID)) ||
-			(src.LocalPath == "" && src.DownloadURL == "" && src.ReleaseAPIURL == "")) {
+			(src.LocalPath == "" && src.DownloadURL == "" && src.ReleaseAPIURL == "" &&
+				!(src.SchemaType == SchemaMangaBakaV2 && src.ManifestURL != ""))) {
 		phase = "indexing"
 	}
 	if phase == "downloading" {
@@ -238,7 +239,7 @@ func (m *Manager) ImportConfiguredSQLite(ctx context.Context, sourceID, filename
 		return database.MetadataSource{}, err
 	}
 	if cfg.ImportCovers == nil && (create || src.ImportCoversAuto) {
-		src.ImportCovers = resolvedSchema == SchemaKomgaSQLiteV1
+		src.ImportCovers = resolvedSchema == SchemaKomgaSQLiteV1 || resolvedSchema == SchemaMangaBakaV2
 	}
 	src.ImportCoversAuto = false
 
@@ -651,6 +652,37 @@ func (m *Manager) syncSource(ctx context.Context, src database.MetadataSource, f
 			}
 			size := info.Size()
 			state.FileSize = &size
+		} else if src.SchemaType == SchemaMangaBakaV2 && src.ManifestURL != "" {
+			snap, err := FetchMangaBakaSnapshot(ctx, client, src.ManifestURL)
+			if err != nil {
+				return false, err
+			}
+			if !force && src.Ready && snap.SHA256 != "" && strings.EqualFold(strings.TrimSpace(src.RemoteETag), "sha256:"+snap.SHA256) {
+				return true, nil
+			}
+			if err := netguard.CheckDownload(ctx); err != nil {
+				return true, err
+			}
+			upstream = filepath.Join(staging, "upstream.sqlite")
+			out, err := DownloadAndExtractMangaBakaSQLite(ctx, client, snap, upstream, mangaBakaMaxDecompressedBytes, func(downloaded, total, _ int64) {
+				m.mu.Lock()
+				m.updateSync(runID, func(run *SyncRun) { run.DownloadedBytes, run.TotalBytes = downloaded, total })
+				m.mu.Unlock()
+			})
+			if err != nil {
+				return false, &SyncPhaseError{Phase: SyncPhaseDownload, Err: err}
+			}
+			etag := out.ETag
+			if snap.SHA256 != "" {
+				etag = "sha256:" + snap.SHA256
+			}
+			size := snap.Size
+			if size <= 0 {
+				size = out.DownloadedBytes
+			}
+			state.RemoteETag, state.RemoteLastMod, state.RemoteUpdatedAt = &etag, &out.LastModified, &snap.UpdatedAt
+			state.LocalSHA256, state.FileSize = &out.SHA256, &size
+			files[m.sqlitePath(src.ID)] = upstream
 		} else if src.DownloadURL == "" && src.ReleaseAPIURL == "" {
 			info, err := os.Stat(m.sqlitePath(src.ID))
 			if err != nil || !info.Mode().IsRegular() {
@@ -660,28 +692,18 @@ func (m *Manager) syncSource(ctx context.Context, src database.MetadataSource, f
 			size := info.Size()
 			state.FileSize = &size
 		} else {
-			info, err := CheckRemoteUpdate(ctx, client, src.DownloadURL, src.ReleaseAPIURL, src.AssetName,
-				src.RemoteETag, src.RemoteLastMod, src.FileSize, src.RemoteUpdatedAt)
-			if err != nil {
-				return false, err
-			}
-			if !force && src.Ready && !info.HasUpdate {
-				return true, nil
-			}
-			if err := netguard.CheckDownload(ctx); err != nil {
-				return true, err
-			}
 			upstream = filepath.Join(staging, "upstream.sqlite")
-			out, err := DownloadAndDecompressToFile(ctx, client, info.DownloadURL, src.Compression, upstream, func(downloaded, total, _ int64) {
+			meta := m.repoSourceMetaFor(ctx, src)
+			skipped, out, info, err := m.syncOfflineSQLiteWithMirror(ctx, client, src, meta, force, upstream, func(downloaded, total, _ int64) {
 				m.mu.Lock()
 				m.updateSync(runID, func(run *SyncRun) { run.DownloadedBytes, run.TotalBytes = downloaded, total })
 				m.mu.Unlock()
 			})
 			if err != nil {
-				return false, &SyncPhaseError{Phase: SyncPhaseDownload, Err: err, ReleaseAPIErr: info.fallbackAPIErr}
+				return skipped, err
 			}
-			if digest := strings.TrimPrefix(strings.ToLower(info.Digest), "sha256:"); len(digest) == 64 && digest != out.DownloadSHA256 {
-				return false, errors.New("metadata download checksum mismatch")
+			if skipped {
+				return true, nil
 			}
 			etag, lastMod := firstNonEmpty(out.ETag, info.ETag), firstNonEmpty(out.LastModified, info.LastMod)
 			size := info.Size
@@ -697,7 +719,7 @@ func (m *Manager) syncSource(ctx context.Context, src database.MetadataSource, f
 			return false, err
 		}
 		if src.ImportCoversAuto {
-			src.ImportCovers = resolvedSchema == SchemaKomgaSQLiteV1
+			src.ImportCovers = resolvedSchema == SchemaKomgaSQLiteV1 || resolvedSchema == SchemaMangaBakaV2
 			src.ImportCoversAuto = false
 		}
 		if src.SchemaType == "" || strings.EqualFold(src.SchemaType, "auto") ||

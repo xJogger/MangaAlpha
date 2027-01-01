@@ -24,6 +24,7 @@ import (
 const (
 	OfficialArchiveMetaURL      = "https://raw.githubusercontent.com/bangumi/Archive/master/aux/latest.json"
 	ChineseArchiveMetaURL       = "https://raw.githubusercontent.com/xJogger/bangumi-archive-zh/main/aux/latest.json"
+	ChineseArchiveMirrorMetaURL = "https://dl.malpha.cc/metadata/bgm-zh-cn/latest.json"
 	DefaultArchiveMetaURL       = ChineseArchiveMetaURL
 	ArchiveSourceZH             = "zh_cn"
 	ArchiveSourceOfficial       = "official"

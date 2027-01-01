@@ -219,7 +219,7 @@ INSERT INTO series_metadata(series_id,updated_at) VALUES('series','2026-01-01T00
 	}
 
 	cover := request("reader", seriesPath, "", http.StatusOK)
-	derivedDir := filepath.Join(f.dir, "derived", "e0", "imported")
+	derivedDir := filepath.Join(f.dir, "derived", fmt.Sprintf("e%d", f.thumbs.ActiveCoverPresetEpoch()), "imported")
 	derivedEntries, err := os.ReadDir(derivedDir)
 	if err != nil || len(derivedEntries) != 1 {
 		t.Fatalf("expected 1 derived imported cover in %s, got entries=%d err=%v", derivedDir, len(derivedEntries), err)

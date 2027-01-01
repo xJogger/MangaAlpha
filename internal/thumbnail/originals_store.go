@@ -288,18 +288,32 @@ func (s *Service) readBangumiMasterLocked(subjectID int64, tier string, publicOn
 	return nil, "", false
 }
 
-// resolveBangumiDiskCacheLocked implements the D-08 Bangumi read hierarchy:
-//   - uhd (800): only originals/bgm_<id>.large.<ext> is eligible (skips legacy 420 and common).
-//   - compact/hd: prefers originals/bgm_<id>.large.<ext> (zero-network downgrade reuse),
-//     then originals/bgm_<id>.common.<ext>, then legacy bgm_<id>.jpg ONLY when epoch == 0.
+// bangumiNeedsLargeMaster reports whether the active preset/epoch pair requires
+// a Bangumi "large" master:
+//   - uhd (800px) always requires "large";
+//   - hd (600px) requires "large" once epoch >= 1 (fresh install or exited legacy mode);
+//   - hd at epoch == 0 (legacy 400px transition) and compact (420px) accept "common".
+func bangumiNeedsLargeMaster(preset CoverPresetSpec, epoch uint64) bool {
+	if preset.Name == database.CoverSizePresetUHD {
+		return true
+	}
+	return preset.Name == database.CoverSizePresetHD && epoch >= 1
+}
+
+// resolveBangumiDiskCacheLocked implements the Bangumi read hierarchy:
+//   - uhd (800) and hd (600, epoch >= 1): only originals/bgm_<id>.large.<ext> is eligible
+//     (skips legacy 420 and common masters so high-res large masters are fetched on demand).
+//   - compact (420) and legacy hd (epoch == 0): prefers originals/bgm_<id>.large.<ext>
+//     (zero-network downgrade reuse), then originals/bgm_<id>.common.<ext>, then legacy
+//     flat bgm_<id>.jpg ONLY when epoch == 0.
 //     If a private large master (no .public sidecar) exists on disk while a publicOnly caller
-//     reads under compact/hd, fall through to independently .public-verified common / legacy
-//     files so downgraded public readers never loop on network fetches or leak private large bytes.
+//     reads under a common-eligible preset, fall through to independently .public-verified
+//     common / legacy files so downgraded public readers never leak private large bytes.
 func (s *Service) resolveBangumiDiskCacheLocked(subjectID int64, preset CoverPresetSpec, epoch uint64, publicOnly bool) (raw []byte, tier string, isLegacy bool, found bool) {
 	if data, _, exists := s.readBangumiMasterLocked(subjectID, database.BangumiCoverTierLarge, publicOnly); exists && len(data) > 0 {
 		return data, database.BangumiCoverTierLarge, false, true
 	}
-	if preset.Name == database.CoverSizePresetUHD {
+	if bangumiNeedsLargeMaster(preset, epoch) {
 		return nil, "", false, false
 	}
 	if data, _, exists := s.readBangumiMasterLocked(subjectID, database.BangumiCoverTierCommon, publicOnly); exists {
@@ -317,18 +331,23 @@ func (s *Service) resolveBangumiDiskCacheLocked(subjectID int64, preset CoverPre
 	return nil, "", false, false
 }
 
-// hasCachedBangumiCover reports read-only whether a cached Bangumi cover is
-// currently available for subjectID under the active preset and visibility scope.
+// hasCachedBangumiCover reports read-only whether any cached Bangumi cover
+// (large, common, or legacy flat) is currently available on disk for subjectID
+// within the requested visibility scope.
 func (s *Service) hasCachedBangumiCover(subjectID int64, publicOnly bool) bool {
 	if s == nil || subjectID <= 0 {
 		return false
 	}
-	preset := s.ActiveCoverPreset()
-	epoch := s.ActiveCoverPresetEpoch()
 	s.bgmMu.RLock()
-	_, _, _, found := s.resolveBangumiDiskCacheLocked(subjectID, preset, epoch, publicOnly)
-	s.bgmMu.RUnlock()
-	return found
+	defer s.bgmMu.RUnlock()
+	if _, _, ok := s.readBangumiMasterLocked(subjectID, database.BangumiCoverTierLarge, publicOnly); ok {
+		return true
+	}
+	if _, _, ok := s.readBangumiMasterLocked(subjectID, database.BangumiCoverTierCommon, publicOnly); ok {
+		return true
+	}
+	legacyPath := filepath.Join(s.bgmDir, fmt.Sprintf("bgm_%d.jpg", subjectID))
+	return len(s.readBangumiCoverLocked(legacyPath, publicOnly)) > 0
 }
 
 func (s *Service) removeBangumiStatLocked(key string) {
@@ -439,7 +458,7 @@ func (s *Service) fetchCanonicalBangumiCover(ctx context.Context, subjectID int6
 	}
 
 	targetTier := database.BangumiCoverTierCommon
-	if preset.Name == database.CoverSizePresetUHD {
+	if bangumiNeedsLargeMaster(preset, epoch) {
 		targetTier = database.BangumiCoverTierLarge
 	}
 	req := bangumiMasterFetchReq{

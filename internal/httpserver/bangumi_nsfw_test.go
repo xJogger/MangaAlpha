@@ -314,7 +314,10 @@ INSERT INTO entries(id,title,cover_url,is_nsfw) VALUES('fixture-entry','Blue Riv
 			t.Fatalf("mode %s modified series metadata: %v", mode, err)
 		}
 	}
-	if w := requestCover(false); w.Code != http.StatusNotFound || bgmRequests.Load() != 1 || coverDownloads.Load() != 1 {
+	// Fresh blank DB starts at hd/epoch=1 (Bangumi large tier), so the initial uncached 404
+	// probes type=large then falls back to type=common (2 requests), and negative caching
+	// prevents any further Bangumi requests across all subsequent cover checks.
+	if w := requestCover(false); w.Code != http.StatusNotFound || bgmRequests.Load() != 2 || coverDownloads.Load() != 1 {
 		t.Fatalf("unexpected cached fallback behavior, status=%d, Bangumi=%d, external=%d", w.Code, bgmRequests.Load(), coverDownloads.Load())
 	}
 }

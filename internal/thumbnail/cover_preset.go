@@ -11,6 +11,9 @@ import (
 	"image/color"
 	stddraw "image/draw"
 	"image/jpeg"
+	"os"
+	"path/filepath"
+	"strings"
 
 	xdraw "golang.org/x/image/draw"
 
@@ -133,11 +136,63 @@ func (s *Service) ApplyCoverPreset(preset string, epoch uint64) {
 	s.scheduleStaleDerivedCleanup()
 }
 
+func dirHasFlatCoverImages(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		if isBangumiImageExt(entry.Name()) {
+			return true
+		}
+	}
+	return false
+}
+
+func dirHasLegacyFlatBangumiCovers(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		if isBangumiCoverFile(entry.Name()) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) hasLegacyFlatCoversOnDisk() bool {
+	if dirHasFlatCoverImages(s.root) || dirHasFlatCoverImages(s.bookThumbnailDir) {
+		return true
+	}
+	if dirHasLegacyFlatBangumiCovers(s.bgmDir) {
+		return true
+	}
+	if s.legacyBgmDir != "" && filepath.Clean(s.legacyBgmDir) != filepath.Clean(s.bgmDir) && dirHasLegacyFlatBangumiCovers(s.legacyBgmDir) {
+		return true
+	}
+	return false
+}
+
 func (s *Service) loadInitialCoverPreset(store *database.Store) {
 	spec := DefaultCoverPreset()
 	var epoch uint64
 	if store != nil && store.DB() != nil {
 		ctx := context.Background()
+		_, _ = store.EnsureFreshCoverSizePreset(ctx, s.hasLegacyFlatCoversOnDisk())
 		if raw, err := store.CoverSizePreset(ctx); err == nil {
 			spec = CoverPresetSpecFor(raw)
 		}

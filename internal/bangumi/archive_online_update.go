@@ -31,10 +31,13 @@ import (
 var (
 	allowLoopbackForTest atomic.Bool
 
-	maxArchiveDownloadBytes    int64 = 2 << 30
-	maxArchiveZipEntryBytes    int64 = 4 << 30
-	maxArchiveZipLineBytes           = 32 << 20
-	archiveDownloadIdleTimeout       = netguard.DefaultDownloadIdleTimeout
+	maxArchiveDownloadBytes     int64 = 2 << 30
+	maxArchiveZipEntryBytes     int64 = 4 << 30
+	maxArchiveZipLineBytes            = 32 << 20
+	archiveDownloadIdleTimeout        = netguard.DefaultDownloadIdleTimeout
+	chineseArchiveMetaURL             = ChineseArchiveMetaURL
+	chineseArchiveMirrorMetaURL       = ChineseArchiveMirrorMetaURL
+	bangumiMirrorMetaTimeout          = 15 * time.Second
 )
 
 func validateArchiveURL(raw string) error {
@@ -72,7 +75,10 @@ func parseArchiveSHA256Digest(raw string) (hexDigest string, present bool, err e
 
 func isBuiltInArchiveMetaURL(metaURL string) bool {
 	u := strings.TrimSpace(metaURL)
-	return u == OfficialArchiveMetaURL || u == ChineseArchiveMetaURL
+	if u == OfficialArchiveMetaURL || u == ChineseArchiveMetaURL || u == chineseArchiveMetaURL {
+		return true
+	}
+	return chineseArchiveMirrorMetaURL != "" && u == chineseArchiveMirrorMetaURL
 }
 
 type ArchiveSourceConfig struct {
@@ -249,55 +255,125 @@ func (a *ArchiveIndex) runOnlineUpdate(ctx context.Context, force bool, metaURL 
 	if finishErr = netguard.CheckDownload(ctx); finishErr != nil {
 		return
 	}
-	if err := validateArchiveURL(metaURL); err != nil {
-		finishErr = fmt.Errorf("invalid archive metadata URL: %w", err)
+
+	zipTemp := filepath.Join(a.dir, ".bangumi-dump-download.zip")
+	_ = os.Remove(zipTemp)
+	defer os.Remove(zipTemp)
+
+	var (
+		meta         latestDumpMeta
+		remoteDigest string
+		upToDate     bool
+		dlErr        error
+	)
+	useMirror := strings.TrimSpace(metaURL) == chineseArchiveMetaURL && strings.TrimSpace(chineseArchiveMirrorMetaURL) != ""
+	if useMirror {
+		meta, remoteDigest, upToDate, dlErr = a.fetchAndDownloadArchiveZip(ctx, client, chineseArchiveMirrorMetaURL, force, bangumiMirrorMetaTimeout, zipTemp)
+		if dlErr != nil {
+			if ctx.Err() != nil || errors.Is(dlErr, netguard.ErrCellularConfirmRequired) {
+				finishErr = dlErr
+				return
+			}
+			_ = os.Remove(zipTemp)
+			a.mu.Lock()
+			a.status.Phase = "fetching_metadata"
+			a.status.Downloaded = 0
+			a.status.TotalBytes = 0
+			a.mu.Unlock()
+			sanitizedErr := SanitizeProxyError(dlErr, proxyRaw)
+			if a.logger != nil {
+				a.logger.Warn("Bangumi mirror update failed; falling back to upstream", "error", sanitizedErr)
+			}
+			diagnostics.Default().Record(diagnostics.Event{
+				Level:     diagnostics.LevelWarn,
+				Component: "bangumi",
+				Stage:     "bangumi_archive",
+				Action:    "mirror_fallback",
+				Detail:    sanitizedErr,
+			})
+			meta, remoteDigest, upToDate, dlErr = a.fetchAndDownloadArchiveZip(ctx, client, metaURL, force, 0, zipTemp)
+		}
+	} else {
+		meta, remoteDigest, upToDate, dlErr = a.fetchAndDownloadArchiveZip(ctx, client, metaURL, force, 0, zipTemp)
+	}
+	dumpName = strings.TrimSpace(meta.Name)
+	if dlErr != nil {
+		finishErr = dlErr
 		return
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, metaURL, nil)
-	if err != nil {
+	if upToDate {
+		resultCode = "up_to_date"
+		if a.logger != nil {
+			a.logger.Info("Bangumi offline archive already up to date", "dump", dumpName)
+		}
+		return
+	}
+
+	a.mu.Lock()
+	a.status.Phase = "indexing"
+	a.mu.Unlock()
+
+	if err := a.ImportFromZipFileWithDigest(ctx, zipTemp, meta.Name, meta.CreatedAt, remoteDigest); err != nil {
 		finishErr = err
 		return
+	}
+	if a.logger != nil {
+		a.logger.Info("Bangumi offline archive updated", "dump", meta.Name)
+	}
+	return nil
+}
+
+func (a *ArchiveIndex) fetchAndDownloadArchiveZip(
+	ctx context.Context,
+	client *http.Client,
+	metaURL string,
+	force bool,
+	metaTimeout time.Duration,
+	zipTemp string,
+) (meta latestDumpMeta, remoteDigest string, upToDate bool, err error) {
+	if err = validateArchiveURL(metaURL); err != nil {
+		return meta, "", false, fmt.Errorf("invalid archive metadata URL: %w", err)
+	}
+	metaCtx := ctx
+	var metaCancel context.CancelFunc
+	if metaTimeout > 0 {
+		metaCtx, metaCancel = context.WithTimeout(ctx, metaTimeout)
+		defer metaCancel()
+	}
+	req, err := http.NewRequestWithContext(metaCtx, http.MethodGet, metaURL, nil)
+	if err != nil {
+		return meta, "", false, err
 	}
 	req.Header.Set("User-Agent", archiveUserAgent)
 	resp, err := client.Do(req)
 	if err != nil {
-		finishErr = fmt.Errorf("fetch latest.json: %w", err)
-		return
+		return meta, "", false, fmt.Errorf("fetch latest.json: %w", err)
 	}
 	metaBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	resp.Body.Close()
 	if readErr != nil {
-		finishErr = readErr
-		return
+		return meta, "", false, readErr
 	}
 	if resp.StatusCode != http.StatusOK {
-		finishErr = fmt.Errorf("latest.json returned HTTP %d", resp.StatusCode)
-		return
+		return meta, "", false, fmt.Errorf("latest.json returned HTTP %d", resp.StatusCode)
 	}
-	var meta latestDumpMeta
 	if err := json.Unmarshal(metaBytes, &meta); err != nil {
-		finishErr = fmt.Errorf("parse latest.json: %w", err)
-		return
+		return meta, "", false, fmt.Errorf("parse latest.json: %w", err)
 	}
 	if strings.TrimSpace(meta.BrowserDownloadURL) == "" {
-		finishErr = errors.New("latest.json missing browser_download_url")
-		return
+		return meta, "", false, errors.New("latest.json missing browser_download_url")
 	}
 	if err := validateArchiveURL(meta.BrowserDownloadURL); err != nil {
-		finishErr = fmt.Errorf("invalid archive download URL: %w", err)
-		return
+		return meta, "", false, fmt.Errorf("invalid archive download URL: %w", err)
 	}
-	dumpName = strings.TrimSpace(meta.Name)
+	dumpName := strings.TrimSpace(meta.Name)
 	expectedSHA256, hasDigest, digestErr := parseArchiveSHA256Digest(meta.Digest)
 	if digestErr != nil {
-		finishErr = digestErr
-		return
+		return meta, "", false, digestErr
 	}
 	if !hasDigest && isBuiltInArchiveMetaURL(metaURL) {
-		finishErr = errors.New("official/chinese archive latest.json missing required sha256 digest")
-		return
+		return meta, "", false, errors.New("official/chinese archive latest.json missing required sha256 digest")
 	}
-	remoteDigest := ""
 	if hasDigest {
 		remoteDigest = "sha256:" + expectedSHA256
 	}
@@ -311,11 +387,7 @@ func (a *ArchiveIndex) runOnlineUpdate(ctx context.Context, force bool, metaURL 
 		sameDigest := remoteDigest != "" && curDigest != "" && remoteDigest == curDigest
 		sameName := dumpName != "" && curName != "" && dumpName == curName
 		if curReady && (sameDigest || (curDigest == "" && sameName)) {
-			resultCode = "up_to_date"
-			if a.logger != nil {
-				a.logger.Info("Bangumi offline archive already up to date", "dump", dumpName)
-			}
-			return
+			return meta, remoteDigest, true, nil
 		}
 	}
 
@@ -336,50 +408,41 @@ func (a *ArchiveIndex) runOnlineUpdate(ctx context.Context, force bool, metaURL 
 
 	maxBytes := maxArchiveDownloadBytes
 	if maxBytes > 0 && meta.Size > maxBytes {
-		finishErr = fmt.Errorf("archive size %d exceeds limit %d bytes", meta.Size, maxBytes)
-		return
+		return meta, remoteDigest, false, fmt.Errorf("archive size %d exceeds limit %d bytes", meta.Size, maxBytes)
 	}
 
-	if finishErr = netguard.CheckDownload(ctx); finishErr != nil {
-		return
+	if err := netguard.CheckDownload(ctx); err != nil {
+		return meta, remoteDigest, false, err
 	}
 	a.mu.Lock()
 	a.status.Phase = "downloading"
 	a.status.TotalBytes = meta.Size
+	a.status.Downloaded = 0
 	a.mu.Unlock()
-
-	zipTemp := filepath.Join(a.dir, ".bangumi-dump-download.zip")
-	_ = os.Remove(zipTemp)
-	defer os.Remove(zipTemp)
 
 	dlCtx, dlCancel := context.WithCancel(ctx)
 	defer dlCancel()
 	dlReq, err := http.NewRequestWithContext(dlCtx, http.MethodGet, meta.BrowserDownloadURL, nil)
 	if err != nil {
-		finishErr = err
-		return
+		return meta, remoteDigest, false, err
 	}
 	dlReq.Header.Set("User-Agent", archiveUserAgent)
 	dlResp, err := client.Do(dlReq)
 	if err != nil {
-		finishErr = fmt.Errorf("download archive zip: %w", err)
-		return
+		return meta, remoteDigest, false, fmt.Errorf("download archive zip: %w", err)
 	}
 	if dlResp.StatusCode != http.StatusOK {
 		dlResp.Body.Close()
-		finishErr = fmt.Errorf("archive download returned HTTP %d", dlResp.StatusCode)
-		return
+		return meta, remoteDigest, false, fmt.Errorf("archive download returned HTTP %d", dlResp.StatusCode)
 	}
 	if maxBytes > 0 && dlResp.ContentLength > maxBytes {
 		dlResp.Body.Close()
-		finishErr = fmt.Errorf("archive content-length %d exceeds limit %d bytes", dlResp.ContentLength, maxBytes)
-		return
+		return meta, remoteDigest, false, fmt.Errorf("archive content-length %d exceeds limit %d bytes", dlResp.ContentLength, maxBytes)
 	}
 	outFile, err := os.OpenFile(zipTemp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		dlResp.Body.Close()
-		finishErr = err
-		return
+		return meta, remoteDigest, false, err
 	}
 	idleReader := netguard.NewIdleTimeoutReader(dlResp.Body, archiveDownloadIdleTimeout, dlCancel)
 	hasher := sha256.New()
@@ -394,15 +457,13 @@ func (a *ArchiveIndex) runOnlineUpdate(ctx context.Context, force bool, metaURL 
 				_ = dlResp.Body.Close()
 				_ = outFile.Close()
 				_ = os.Remove(zipTemp)
-				finishErr = fmt.Errorf("archive download exceeded limit %d bytes", maxBytes)
-				return
+				return meta, remoteDigest, false, fmt.Errorf("archive download exceeded limit %d bytes", maxBytes)
 			}
 			if _, wErr := outFile.Write(buf[:n]); wErr != nil {
 				_ = idleReader.Close()
 				_ = dlResp.Body.Close()
 				_ = outFile.Close()
-				finishErr = wErr
-				return
+				return meta, remoteDigest, false, wErr
 			}
 			_, _ = hasher.Write(buf[:n])
 			a.mu.Lock()
@@ -416,37 +477,22 @@ func (a *ArchiveIndex) runOnlineUpdate(ctx context.Context, force bool, metaURL 
 			_ = idleReader.Close()
 			_ = dlResp.Body.Close()
 			_ = outFile.Close()
-			finishErr = rErr
-			return
+			return meta, remoteDigest, false, rErr
 		}
 	}
 	_ = idleReader.Close()
 	_ = dlResp.Body.Close()
 	if err := outFile.Close(); err != nil {
-		finishErr = err
-		return
+		return meta, remoteDigest, false, err
 	}
 
 	if hasDigest {
 		actualHex := hex.EncodeToString(hasher.Sum(nil))
 		if actualHex != expectedSHA256 {
-			finishErr = fmt.Errorf("archive SHA256 mismatch: got %s, expected %s", actualHex, expectedSHA256)
-			return
+			return meta, remoteDigest, false, fmt.Errorf("archive SHA256 mismatch: got %s, expected %s", actualHex, expectedSHA256)
 		}
 	}
-
-	a.mu.Lock()
-	a.status.Phase = "indexing"
-	a.mu.Unlock()
-
-	if err := a.ImportFromZipFileWithDigest(ctx, zipTemp, meta.Name, meta.CreatedAt, remoteDigest); err != nil {
-		finishErr = err
-		return
-	}
-	if a.logger != nil {
-		a.logger.Info("Bangumi offline archive updated", "dump", meta.Name)
-	}
-	return nil
+	return meta, remoteDigest, false, nil
 }
 
 type archiveSubjectLine struct {

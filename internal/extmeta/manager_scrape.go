@@ -1014,7 +1014,7 @@ func matchSidecarTitleWithHintsAndDictDetailed(ctx context.Context, sidecar *Sid
 		}
 		return sidecarMatchDetail{entry: entry, confidence: hit.Score, tier: tier, authorMatched: authorMatched}, err
 	}
-	if sidecar.Schema() == SchemaMangaAlphaMetaV1 || sidecar.Schema() == SchemaMangaAlphaMetaV2 {
+	if sidecar.Schema() == SchemaMangaAlphaMetaV1 || sidecar.Schema() == SchemaMangaAlphaMetaV2 || sidecar.Schema() == SchemaMangaBakaV2 {
 		hits, err := sidecar.searchWithPlanOpts(ctx, titles, authors, rawInputs, 10, sidecarSearchOptions{
 			autoMatch:    true,
 			requireCover: requireCover,
@@ -1229,76 +1229,6 @@ func selectGalleryCrossLingualMatch(hits []SearchMatch, requireCover bool) (best
 	return best, found
 }
 
-func selectOpenMetaMatch(hits []SearchMatch, requireCover bool) (best SearchMatch, found bool) {
-	if len(hits) == 0 {
-		return best, false
-	}
-	var tier1 []SearchMatch
-	for _, hit := range hits {
-		om := hit.openMeta
-		if om == nil || hit.issueConflict || om.issueConflict || !om.exactRaw {
-			continue
-		}
-		if requireCover && !om.hasCover {
-			continue
-		}
-		tier1 = append(tier1, hit)
-	}
-	if len(tier1) == 1 {
-		return tier1[0], true
-	}
-	if len(tier1) > 1 {
-		for i, hit := range tier1 {
-			om := hit.openMeta
-			for _, prev := range tier1[:i] {
-				other := prev.openMeta
-				authorConflict := len(om.authors) > 0 && len(other.authors) > 0 && !sharesKey(om.authors, other.authors)
-				if authorConflict || !sharesKey(om.cores, other.cores) {
-					return SearchMatch{}, false
-				}
-			}
-			if !found || compareOpenMetaVersions(om, best.openMeta) < 0 {
-				best, found = hit, true
-			}
-		}
-		return best, found
-	}
-
-	valid := make([]SearchMatch, 0, len(hits))
-	for _, hit := range hits {
-		om := hit.openMeta
-		if om == nil || hit.issueConflict || om.issueConflict || hit.Score < 0.95 || (requireCover && !om.hasCover) {
-			continue
-		}
-		valid = append(valid, hit)
-	}
-	if len(valid) == 0 {
-		return SearchMatch{}, false
-	}
-	topScore := valid[0].Score
-	topFileCount := valid[0].openMeta.fileKeyMatchCount
-	for i, hit := range valid {
-		if topFileCount > 0 && hit.openMeta.fileKeyMatchCount < topFileCount {
-			break
-		}
-		if topScore-hit.Score >= 0.05 {
-			break
-		}
-		om := hit.openMeta
-		for _, prev := range valid[:i] {
-			other := prev.openMeta
-			authorConflict := len(om.authors) > 0 && len(other.authors) > 0 && !sharesKey(om.authors, other.authors)
-			if authorConflict || !sharesKey(om.cores, other.cores) {
-				return SearchMatch{}, false
-			}
-		}
-		if !found || compareOpenMetaVersions(om, best.openMeta) < 0 {
-			best, found = hit, true
-		}
-	}
-	return best, found
-}
-
 var (
 	numericEntryID   = regexp.MustCompile(`^[0-9]+$`)
 	entryIDWithToken = regexp.MustCompile(`^([0-9]+)/([A-Za-z0-9_-]+)/?$`)
@@ -1439,10 +1369,7 @@ func (m *Manager) SearchCandidates(ctx context.Context, seriesID, sourceID, quer
 	for i, hit := range hits {
 		entry := *hit
 		entry.SourceID = sourceID
-		if sidecar.Schema() == SchemaGalleryV1 {
-			entry.DisplayTitle, _ = galleryDisplayTitles(src.TitleMode, "", hit.Title, hit.TitleAlt, galleryHasChineseTag(hit.Tags))
-			entry.Authors = resolveGalleryAuthorsFromEntry(hit, dict)
-		}
+		projectEntryForCandidate(sidecar.Schema(), src.TitleMode, hit, &entry, dict)
 		entry.Tags = slices.Clone(hit.Tags)
 		if dict != nil {
 			entry.Tags = dict.TranslateList(entry.Tags, TagDisplayMode(src.TagDisplayMode))
@@ -1587,6 +1514,9 @@ func externalMetadata(src database.MetadataSource, entry *Entry, origin string, 
 	title, titleSort := entry.Title, entry.TitleSort
 	if isGallery {
 		title, altTitles = galleryDisplayTitles(src.TitleMode, localName, entry.Title, entry.TitleAlt, galleryHasChineseTag(entry.Tags))
+		titleSort = title
+	} else if src.SchemaType == SchemaMangaBakaV2 {
+		title, altTitles = resolveMangaBakaTitles(src.TitleMode, entry)
 		titleSort = title
 	}
 

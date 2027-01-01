@@ -691,8 +691,20 @@ func (m *Manager) loadOfflineSourceMatch(ctx context.Context, hit offlineHit, lo
 		} else {
 			return cover, aligned, created, pErr
 		}
+	case SchemaMangaBakaV2:
+		snapshot, err := getMangaBakaV2Entry(ctx, tx, src.ID, seriesID)
+		if err != nil {
+			return cover, aligned, created, err
+		}
+		if snapshot.IsNSFW != entry.IsNSFW {
+			return cover, aligned, created, ErrUnavailable
+		}
 	}
-	cover.CoverKind, cover.CoverRef = offlineCoverRef(cover.CoverRef, entry.CoverURL)
+	seriesCoverURL := entry.CoverURL
+	if sidecar.Schema() == SchemaMangaBakaV2 && !src.ImportCovers {
+		seriesCoverURL = ""
+	}
+	cover.CoverKind, cover.CoverRef = offlineCoverRef(cover.CoverRef, seriesCoverURL)
 	cover.NSFWKnown = !sidecar.checkpointedOnly
 	dict := m.dictionaries[src.TagDictSourceID]
 	for _, pair := range alignSeriesBooks(locals, remotes) {

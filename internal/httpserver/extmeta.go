@@ -125,6 +125,7 @@ func (s *Server) metadataRoutes(r chi.Router) {
 		r.Post("/metadata/mappings/export", s.exportCommunityMappings)
 		r.Post("/metadata/export-library-source", s.exportLibraryMetadataSource)
 		r.Post("/metadata/convert-library-source", s.convertLibraryMetadataSource)
+		s.registerMangaBakaAdminRoutes(r)
 	})
 }
 
@@ -244,9 +245,10 @@ func (s *Server) metadataOverview(w http.ResponseWriter, r *http.Request) {
 		archive = s.bangumi.ArchiveStatus()
 	}
 	syncs, online := s.metadata.Syncs(), s.metadata.OnlineEnrichStatus()
+	mbStatus, _ := s.metadata.MangaBakaStatus(ctx)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"recommendedRepoUrl": extmeta.RecommendedRepoURL,
-		"libraryChainStates": publicStates, "archive": archive,
+		"libraryChainStates": publicStates, "archive": archive, "mangabaka": mbStatus,
 		"repos": repos, "sources": s.metadata.SourceViews(ctx, sources), "libraryChains": publicChains,
 		"defaultChain": defaultChain,
 		"syncs":        syncs, "activeSyncs": syncs, "scrapeRuns": s.publicExtMetaScrapeRuns(ctx, s.metadata.ScrapeRuns()),

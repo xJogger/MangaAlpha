@@ -35,12 +35,15 @@ func TestCoverSizePresetSettingsCacheStatsClearAndForceCoverJobHTTP(t *testing.T
 		return rev
 	}
 
-	// 1. Both admin and agent GET settings return default cover_size_preset="hd".
+	// 1. Fresh install fixture starts in true HD mode (epoch=1, cover_size_preset_legacy="false").
 	for _, path := range []string{"/admin/api/settings", "/api/agent/v1/settings"} {
 		rec := f.jsonRequest(t, "owner", http.MethodGet, path, "", http.StatusOK)
 		got := decodeV33[map[string]string](t, rec)
 		if got[database.CoverSizePresetKey] != database.CoverSizePresetHD {
 			t.Fatalf("GET %s cover_size_preset = %q, want %q", path, got[database.CoverSizePresetKey], database.CoverSizePresetHD)
+		}
+		if got[database.CoverSizePresetLegacyKey] != "false" {
+			t.Fatalf("GET %s cover_size_preset_legacy = %q, want %q", path, got[database.CoverSizePresetLegacyKey], "false")
 		}
 	}
 
@@ -48,14 +51,16 @@ func TestCoverSizePresetSettingsCacheStatsClearAndForceCoverJobHTTP(t *testing.T
 	f.jsonRequest(t, "reader", http.MethodPut, "/admin/api/settings", `{"cover_size_preset":"uhd"}`, http.StatusForbidden)
 	f.jsonRequest(t, "reader", http.MethodPatch, "/api/agent/v1/settings", `{"cover_size_preset":"uhd"}`, http.StatusForbidden)
 
-	// 2. Invalid values return 400 INVALID_SETTING without mutating catalog or epoch.
+	// 2. Invalid values (and read-only cover_size_preset_legacy writes) return 400 INVALID_SETTING without mutating catalog or epoch.
 	rev0 := readCatalogRev()
 	for _, body := range []string{
 		`{"cover_size_preset":""}`,
 		`{"cover_size_preset":"4k"}`,
 		`{"cover_size_preset":"medium"}`,
+		`{"cover_size_preset":"legacy_400"}`,
 		`{"cover_size_preset":800}`,
 		`{"cover_size_preset":true}`,
+		`{"cover_size_preset_legacy":false}`,
 	} {
 		for _, target := range []struct{ method, path string }{
 			{http.MethodPut, "/admin/api/settings"},
@@ -71,16 +76,16 @@ func TestCoverSizePresetSettingsCacheStatsClearAndForceCoverJobHTTP(t *testing.T
 		t.Fatalf("invalid preset bumped catalog %d -> %d", rev0, rev)
 	}
 
-	// 3. Re-saving default "hd" is no-op (+0 catalog, +0 epoch).
+	// 3. Re-saving "hd" on fresh install (epoch == 1) is no-op (+0 catalog, +0 epoch).
 	f.jsonRequest(t, "owner", http.MethodPut, "/admin/api/settings", `{"cover_size_preset":"hd"}`, http.StatusOK)
 	if rev := readCatalogRev(); rev != rev0 {
 		t.Fatalf("no-op PUT hd bumped catalog %d -> %d", rev0, rev)
 	}
-	if ep, _ := f.store.CoverPresetEpoch(ctx); ep != 0 {
-		t.Fatalf("no-op PUT hd bumped epoch to %d", ep)
+	if ep, _ := f.store.CoverPresetEpoch(ctx); ep != 1 {
+		t.Fatalf("no-op PUT hd bumped epoch to %d, want 1", ep)
 	}
 
-	// 4. PUT /admin/api/settings -> uhd bumps catalog +1, epoch 0->1, and immediately updates live ThumbnailService preset.
+	// 4. PUT /admin/api/settings -> uhd bumps catalog +1, epoch 1->2, and immediately updates live ThumbnailService preset.
 	rec := f.jsonRequest(t, "owner", http.MethodPut, "/admin/api/settings", `{"cover_size_preset":"uhd"}`, http.StatusOK)
 	if got := decodeV33[map[string]string](t, rec)[database.CoverSizePresetKey]; got != database.CoverSizePresetUHD {
 		t.Fatalf("PUT cover_size_preset response = %q, want uhd", got)
@@ -88,20 +93,23 @@ func TestCoverSizePresetSettingsCacheStatsClearAndForceCoverJobHTTP(t *testing.T
 	if rev := readCatalogRev(); rev != rev0+1 {
 		t.Fatalf("PUT uhd catalog = %d, want %d", rev, rev0+1)
 	}
-	if ep, _ := f.store.CoverPresetEpoch(ctx); ep != 1 {
-		t.Fatalf("PUT uhd epoch = %d, want 1", ep)
+	if ep, _ := f.store.CoverPresetEpoch(ctx); ep != 2 {
+		t.Fatalf("PUT uhd epoch = %d, want 2", ep)
 	}
 	if spec := f.thumbs.ActiveCoverPreset(); spec.Name != database.CoverSizePresetUHD || spec.MaxEdge != 800 || spec.Quality != 85 {
 		t.Fatalf("live ActiveCoverPreset = %+v, want uhd 800/85", spec)
 	}
 
-	// 5. PATCH /api/agent/v1/settings -> compact bumps catalog +1, epoch 1->2, and updates page thumbnail resampling to 420px!
+	// 5. PATCH /api/agent/v1/settings -> compact bumps catalog +1, epoch 2->3, and updates page thumbnail resampling to 420px!
 	rec = f.jsonRequest(t, "owner", http.MethodPatch, "/api/agent/v1/settings", `{"cover_size_preset":"compact"}`, http.StatusOK)
 	if got := decodeV33[map[string]string](t, rec)[database.CoverSizePresetKey]; got != database.CoverSizePresetCompact {
 		t.Fatalf("PATCH cover_size_preset response = %q, want compact", got)
 	}
 	if rev := readCatalogRev(); rev != rev0+2 {
 		t.Fatalf("PATCH compact catalog = %d, want %d", rev, rev0+2)
+	}
+	if ep, _ := f.store.CoverPresetEpoch(ctx); ep != 3 {
+		t.Fatalf("PATCH compact epoch = %d, want 3", ep)
 	}
 	if spec := f.thumbs.ActiveCoverPreset(); spec.Name != database.CoverSizePresetCompact || spec.MaxEdge != 420 || spec.Quality != 78 {
 		t.Fatalf("live ActiveCoverPreset = %+v, want compact 420/78", spec)
@@ -248,5 +256,58 @@ VALUES('book-fh','ser-fh','lib-force-http','ForceSeries/01.cbz','cid-fh','01.cbz
 			t.Fatalf("force cover job did not succeed: %+v", run)
 		}
 		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+func TestCoverSizePresetLegacyUpgradeTransitionHTTP(t *testing.T) {
+	t.Parallel()
+	f := newAdminV34Fixture(t)
+	ctx := t.Context()
+
+	// Simulate an upgraded legacy DB: books present and cover_size_preset / cover_preset_epoch absent (epoch=0).
+	f.library(t, "lib-legacy", "LegacyLib", true)
+	f.book(t, "lib-legacy", "ser-legacy", "book-legacy", false)
+	f.exec(t, `DELETE FROM settings WHERE key IN (?, ?)`, database.CoverSizePresetKey, database.CoverPresetEpochKey)
+	f.thumbs.ApplyCoverPreset(database.CoverSizePresetHD, 0)
+
+	// 1. Both admin and agent GET settings report cover_size_preset="hd" + cover_size_preset_legacy="true".
+	for _, path := range []string{"/admin/api/settings", "/api/agent/v1/settings"} {
+		rec := f.jsonRequest(t, "owner", http.MethodGet, path, "", http.StatusOK)
+		got := decodeV33[map[string]string](t, rec)
+		if got[database.CoverSizePresetKey] != database.CoverSizePresetHD {
+			t.Fatalf("GET %s cover_size_preset = %q, want hd", path, got[database.CoverSizePresetKey])
+		}
+		if got[database.CoverSizePresetLegacyKey] != "true" {
+			t.Fatalf("GET %s cover_size_preset_legacy = %q, want true", path, got[database.CoverSizePresetLegacyKey])
+		}
+	}
+
+	// 2. Saving "hd" from legacy epoch=0 MUST transition epoch 0->1, bump catalog +1, and clear legacy permanently.
+	rev0, err := f.store.CatalogRevision(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := f.jsonRequest(t, "owner", http.MethodPut, "/admin/api/settings", `{"cover_size_preset":"hd"}`, http.StatusOK)
+	got := decodeV33[map[string]string](t, rec)
+	if got[database.CoverSizePresetKey] != database.CoverSizePresetHD || got[database.CoverSizePresetLegacyKey] != "false" {
+		t.Fatalf("PUT hd from legacy = %+v, want hd + legacy=false", got)
+	}
+	if ep, _ := f.store.CoverPresetEpoch(ctx); ep != 1 {
+		t.Fatalf("epoch after legacy->hd = %d, want 1", ep)
+	}
+	if rev1, _ := f.store.CatalogRevision(ctx); rev1 != rev0+1 {
+		t.Fatalf("catalog after legacy->hd = %d, want %d", rev1, rev0+1)
+	}
+	if f.thumbs.ActiveCoverPresetEpoch() != 1 {
+		t.Fatalf("live thumbs epoch = %d, want 1", f.thumbs.ActiveCoverPresetEpoch())
+	}
+
+	// 3. Re-saving "hd" once epoch >= 1 is a pure no-op (+0 epoch, +0 catalog).
+	f.jsonRequest(t, "owner", http.MethodPut, "/admin/api/settings", `{"cover_size_preset":"hd"}`, http.StatusOK)
+	if ep, _ := f.store.CoverPresetEpoch(ctx); ep != 1 {
+		t.Fatalf("repeat PUT hd bumped epoch to %d", ep)
+	}
+	if rev2, _ := f.store.CatalogRevision(ctx); rev2 != rev0+1 {
+		t.Fatalf("repeat PUT hd bumped catalog to %d", rev2)
 	}
 }

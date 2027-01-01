@@ -555,14 +555,26 @@ func upsertMetadataSource(ctx context.Context, tx *sql.Tx, src MetadataSource) (
 	if err != nil {
 		return MetadataSource{}, err
 	}
+	schemaType := strings.ToLower(strings.TrimSpace(src.SchemaType))
 	titleMode := strings.ToLower(strings.TrimSpace(src.TitleMode))
-	if titleMode == "" {
-		titleMode = "zh_clean"
-	}
-	switch titleMode {
-	case "zh_clean", "jpn_raw", "en_raw":
-	default:
-		return MetadataSource{}, errors.New("titleMode must be 'zh_clean', 'jpn_raw', or 'en_raw'")
+	if schemaType == "mangabaka_v2" {
+		if titleMode == "" {
+			titleMode = "en_official"
+		}
+		switch titleMode {
+		case "en_official", "romaji", "native":
+		default:
+			return MetadataSource{}, errors.New("titleMode for mangabaka_v2 must be 'en_official', 'romaji', or 'native'")
+		}
+	} else {
+		if titleMode == "" {
+			titleMode = "zh_clean"
+		}
+		switch titleMode {
+		case "zh_clean", "jpn_raw", "en_raw":
+		default:
+			return MetadataSource{}, errors.New("titleMode must be 'zh_clean', 'jpn_raw', or 'en_raw'")
+		}
 	}
 	nsfwRule := strings.TrimSpace(src.NSFWRule)
 	if nsfwRule == "" {
