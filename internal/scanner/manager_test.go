@@ -387,12 +387,11 @@ func TestReadLocalScanFSReturnsOnCancelWhileReadIsBlocked(t *testing.T) {
 func TestScannerCoalescesUnionMembersAndRunsRefreshBeforeUnrelatedScan(t *testing.T) {
 	for _, secondStatus := range []string{"success", "failed", "canceled"} {
 		t.Run(secondStatus, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-			defer cancel()
+			setupCtx := t.Context()
 			store, _, _ := scannerTestStore(t, false)
 			first := scannerLocalLibrary(t, store, "first", true)
 			second := scannerLocalLibrary(t, store, "second", true)
-			account, err := store.UpsertWebDAVAccount(ctx, database.WebDAVAccountSecret{
+			account, err := store.UpsertWebDAVAccount(setupCtx, database.WebDAVAccountSecret{
 				WebDAVAccount: database.WebDAVAccount{Name: "Example DAV", BaseURL: "unsupported://example.invalid"},
 			}, false)
 			if err != nil {
@@ -400,17 +399,19 @@ func TestScannerCoalescesUnionMembersAndRunsRefreshBeforeUnrelatedScan(t *testin
 			}
 			dav := database.Library{ID: "dav", Name: "Fixture library", ProviderType: database.ProviderWebDAV,
 				RootCID: "dav", RootPath: "/comics", WebDAVAccountID: account.ID, Enabled: true}
-			if err := store.UpsertLibrary(ctx, dav); err != nil {
+			if err := store.UpsertLibrary(setupCtx, dav); err != nil {
 				t.Fatal(err)
 			}
 			unrelated := dav
 			if secondStatus == "failed" {
 				unrelated, second = second, dav
 			}
-			union, _, err := store.CreateUnionLibrary(ctx, "Union", true, []string{first.ID, second.ID})
+			union, _, err := store.CreateUnionLibrary(setupCtx, "Union", true, []string{first.ID, second.ID})
 			if err != nil {
 				t.Fatal(err)
 			}
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
 			manager := New(store, nil, nil)
 			defer manager.Close()
 			// Hold the first scan until the full batch (and any queued cancellation) is installed.

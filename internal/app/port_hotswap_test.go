@@ -90,19 +90,13 @@ func doBasicJSON(t *testing.T, method, url string, body any) (int, []byte) {
 func TestPortHotSwapSuccessSSEAndPersistence(t *testing.T) {
 	disableDockerDetectForTest(t, false)
 	dataDir := t.TempDir()
-	portA := pickFreePort(t)
-	portB := pickFreePort(t)
-	for portB == portA {
-		portB = pickFreePort(t)
-	}
 
 	var callbackPort atomic.Int64
-	a, errCh := startHotSwapApp(t, dataDir, portA, "", "", func(p int) {
+	a, errCh := startHotSwapApp(t, dataDir, 0, "", "", func(p int) {
 		callbackPort.Store(int64(p))
 	})
-
+	portA := a.Port()
 	baseA := fmt.Sprintf("http://127.0.0.1:%d", portA)
-	baseB := fmt.Sprintf("http://127.0.0.1:%d", portB)
 
 	// 1. Verify initial /admin/api/status and /admin/api/settings metadata.
 	stCode, stRaw := doBasicJSON(t, http.MethodGet, baseA+"/admin/api/status", nil)
@@ -154,6 +148,11 @@ func TestPortHotSwapSuccessSSEAndPersistence(t *testing.T) {
 	}()
 
 	// 3. Hot-swap from portA -> portB via POST /admin/api/system/port.
+	portB := pickFreePort(t)
+	for portB == portA {
+		portB = pickFreePort(t)
+	}
+	baseB := fmt.Sprintf("http://127.0.0.1:%d", portB)
 	swapCode, swapRaw := doBasicJSON(t, http.MethodPost, baseA+"/admin/api/system/port", map[string]int{"port": portB})
 	if swapCode != http.StatusOK {
 		t.Fatalf("port hot-swap status=%d body=%s", swapCode, swapRaw)
@@ -325,8 +324,8 @@ func TestPortHotSwapSuccessSSEAndPersistence(t *testing.T) {
 
 func TestPortHotSwapPortInUseAndInvalidPort(t *testing.T) {
 	disableDockerDetectForTest(t, false)
-	portA := pickFreePort(t)
-	a, _ := startHotSwapApp(t, t.TempDir(), portA, "", "", nil)
+	a, _ := startHotSwapApp(t, t.TempDir(), 0, "", "", nil)
+	portA := a.Port()
 	baseA := fmt.Sprintf("http://127.0.0.1:%d", portA)
 
 	// Hold an occupied TCP socket on busyPort.
@@ -376,9 +375,12 @@ func TestPortHotSwapManagedLocking(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			disableDockerDetectForTest(t, tc.inDocker)
-			portA := pickFreePort(t)
+			a, _ := startHotSwapApp(t, t.TempDir(), 0, tc.managedByOpt, tc.loopbackToken, nil)
+			portA := a.Port()
 			portB := pickFreePort(t)
-			a, _ := startHotSwapApp(t, t.TempDir(), portA, tc.managedByOpt, tc.loopbackToken, nil)
+			for portB == portA {
+				portB = pickFreePort(t)
+			}
 			baseA := fmt.Sprintf("http://127.0.0.1:%d", portA)
 
 			doReq := func(method, path string, body any) (int, []byte) {
@@ -428,15 +430,9 @@ func TestPortHotSwapManagedLocking(t *testing.T) {
 func TestPortHotSwapConcurrentWithShutdownNoListenerLeak(t *testing.T) {
 	disableDockerDetectForTest(t, false)
 	for iter := range 5 {
-		portA := pickFreePort(t)
-		portB := pickFreePort(t)
-		for portB == portA {
-			portB = pickFreePort(t)
-		}
-
 		a, err := New(context.Background(), Options{
 			Host:           "127.0.0.1",
-			Port:           portA,
+			Port:           0,
 			DataDir:        t.TempDir(),
 			Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
 			StartupStagger: &StartupStagger{},
@@ -448,6 +444,11 @@ func TestPortHotSwapConcurrentWithShutdownNoListenerLeak(t *testing.T) {
 		if _, err := a.Start(); err != nil {
 			_ = a.Close()
 			t.Fatalf("iter %d app.Start: %v", iter, err)
+		}
+		portA := a.Port()
+		portB := pickFreePort(t)
+		for portB == portA {
+			portB = pickFreePort(t)
 		}
 
 		startGate := make(chan struct{})
@@ -484,10 +485,9 @@ func TestPortHotSwapConcurrentWithShutdownNoListenerLeak(t *testing.T) {
 
 func TestShutdownDrainsInFlightRequestGracefully(t *testing.T) {
 	disableDockerDetectForTest(t, false)
-	port := pickFreePort(t)
 	a, err := New(context.Background(), Options{
 		Host:                 "127.0.0.1",
-		Port:                 port,
+		Port:                 0,
 		DataDir:              t.TempDir(),
 		Logger:               slog.New(slog.NewTextHandler(io.Discard, nil)),
 		InitialAdminUsername: "admin",
@@ -528,7 +528,7 @@ func TestShutdownDrainsInFlightRequestGracefully(t *testing.T) {
 	if _, err := a.Start(); err != nil {
 		t.Fatalf("app.Start: %v", err)
 	}
-	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", a.Port())
 
 	// Open an active SSE stream to verify CloseSSE() still disconnects it without blocking Shutdown.
 	sseReq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/sse/v1/events", nil)
