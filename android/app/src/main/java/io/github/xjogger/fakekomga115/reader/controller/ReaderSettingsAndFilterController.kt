@@ -22,10 +22,13 @@ import io.github.xjogger.fakekomga115.reader.model.ReaderMangaFilter
 import io.github.xjogger.fakekomga115.reader.model.ReadingMode
 import io.github.xjogger.fakekomga115.reader.model.SeriesReadingDirection
 import io.github.xjogger.fakekomga115.reader.model.SharedPreferencesSeriesOverrideStore
+import io.github.xjogger.fakekomga115.reader.model.SpreadCombineMode
 import io.github.xjogger.fakekomga115.reader.model.TapLayout
 import io.github.xjogger.fakekomga115.reader.model.migrateLegacyDownsampleFilter
 import io.github.xjogger.fakekomga115.reader.model.readEinkOffloadConfigPref
 import io.github.xjogger.fakekomga115.reader.model.writeEinkOffloadConfigPref
+import io.github.xjogger.fakekomga115.reader.ui.EinkReaderQuickSheetActions
+import io.github.xjogger.fakekomga115.reader.ui.EinkReaderQuickSheetHostState
 import io.github.xjogger.fakekomga115.reader.viewer.DownsampleFilter
 import io.github.xjogger.fakekomga115.resolveEffectiveMangaFilter
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs
@@ -105,6 +108,9 @@ internal class ReaderSettingsAndFilterController(
     var einkProbeBusy by mutableStateOf(false)
         private set
     private var einkProbeJob: Job? = null
+    val einkQuickSheetHost = EinkReaderQuickSheetHostState()
+    val isEinkQuickSheetOpen: Boolean
+        get() = einkQuickSheetHost.activeSheet != null
 
     val isOffloadCapabilitiesPending: Boolean
         get() = host.isEinkMode &&
@@ -120,6 +126,7 @@ internal class ReaderSettingsAndFilterController(
         colorPreview = null
         mangaFilterPreview = null
         compareOriginal = false
+        einkQuickSheetHost.dismiss()
     }
 
     suspend fun fetchRawSettings(): JSONObject? = try {
@@ -451,7 +458,83 @@ internal class ReaderSettingsAndFilterController(
         }
     }
 
+    fun buildEinkQuickSheetActions(
+        doublePages: Boolean,
+        onFullRefresh: () -> Unit,
+        onOpenMode: () -> Unit,
+        onOpenOrientation: () -> Unit,
+        onOpenColorSettings: () -> Unit,
+        onOpenFullSettings: () -> Unit,
+    ): EinkReaderQuickSheetActions {
+        val snapshot = config
+        val webtoon = host.effectiveMode.isWebtoonType
+        val crop = if (webtoon) snapshot?.cropBordersWebtoon == true else snapshot?.cropBordersPager == true
+        val refreshInterval = if (snapshot?.flashOnPageChange == true) {
+            snapshot.flashEveryPages.coerceIn(1, 10)
+        } else {
+            0
+        }
+        return EinkReaderQuickSheetActions(
+            currentMode = host.effectiveMode,
+            currentDoublePages = doublePages,
+            currentOrientation = snapshot?.orientation,
+            cropBorders = crop,
+            invertedColors = snapshot?.invertedColors == true,
+            einkOffloadConfig = snapshot?.einkOffload,
+            refreshIntervalPages = refreshInterval,
+            onSelectReadingMode = { mode, enableDoublePages ->
+                if (!host.isClosing && host.api.session.current()) {
+                    val changes = linkedMapOf<String, Any>("mode" to mode)
+                    if (!mode.isWebtoonType) {
+                        changes["spreadCombine"] = if (enableDoublePages) SpreadCombineMode.ALWAYS else SpreadCombineMode.NONE
+                    }
+                    val useSeries = perSeries || settings?.hasOverride("mode") == true ||
+                        (!mode.isWebtoonType && settings?.hasOverride("spreadCombine") == true)
+                    settings?.updateMany(changes, useSeries, ::settingsSyncError)
+                    refreshSettings()
+                }
+            },
+            onSelectOrientation = { orientation ->
+                changeSetting("orientation", orientation, perSeries || settings?.hasOverride("orientation") == true)
+            },
+            onToggleCrop = ::toggleCrop,
+            onToggleInvert = {
+                val enabled = !(config?.invertedColors == true)
+                changeSetting("invertedColors", enabled, perSeries || settings?.hasOverride("invertedColors") == true)
+            },
+            onSelectContrastPreset = { preset ->
+                val base = config?.einkOffload ?: EinkOffloadConfig.DEFAULT
+                val next = if (preset != null) {
+                    base.clearAdvancedOverrides().copy(enabled = true, preset = preset)
+                } else {
+                    base.copy(enabled = false)
+                }
+                updateEinkOffload(next, perSeries)
+            },
+            onFullRefresh = onFullRefresh,
+            onRefreshIntervalChange = { pages ->
+                if (!host.isClosing && host.api.session.current()) {
+                    val useSeries = perSeries || settings?.hasOverride("flashOnPageChange") == true ||
+                        settings?.hasOverride("flashEveryPages") == true
+                    val changes: Map<String, Any> = if (pages <= 0) {
+                        mapOf("flashOnPageChange" to false)
+                    } else {
+                        mapOf("flashOnPageChange" to true, "flashEveryPages" to pages.coerceIn(1, 10))
+                    }
+                    settings?.updateMany(changes, useSeries, ::settingsSyncError)
+                    refreshSettings()
+                }
+            },
+            onDarkModeChange = { host.onApplyAppearance() },
+            onOpenModeFallback = onOpenMode,
+            onOpenOrientationFallback = onOpenOrientation,
+            onOpenColorSettings = onOpenColorSettings,
+            onOpenFullSettings = onOpenFullSettings,
+        )
+    }
+
     fun cancelJobs() {
+        einkQuickSheetHost.dismiss()
         offloadCapabilitiesJob?.cancel()
         offloadCapabilitiesJob = null
         einkProbeJob?.cancel()

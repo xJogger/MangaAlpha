@@ -37,9 +37,13 @@ import io.github.xjogger.fakekomga115.reader.bubble.BubblePopupPlacementResult
 import io.github.xjogger.fakekomga115.reader.bubble.BubblePopupScaleResult
 import io.github.xjogger.fakekomga115.reader.bubble.BubblePopupState
 import io.github.xjogger.fakekomga115.reader.bubble.BubbleSessionController
+import io.github.xjogger.fakekomga115.eink.EinkShelfPrefs
 import io.github.xjogger.fakekomga115.reader.controller.ReaderMagnifierHost
 import io.github.xjogger.fakekomga115.reader.controller.ReaderMagnifierSessionController
 import io.github.xjogger.fakekomga115.reader.controller.ReaderProgressConflictController
+import io.github.xjogger.fakekomga115.reader.controller.ReaderSettingsAndFilterController
+import io.github.xjogger.fakekomga115.reader.ui.EinkReaderQuickSheetActions
+import io.github.xjogger.fakekomga115.reader.ui.EinkReaderQuickSheetKind
 import io.github.xjogger.fakekomga115.reader.data.LocalProgressSnapshot
 import io.github.xjogger.fakekomga115.reader.data.PageHalf
 import io.github.xjogger.fakekomga115.reader.data.PageSize
@@ -973,6 +977,59 @@ class NativeReaderLifecycleTest {
             assertEquals(RemoteProgressConflictState.Idle, conflictController.state)
             assertEquals("Failed remote probe must never retry in a loop", 1, readProgressProbeCalls.get())
         }
+    }
+
+    @Suppress("DEPRECATION")
+    @Test
+    fun einkQuickSheetBlocksVolumeKeyPageTurnsAndDarkModeRefreshesHostAppearance() {
+        val app = RuntimeEnvironment.getApplication()
+        app.getSharedPreferences(EinkShelfPrefs.PREFS_NAME, Context.MODE_PRIVATE).edit().clear().commit()
+        val intent = launchIntent("b1").putExtra("einkMode", true)
+        Robolectric.buildActivity(NativeReaderActivity::class.java, intent).use { controller ->
+            val activity = controller.setup().get()
+            waitUntil { viewerSpecOf(activity) != null }
+            val settingsController = fieldOf<ReaderSettingsAndFilterController>(activity, "settingsController")
+            val viewer = checkNotNull(fieldOf<ReaderViewer?>(activity, "viewer"))
+            assertEquals(1, viewer.position?.page)
+
+            // Opening an e-ink quick sheet blocks physical volume & page keys from turning pages underneath.
+            settingsController.einkQuickSheetHost.open(
+                EinkReaderQuickSheetKind.FULL_REFRESH,
+                EinkReaderQuickSheetActions(),
+            )
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(settingsController.isEinkQuickSheetOpen)
+            activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_VOLUME_DOWN))
+            activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_VOLUME_DOWN))
+            activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_PAGE_DOWN))
+            activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_PAGE_DOWN))
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals("Hardware keys must not turn page while quick sheet is open", 1, viewer.position?.page)
+
+            // Switching dark mode through quick sheet callback immediately refreshes host window chrome.
+            assertEquals(Color.WHITE, activity.window.statusBarColor)
+            EinkShelfPrefs.setDarkMode(app, true)
+            settingsController.buildEinkQuickSheetActions(
+                doublePages = false,
+                onFullRefresh = {},
+                onOpenMode = {},
+                onOpenOrientation = {},
+                onOpenColorSettings = {},
+                onOpenFullSettings = {},
+            ).onDarkModeChange!!.invoke(true)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(Color.BLACK, activity.window.statusBarColor)
+
+            // Dismissing the quick sheet restores normal hardware key page turns.
+            settingsController.einkQuickSheetHost.dismiss()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(settingsController.isEinkQuickSheetOpen)
+            activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_PAGE_DOWN))
+            activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_PAGE_DOWN))
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals("Hardware key must turn page once quick sheet is dismissed", 2, viewer.position?.page)
+        }
+        app.getSharedPreferences(EinkShelfPrefs.PREFS_NAME, Context.MODE_PRIVATE).edit().clear().commit()
     }
 
     private fun launchIntent(bookId: String): Intent {

@@ -235,6 +235,7 @@ internal fun ReaderTheme(
     einkDarkMode: Boolean? = null,
     einkHighContrastMono: Boolean? = null,
     einkBottomBarStyle: EinkBottomBarStyle? = null,
+    quickSheetHost: EinkReaderQuickSheetHostState? = null,
     content: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
@@ -298,7 +299,7 @@ internal fun ReaderTheme(
         else -> ReaderMihonLightColors
     }
     val tokens = resolveEinkPaletteTokens(darkMode = resolvedEinkDark, highContrastMono = resolvedHighContrast)
-    val quickSheetHost = remember(einkMode) { if (einkMode) EinkReaderQuickSheetHostState() else null }
+    val resolvedQuickSheetHost = if (einkMode) quickSheetHost ?: remember { EinkReaderQuickSheetHostState() } else null
     CompositionLocalProvider(
         LocalReaderEinkMode provides einkMode,
         LocalReaderEinkDarkMode provides resolvedEinkDark,
@@ -310,19 +311,14 @@ internal fun ReaderTheme(
                     LocalEinkHighContrastMono provides resolvedHighContrast,
                     LocalEinkPaletteTokens provides tokens,
                     LocalEinkBottomBarStyle provides resolvedBarStyle,
-                    LocalEinkReaderQuickSheetHost provides quickSheetHost,
+                    LocalEinkReaderQuickSheetHost provides resolvedQuickSheetHost,
                     LocalIndication provides if (resolvedEinkDark) EinkDarkControlIndication else EinkControlIndication,
                     LocalRippleConfiguration provides null,
                     LocalOverscrollConfiguration provides null,
                 ) {
                     content()
-                    val activeSheet = quickSheetHost?.activeSheet
-                    if (activeSheet != null) {
-                        EinkReaderQuickSheetOverlay(
-                            kind = activeSheet,
-                            actions = quickSheetHost.activeActions,
-                            onDismiss = quickSheetHost::dismiss,
-                        )
+                    if (resolvedQuickSheetHost != null) {
+                        EinkReaderQuickSheetHostOverlay(resolvedQuickSheetHost)
                     }
                 }
             } else {
@@ -330,6 +326,16 @@ internal fun ReaderTheme(
             }
         }
     }
+}
+
+@Composable
+private fun EinkReaderQuickSheetHostOverlay(host: EinkReaderQuickSheetHostState) {
+    val activeSheet = host.activeSheet ?: return
+    EinkReaderQuickSheetOverlay(
+        kind = activeSheet,
+        actions = host.activeActions,
+        onDismiss = host::dismiss,
+    )
 }
 
 @Composable

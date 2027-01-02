@@ -55,6 +55,7 @@ import androidx.compose.material3.TooltipDefaults
 import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -407,6 +408,9 @@ private fun EinkReaderBottomBar(
             onOpenFullSettings = quickSheetActions?.onOpenFullSettings ?: onSettings,
         )
     }
+    SideEffect {
+        quickSheetHost?.updateActions(resolvedActions)
+    }
     val cropStateDesc = if (cropBorders) ctr("已开启") else ctr("已关闭")
 
     Surface(
@@ -477,8 +481,8 @@ private fun EinkReaderBottomBar(
                         barStyle = barStyle,
                         active = false,
                         onClick = {
-                            runCatching { EinkRefreshHelper.process.refresh(view) }
-                            resolvedActions.onFullRefresh?.invoke()
+                            val cb = resolvedActions.onFullRefresh
+                            if (cb != null) cb() else runCatching { EinkRefreshHelper.process.refresh(view) }
                         },
                         onLongClick = { quickSheetHost?.open(EinkReaderQuickSheetKind.FULL_REFRESH, resolvedActions) },
                         modifier = Modifier.weight(1f).testTag("eink_reader_key_refresh"),

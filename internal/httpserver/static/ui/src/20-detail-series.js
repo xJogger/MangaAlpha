@@ -871,7 +871,7 @@
           ? `<a href="${esc(actionTargetDownloadUrl)}" download class="btn btn-primary" id="btn-series-download-epub">${esc(_t('下载 EPUB'))}</a>`
           : `<a href="/reader/series/${encodeURIComponent(seriesID)}/book/${encodeURIComponent(actionTarget.book.id)}?page=${actionTarget.page}" class="btn btn-primary btn-cta-read" title="${esc(actionTarget.fullLabel)}"><span class="btn-part-fixed">▶\u00a0${esc(actionTarget.prefix)}</span>${actionTarget.middle ? `<span class="btn-part-ellipsis">${esc(actionTarget.middle)}</span>` : ''}${actionTarget.suffix ? `<span class="btn-part-fixed">${esc(actionTarget.suffix)}</span>` : ''}</a>`)
         : '';
-      const seriesPrimaryActionHTML = (_vc('virtualPrimaryActionHTML') || ((_a, _s, _id, fb) => fb))(actionTarget, startTarget, seriesID, rawPrimaryActionHTML);
+      const seriesPrimaryActionHTML = (_vc('virtualPrimaryActionHTML') || ((_a, _s, _id, fb) => fb))(actionTarget, startTarget, seriesID, rawPrimaryActionHTML, books, readBooksCount);
       return `
         ${seriesPrimaryActionHTML}
         <button type="button" class="btn" id="btn-series-collections">${esc(_t('+ 收藏夹'))}</button>

@@ -69,6 +69,14 @@ internal data class EinkShelfPrefs(
         pinnedUsername = pinnedUsername.trim(),
     )
 
+    fun affectsShelfLayoutComparedTo(other: EinkShelfPrefs): Boolean =
+        gridDensity != other.gridDensity ||
+            textScale != other.textScale ||
+            bottomBarStyle != other.bottomBarStyle
+
+    fun syncFromDiskPreservingIdentity(disk: EinkShelfPrefs): EinkShelfPrefs =
+        disk.copy(pinnedUserId = pinnedUserId, pinnedUsername = pinnedUsername).sanitized()
+
     companion object {
         const val PREFS_NAME = EINK_SHELF_PREFS_NAME
         const val DEFAULT_AUTO_FULL_REFRESH_PAGES = 5

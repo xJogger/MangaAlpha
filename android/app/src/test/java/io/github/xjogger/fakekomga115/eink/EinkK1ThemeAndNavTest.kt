@@ -1,13 +1,16 @@
 package io.github.xjogger.fakekomga115.eink
 
+import android.app.Activity
 import android.content.ComponentName
 import android.content.Context
+import android.graphics.Color as AndroidColor
 import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -17,6 +20,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.longClick
@@ -27,13 +31,34 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
+import io.github.xjogger.fakekomga115.EinkBookshelfActivity
 import io.github.xjogger.fakekomga115.i18n.AppStrings
+import io.github.xjogger.fakekomga115.reader.controller.ReaderSettingsAndFilterController
+import io.github.xjogger.fakekomga115.reader.controller.ReaderSettingsHost
+import io.github.xjogger.fakekomga115.reader.data.ReaderApi
+import io.github.xjogger.fakekomga115.reader.data.ReaderBook
+import io.github.xjogger.fakekomga115.reader.data.ReaderSeries
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadConfig
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadPreset
+import io.github.xjogger.fakekomga115.reader.model.ReaderConfigSnapshot
 import io.github.xjogger.fakekomga115.reader.model.ReaderOrientation
 import io.github.xjogger.fakekomga115.reader.model.ReadingMode
+import io.github.xjogger.fakekomga115.reader.model.SeriesReadingDirection
+import io.github.xjogger.fakekomga115.reader.model.SpreadCombineMode
 import io.github.xjogger.fakekomga115.reader.ui.EinkReaderQuickSheetActions
 import io.github.xjogger.fakekomga115.reader.ui.ReaderBottomBar
 import io.github.xjogger.fakekomga115.reader.ui.ReaderTheme
+import io.github.xjogger.fakekomga115.shell.LocalTestHttpServer
+import io.github.xjogger.fakekomga115.shell.PlatformCookieStore
+import io.github.xjogger.fakekomga115.shell.ReaderPreferences
+import io.github.xjogger.fakekomga115.shell.ServerHttp
+import io.github.xjogger.fakekomga115.shell.ServerOrigin
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -43,6 +68,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.ExternalResource
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows
@@ -341,7 +367,11 @@ class EinkK1ThemeAndNavTest {
         compose.waitForIdle()
         assertEquals(1, fullRefreshClicks)
         assertEquals(3, intervalUpdated)
-        assertEquals(3, EinkShelfPrefs.getAutoFullRefreshEveryPages(app))
+        assertEquals(
+            "Reader full-refresh quick sheet must never mutate bookshelf autoFullRefreshEveryPages",
+            EinkShelfPrefs.DEFAULT_AUTO_FULL_REFRESH_PAGES,
+            EinkShelfPrefs.getAutoFullRefreshEveryPages(app),
+        )
         compose.onAllNodesWithText("关闭")[0].performClick()
         compose.waitForIdle()
 
@@ -381,6 +411,272 @@ class EinkK1ThemeAndNavTest {
         // Standard color reader never renders e-ink K1 bar tag or e-ink short text labels.
         compose.onAllNodesWithText("模式").assertCountEquals(0)
         compose.onAllNodesWithText("全刷").assertCountEquals(0)
+    }
+
+    @Test
+    fun einkReaderQuickSheetReflectsLiveActionStateUpdatesWhileOpen() {
+        var cropState by mutableStateOf(false)
+        var invertState by mutableStateOf(false)
+        var offloadState by mutableStateOf(EinkOffloadConfig.DEFAULT.copy(enabled = false))
+        var intervalState by mutableIntStateOf(0)
+
+        compose.setContent {
+            ReaderTheme(einkMode = true) {
+                Box(Modifier.fillMaxSize()) {
+                    Box(Modifier.align(Alignment.BottomCenter)) {
+                        ReaderBottomBar(
+                            cropBorders = cropState,
+                            onMode = {},
+                            onOrientation = {},
+                            onCrop = { cropState = !cropState },
+                            onSettings = {},
+                            quickSheetActions = EinkReaderQuickSheetActions(
+                                cropBorders = cropState,
+                                invertedColors = invertState,
+                                einkOffloadConfig = offloadState,
+                                refreshIntervalPages = intervalState,
+                                onToggleCrop = { cropState = !cropState },
+                                onToggleInvert = { invertState = !invertState },
+                                onSelectContrastPreset = { preset ->
+                                    offloadState = if (preset != null) {
+                                        offloadState.clearAdvancedOverrides().copy(enabled = true, preset = preset)
+                                    } else {
+                                        offloadState.copy(enabled = false)
+                                    }
+                                },
+                                onRefreshIntervalChange = { intervalState = it },
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        compose.waitForIdle()
+
+        // Open Contrast & Levels sheet and toggle controls while sheet remains open: selection updates live.
+        compose.onNodeWithTag("eink_reader_key_crop").performTouchInput { longClick() }
+        compose.waitForIdle()
+        compose.onNodeWithText("自动裁切白边").assertIsNotSelected().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("自动裁切白边").assertIsSelected()
+        compose.onNodeWithText("反色显示").assertIsNotSelected().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("反色显示").assertIsSelected()
+        compose.onNodeWithText("高对比锐化").assertIsNotSelected().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("高对比锐化").assertIsSelected()
+        compose.onNodeWithText("关闭").performClick()
+        compose.waitForIdle()
+
+        // Open Full Refresh sheet and verify live interval selection without mutating bookshelf prefs.
+        compose.onNodeWithTag("eink_reader_key_refresh").performTouchInput { longClick() }
+        compose.waitForIdle()
+        compose.onNodeWithText("每 3 页").assertIsNotSelected().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("每 3 页").assertIsSelected()
+        assertEquals(EinkShelfPrefs.DEFAULT_AUTO_FULL_REFRESH_PAGES, EinkShelfPrefs.getAutoFullRefreshEveryPages(app))
+    }
+
+    @Test
+    fun buildEinkQuickSheetActionsWiresNativeReaderSettingsAndHostAppearance() {
+        ServerHttp.init(app)
+        PlatformCookieStore.clearAll()
+        val server = LocalTestHttpServer {
+            LocalTestHttpServer.Response(200, "OK")
+                .setHeader("Content-Type", "application/json")
+                .body("{}")
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        try {
+            val origin = ServerOrigin.parse(server.url())
+            PlatformCookieStore.setCookie(origin.url, "fk115_session=k1-test; Path=/")
+            val session = ReaderPreferences.Session(origin, false)
+            val api = ReaderApi(session)
+            api.seedIdentity("u-k1", admin = false, rolesKnown = true)
+            val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+            var applyAppearanceCalls = 0
+            var renderViewerCalls = 0
+            var flashChangedCalls = 0
+            var colorSettingsOpened = 0
+            var fullRefreshCalls = 0
+            lateinit var controller: ReaderSettingsAndFilterController
+
+            val host = object : ReaderSettingsHost {
+                override val activity: Activity get() = activity
+                override val readerScope: CoroutineScope get() = scope
+                override val api: ReaderApi get() = api
+                override val seriesId: String get() = "s-k1"
+                override val isEinkMode: Boolean get() = true
+                override val isClosing: Boolean get() = false
+                override val isDestroyed: Boolean get() = false
+                override val isResumed: Boolean get() = true
+                override val isReady: Boolean get() = true
+                override val isStatusVisible: Boolean get() = false
+                override val book: ReaderBook? get() = null
+                override val page: Int get() = 1
+                override val selectedPage: Int? get() = 1
+                override val hasPrefetchJob: Boolean get() = false
+                override val effectiveMode: ReadingMode
+                    get() = controller.config?.mode?.takeIf { it != ReadingMode.DEFAULT } ?: ReadingMode.LEFT_TO_RIGHT
+                override val readingDirection: SeriesReadingDirection get() = SeriesReadingDirection()
+                override val bookReadingDirectionHint: ReadingMode? get() = null
+                override fun onSeriesTitleLoaded(title: String) = Unit
+                override fun onReadingDirectionLoaded(direction: SeriesReadingDirection) = Unit
+                override fun onBackgroundSettingChanged() = Unit
+                override fun onShowGuideChanged(visible: Boolean) = Unit
+                override fun onFlashSettingChanged() { flashChangedCalls++ }
+                override fun onCancelInspecting() = Unit
+                override fun onConfigRefreshedForMagnifier(updated: ReaderConfigSnapshot) = Unit
+                override fun onApplyBrightness() = Unit
+                override fun onApplyAppearance() { applyAppearanceCalls++ }
+                override fun onRenderViewer() { renderViewerCalls++ }
+                override fun onSyncFreeLoupeHost() = Unit
+                override fun onInspectWebtoon() = Unit
+                override fun onPrefetchNext() = Unit
+                override fun toast(message: String) = Unit
+            }
+
+            controller = ReaderSettingsAndFilterController(host)
+            runBlocking {
+                controller.applyConfiguration(
+                    ReaderSeries(JSONObject("""{"id":"s-k1","name":"K1"}"""), explicitDirectionSupported = false),
+                    JSONObject(),
+                )
+            }
+            fun buildActions(doublePages: Boolean = false) = controller.buildEinkQuickSheetActions(
+                doublePages = doublePages,
+                onFullRefresh = { fullRefreshCalls++ },
+                onOpenMode = {},
+                onOpenOrientation = {},
+                onOpenColorSettings = { colorSettingsOpened++ },
+                onOpenFullSettings = {},
+            )
+
+            // 1. Reading mode + spreadCombine
+            val beforeRender = renderViewerCalls
+            buildActions().onSelectReadingMode!!.invoke(ReadingMode.RIGHT_TO_LEFT, true)
+            assertEquals(ReadingMode.RIGHT_TO_LEFT, controller.config?.mode)
+            assertEquals(SpreadCombineMode.ALWAYS, controller.config?.spreadCombine)
+            assertTrue(renderViewerCalls > beforeRender)
+            buildActions(doublePages = true).onSelectReadingMode!!.invoke(ReadingMode.LEFT_TO_RIGHT, false)
+            assertEquals(ReadingMode.LEFT_TO_RIGHT, controller.config?.mode)
+            assertEquals(SpreadCombineMode.NONE, controller.config?.spreadCombine)
+
+            // 2. Orientation
+            buildActions().onSelectOrientation!!.invoke(ReaderOrientation.LOCKED_LANDSCAPE)
+            assertEquals(ReaderOrientation.LOCKED_LANDSCAPE, controller.config?.orientation)
+            assertEquals(ReaderOrientation.LOCKED_LANDSCAPE, buildActions().currentOrientation)
+
+            // 3. Crop & Invert (triggers appearance & redraw)
+            val initialCrop = controller.config?.cropBordersPager == true
+            assertEquals(initialCrop, buildActions().cropBorders)
+            val beforeInvertApply = applyAppearanceCalls
+            buildActions().onToggleCrop!!.invoke()
+            assertEquals(!initialCrop, controller.config?.cropBordersPager)
+            assertEquals(!initialCrop, buildActions().cropBorders)
+            buildActions().onToggleInvert!!.invoke()
+            assertTrue(controller.config?.invertedColors == true)
+            assertTrue(applyAppearanceCalls > beforeInvertApply)
+            assertTrue(buildActions().invertedColors)
+
+            // 4. Offload preset updates NativeReaderSettings & redraws immediately
+            val beforeOffloadRender = renderViewerCalls
+            buildActions().onSelectContrastPreset!!.invoke(EinkOffloadPreset.CRISP_BW)
+            assertTrue(controller.config?.einkOffload?.enabled == true)
+            assertEquals(EinkOffloadPreset.CRISP_BW, controller.config?.einkOffload?.preset)
+            assertTrue(renderViewerCalls > beforeOffloadRender)
+            buildActions().onSelectContrastPreset!!.invoke(null)
+            assertFalse(controller.config?.einkOffload?.enabled == true)
+
+            // 5. Reader flashOnPageChange / flashEveryPages (zero pollution of bookshelf prefs)
+            val beforeFlash = flashChangedCalls
+            buildActions().onRefreshIntervalChange!!.invoke(3)
+            assertTrue(controller.config?.flashOnPageChange == true)
+            assertEquals(3, controller.config?.flashEveryPages)
+            assertEquals(3, buildActions().refreshIntervalPages)
+            assertTrue(flashChangedCalls > beforeFlash)
+            assertEquals(EinkShelfPrefs.DEFAULT_AUTO_FULL_REFRESH_PAGES, EinkShelfPrefs.getAutoFullRefreshEveryPages(app))
+            buildActions().onRefreshIntervalChange!!.invoke(0)
+            assertFalse(controller.config?.flashOnPageChange == true)
+            assertEquals(0, buildActions().refreshIntervalPages)
+
+            // 6. Dark mode -> host.onApplyAppearance, plus full refresh & color settings tab
+            val beforeDarkApply = applyAppearanceCalls
+            buildActions().onDarkModeChange!!.invoke(true)
+            assertEquals(beforeDarkApply + 1, applyAppearanceCalls)
+            buildActions().onFullRefresh!!.invoke()
+            assertEquals(1, fullRefreshCalls)
+            buildActions().onOpenColorSettings!!.invoke()
+            assertEquals(1, colorSettingsOpened)
+        } finally {
+            scope.cancel()
+            server.close()
+            PlatformCookieStore.clearAll()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    @Test
+    fun einkBookshelfOnResumeSyncsDiskPrefsRefreshesSystemBarsAndLayoutEpoch() {
+        app.getSharedPreferences("fk115_mobile", Context.MODE_PRIVATE).edit().clear().commit()
+        val base = EinkShelfPrefs(
+            darkMode = false,
+            highContrastMono = false,
+            bottomBarStyle = EinkBottomBarStyle.ICON_TEXT,
+            pinnedUserId = "u-keep",
+            pinnedUsername = "reader",
+        )
+        val synced = base.syncFromDiskPreservingIdentity(
+            EinkShelfPrefs(
+                darkMode = true,
+                highContrastMono = true,
+                bottomBarStyle = EinkBottomBarStyle.ICON_ONLY,
+                pinnedUserId = "",
+                pinnedUsername = "",
+            ),
+        )
+        assertTrue(synced.darkMode)
+        assertTrue(synced.highContrastMono)
+        assertEquals(EinkBottomBarStyle.ICON_ONLY, synced.bottomBarStyle)
+        assertEquals("u-keep", synced.pinnedUserId)
+        assertTrue(base.affectsShelfLayoutComparedTo(synced))
+
+        Robolectric.buildActivity(EinkBookshelfActivity::class.java).use { controller ->
+            val activity = controller.setup().get()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            val getShelfPrefs = EinkBookshelfActivity::class.java.getDeclaredMethod("getShelfPrefs").apply { isAccessible = true }
+            val getLayoutEpoch = EinkBookshelfActivity::class.java.getDeclaredMethod("getLayoutEpoch").apply { isAccessible = true }
+            val initialEpoch = getLayoutEpoch.invoke(activity) as Int
+            val initialPrefs = getShelfPrefs.invoke(activity) as EinkShelfPrefs
+            assertFalse(initialPrefs.darkMode)
+            assertFalse(initialPrefs.highContrastMono)
+            assertEquals(EinkBottomBarStyle.ICON_TEXT, initialPrefs.bottomBarStyle)
+
+            // Simulate reader quick-tools mutating EinkShelfPrefs on disk while bookshelf is paused.
+            controller.pause()
+            EinkShelfPrefs.setDarkMode(app, true)
+            EinkShelfPrefs.setHighContrastMono(app, true)
+            EinkShelfPrefs.setBottomBarStyle(app, EinkBottomBarStyle.ICON_ONLY)
+            controller.resume()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+            val updatedPrefs = getShelfPrefs.invoke(activity) as EinkShelfPrefs
+            assertTrue("onResume must sync darkMode from disk", updatedPrefs.darkMode)
+            assertTrue("onResume must sync highContrastMono from disk", updatedPrefs.highContrastMono)
+            assertEquals(EinkBottomBarStyle.ICON_ONLY, updatedPrefs.bottomBarStyle)
+            assertEquals("bottomBarStyle change must bump layoutEpoch", initialEpoch + 1, getLayoutEpoch.invoke(activity) as Int)
+            assertEquals(AndroidColor.BLACK, activity.window.statusBarColor)
+
+            // Subsequent bookshelf save must not clobber reader-updated prefs with stale pre-pause state.
+            val handlePrefs = EinkBookshelfActivity::class.java.getDeclaredMethod("handlePrefsChange", EinkShelfPrefs::class.java)
+                .apply { isAccessible = true }
+            handlePrefs.invoke(activity, updatedPrefs.copy(mergeBangumi = true))
+            val persisted = EinkShelfPrefs.load(app)
+            assertTrue(persisted.darkMode)
+            assertTrue(persisted.highContrastMono)
+            assertEquals(EinkBottomBarStyle.ICON_ONLY, persisted.bottomBarStyle)
+            assertTrue(persisted.mergeBangumi)
+        }
     }
 
     private fun assertAllAchromaticOpaque(tokens: EinkPaletteTokens) {

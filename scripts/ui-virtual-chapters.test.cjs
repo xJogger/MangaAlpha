@@ -473,3 +473,209 @@ test('EN locale renders Case 1, Case 2 drawer, 409 notice, and admin batch modal
   assert.equal(CJK_RE.test(batchText), false, `CJK leaked in EN batch modal: ${batchText}`);
   h.MA.core.closeModal();
 });
+
+test('P1-3: unread virtual pack CTA shows Start Reading, pendingProgress advances mixed pack CTA and merges vc_id progress', async (t) => {
+  const writerId = '0123456789abcdef0123456789abcdef';
+  const unreadPack = {
+    id: 'PACK_NEW', seriesId: 'SER_NEW', libraryId: 'LIB_1', name: 'BrandNewPack.cbz', size: '100 MiB',
+    media: { pagesCount: 400 }, metadata: { title: 'Brand New Pack', number: '1', numberSort: 1 },
+    readProgress: null, virtualPackParseState: 'parsed', isVirtualPack: true,
+    virtualChapterCount: 2, virtualChaptersReadCount: 0,
+    virtualResumeChapterId: 'VC_NEW_1', virtualResumeChapterTitle: 'Chapter 001',
+  };
+  const unreadChapters = [
+    makeChapter(1, { packID: 'PACK_NEW', seriesID: 'SER_NEW' }),
+    makeChapter(2, { packID: 'PACK_NEW', seriesID: 'SER_NEW' }),
+  ];
+  unreadChapters[0].id = 'VC_NEW_1';
+  unreadChapters[1].id = 'VC_NEW_2';
+
+  // 1. Brand-new unread single pack with backend startTarget { inProgress: false, page: 1 } -> MUST show 开始阅读 (not 继续阅读).
+  const hNew = await bootVC(t, {
+    url: '/series/SER_NEW',
+    onApi: (req) => {
+      if (req.pathname === '/admin/api/series/SER_NEW/detail') {
+        return makeSeriesDetail('SER_NEW', [unreadPack], {
+          startTarget: {
+            bookId: 'PACK_NEW', bookName: 'BrandNewPack.cbz', bookTitle: 'Brand New Pack',
+            page: 1, pagesCount: 400, inProgress: false, completed: false, allRead: false,
+            virtualResumeChapterId: 'VC_NEW_1', virtualResumeChapterTitle: 'Chapter 001',
+          },
+        });
+      }
+      if (req.pathname === '/api/v1/books/PACK_NEW/virtual-chapters') return unreadChapters;
+      return undefined;
+    },
+  });
+  const newCta = hNew.assertNodePresent('#series-actions a.btn-cta-read');
+  assert.equal(newCta.getAttribute('href'), '/reader/series/SER_NEW/book/VC_NEW_1');
+  assert.match(newCta.textContent, /开始阅读/);
+  assert.doesNotMatch(newCta.textContent, /继续阅读/);
+
+  // 2. Mixed series: pendingProgress completes Vol 1 and advances target to PACK_2; also pending vc_id merges on fetch & parse.
+  const now = Date.now();
+  const pendingKey = 'fk115_reader_pending_progress_v1:admin-1';
+  const pendingRecords = {
+    BK_1: {
+      bookId: 'BK_1', seriesId: 'SER_PEND', page: 20, totalPages: 20, completed: true,
+      writerId, sequence: 1, updatedAt: now,
+    },
+    VC_P2: {
+      bookId: 'VC_P2', seriesId: 'SER_PEND', page: 9, totalPages: 20, completed: false,
+      writerId, sequence: 2, updatedAt: now + 5000,
+    },
+  };
+  const mixedBooks = [
+    {
+      id: 'BK_1', seriesId: 'SER_PEND', libraryId: 'LIB_1', name: 'Vol01.cbz', size: '18 MiB',
+      media: { pagesCount: 20 }, metadata: { title: 'Vol 01', number: '1', numberSort: 1 },
+      readProgress: null, virtualPackParseState: 'single', isVirtualPack: false,
+    },
+    {
+      id: 'PACK_2', seriesId: 'SER_PEND', libraryId: 'LIB_1', name: 'Vol02-03Pack.cbz', size: '40 MiB',
+      media: { pagesCount: 40 }, metadata: { title: 'Vol 02-03 Pack', number: '2', numberSort: 2 },
+      readProgress: null, virtualPackParseState: 'parsed', isVirtualPack: true,
+      virtualChapterCount: 2, virtualChaptersReadCount: 0,
+      virtualResumeChapterId: 'VC_P1', virtualResumeChapterTitle: 'Chapter 201',
+    },
+  ];
+  const makePackChapters = () => {
+    const list = [
+      makeChapter(1, { packID: 'PACK_2', seriesID: 'SER_PEND' }),
+      makeChapter(2, { packID: 'PACK_2', seriesID: 'SER_PEND' }),
+    ];
+    list[0].id = 'VC_P1';
+    list[0].metadata.title = 'Chapter 201';
+    list[1].id = 'VC_P2';
+    list[1].metadata.title = 'Chapter 202';
+    return list;
+  };
+  const hPend = await bootVC(t, {
+    url: '/series/SER_PEND',
+    localStorage: { [pendingKey]: JSON.stringify(pendingRecords) },
+    onApi: (req) => {
+      if (req.pathname.endsWith('/read-progress') && req.method === 'PATCH') {
+        return mockResponse(503, { message: 'offline' });
+      }
+      if (req.pathname === '/admin/api/series/SER_PEND/detail') {
+        return makeSeriesDetail('SER_PEND', mixedBooks, {
+          startTarget: {
+            bookId: 'BK_1', bookName: 'Vol01.cbz', bookTitle: 'Vol 01',
+            page: 1, pagesCount: 20, inProgress: false, completed: false, allRead: false,
+          },
+        });
+      }
+      if (req.pathname === '/api/v1/books/PACK_2/virtual-chapters') return makePackChapters();
+      if (req.pathname === '/api/v1/books/PACK_2/virtual-chapters/parse' && req.method === 'POST') {
+        return { bookId: 'PACK_2', state: 'parsed', chapterCount: 2, chapters: makePackChapters() };
+      }
+      return undefined;
+    },
+  });
+
+  // Hero CTA resolved PACK_2 from loaded books -> opens VC_P1 (not parent PACK_2) with 继续阅读 (since Vol 1 read).
+  const pendCta = hPend.assertNodePresent('#series-actions a.btn-cta-read');
+  assert.equal(pendCta.getAttribute('href'), '/reader/series/SER_PEND/book/VC_P1');
+  assert.match(pendCta.textContent, /继续阅读/);
+
+  // Opening pack drawer merges pending VC_P2 page=9 into chapter list and pinned resume CTA.
+  await hPend.click('button[data-vc-open-pack="PACK_2"]');
+  const drawerResume = hPend.assertNodePresent('#vc-drawer-resume-btn');
+  assert.equal(drawerResume.getAttribute('href'), '/reader/series/SER_PEND/book/VC_P2?page=9');
+  assert.match(hPend.assertNodePresent('[data-vc-drawer-chapter="VC_P2"]').textContent, /第 9 \/ 20 页/);
+  await hPend.click('#vc-drawer-close');
+
+  // parseSingleBookVirtualChapters also merges pending progress on returned chapters.
+  const parsedRes = await hPend.MA.shelf.parseSingleBookVirtualChapters(mixedBooks[1], { force: true });
+  assert.equal(parsedRes.chapters[1].readProgress.page, 9);
+});
+
+test('P2-4: batch pollBatch drops stale responses via stateEpoch, file notice blocks cross-origin URL, and non-409/Android download works', async (t) => {
+  let resolveStalePoll = null;
+  let pollCalls = 0;
+  const androidCalls = [];
+  let headStatus = 404;
+
+  const h = await bootVC(t, {
+    url: '/libraries',
+    extraGlobals: {
+      MangaAlphaAndroid: {
+        downloadGet(pathOrUrl, fallbackName) {
+          androidCalls.push({ pathOrUrl, fallbackName });
+          return true;
+        },
+      },
+    },
+    onApi: (req) => {
+      if (req.pathname === '/api/v1/libraries') return [];
+      if (req.pathname === '/api/v1/series') return { content: [], totalElements: 0, totalPages: 0 };
+      if (req.pathname === '/api/v1/libraries/LIB_RACE/virtual-chapters/parse-status') {
+        pollCalls += 1;
+        if (pollCalls === 1) {
+          return { running: true, libraryId: 'LIB_RACE', total: 10, done: 1, parsedPacks: 1, singleBooks: 0, failed: 0 };
+        }
+        return new Promise((resolve) => { resolveStalePoll = resolve; });
+      }
+      if (req.pathname === '/api/v1/libraries/LIB_RACE/virtual-chapters/parse' && req.method === 'DELETE') {
+        return {
+          canceled: true,
+          status: { running: false, canceled: true, libraryId: 'LIB_RACE', total: 10, done: 1, parsedPacks: 1, singleBooks: 0, failed: 0 },
+        };
+      }
+      if (req.pathname === '/api/v1/books/BK_ERR/file') return mockResponse(headStatus, { message: 'forbidden' });
+      if (req.pathname === '/api/v1/books/BK_OK/file') return mockResponse(200, '');
+      return undefined;
+    },
+  });
+
+  // 1. pollBatch race: schedule second poll (deferred), cancel while in-flight, then resolve stale running:true poll.
+  h.MA.admin.openLibraryVirtualChaptersParseModal({ lib: { id: 'LIB_RACE', name: 'Race Lib', providerType: 'local' } });
+  await h.settle();
+  const initialEsCount = h.eventSources.length;
+  assert.equal(h.assertNodePresent('[data-vc-batch-state]').getAttribute('data-vc-batch-state'), 'running');
+
+  // Advance timer by 2000ms to fire poll #2 (which stays pending in flight).
+  await h.advanceTime(2000);
+  assert.equal(pollCalls, 2);
+  assert.equal(typeof resolveStalePoll, 'function');
+
+  // Cancel completes while poll #2 is still pending -> state becomes canceled and EventSource closes.
+  await h.click('#vc-batch-cancel');
+  assert.equal(h.assertNodePresent('[data-vc-batch-state]').getAttribute('data-vc-batch-state'), 'canceled');
+  assert.equal(h.eventSources[initialEsCount - 1].readyState, 2);
+
+  // Now resolve the stale poll #2 with running: true -> stateEpoch MUST drop it (no rollback, no zombie EventSource).
+  resolveStalePoll({ running: true, libraryId: 'LIB_RACE', total: 10, done: 2, parsedPacks: 1, singleBooks: 1, failed: 0 });
+  await h.settle();
+  assert.equal(h.assertNodePresent('[data-vc-batch-state]').getAttribute('data-vc-batch-state'), 'canceled');
+  assert.equal(h.eventSources.length, initialEsCount, 'stale poll must not reopen zombie EventSource');
+  assert.equal(h.assertNodePresent('#vc-batch-start').disabled, false);
+  await h.click('#vc-batch-close');
+
+  // 2. openVirtualChapterFileNotice rejects cross-origin / protocol-relative / javascript: parentFileUrl.
+  for (const badUrl of ['https://evil.example/phish.cbz', '//evil.example/phish.cbz', 'javascript:alert(1)']) {
+    h.MA.shelf.openVirtualChapterFileNotice({ parentBookId: 'PACK_SAFE', parentBookName: 'Safe.cbz', parentFileUrl: badUrl });
+    await h.settle();
+    assert.equal(h.assertNodePresent('#vc-parent-file-dl').getAttribute('href'), '/api/v1/books/PACK_SAFE/file');
+    h.MA.core.closeModal();
+  }
+  h.MA.shelf.openVirtualChapterFileNotice({ parentFileUrl: 'https://evil.example/no-parent.cbz' });
+  await h.settle();
+  h.assertNodeAbsent('#vc-parent-file-dl', 'cross-origin parentFileUrl without parentBookId must render no download link');
+  h.MA.core.closeModal();
+
+  // 3. downloadBookFileOrGuideParent shows error on non-409 !r.ok and never navigates via location.assign.
+  const assignedBefore = h.window.location.assignedUrls.length;
+  headStatus = 404;
+  const errOk = await h.MA.shelf.downloadBookFileOrGuideParent('BK_ERR');
+  assert.equal(errOk, false);
+  assert.equal(h.window.location.assignedUrls.length, assignedBefore, 'non-409 error must not call location.assign');
+  assert.match(h.document.getElementById('toast-root').textContent, /404|失败/);
+
+  // 4. downloadBookFileOrGuideParent uses MA.androidDownload.downloadGet on 2xx when Android bridge is available.
+  const okDl = await h.MA.shelf.downloadBookFileOrGuideParent('BK_OK');
+  assert.equal(okDl, true);
+  assert.equal(androidCalls.length, 1);
+  assert.equal(androidCalls[0].pathOrUrl, '/api/v1/books/BK_OK/file');
+  assert.equal(h.window.location.assignedUrls.length, assignedBefore, 'Android download bridge must handle 2xx without location.assign');
+});

@@ -29,6 +29,7 @@ import io.github.xjogger.fakekomga115.eink.LocalEinkHighContrastMono
 import io.github.xjogger.fakekomga115.eink.LocalEinkPaletteTokens
 import io.github.xjogger.fakekomga115.i18n.ctr
 import io.github.xjogger.fakekomga115.i18n.ctrOption
+import io.github.xjogger.fakekomga115.reader.model.EinkOffloadConfig
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadPreset
 import io.github.xjogger.fakekomga115.reader.model.ReaderOrientation
 import io.github.xjogger.fakekomga115.reader.model.ReadingMode
@@ -45,8 +46,10 @@ internal data class EinkReaderQuickSheetActions(
     val currentMode: ReadingMode? = null,
     val currentDoublePages: Boolean = false,
     val currentOrientation: ReaderOrientation? = null,
-    val cropBorders: Boolean = false,
+    val cropBorders: Boolean? = null,
     val invertedColors: Boolean = false,
+    val einkOffloadConfig: EinkOffloadConfig? = null,
+    val refreshIntervalPages: Int? = null,
     val onSelectReadingMode: ((mode: ReadingMode, doublePages: Boolean) -> Unit)? = null,
     val onSelectOrientation: ((ReaderOrientation) -> Unit)? = null,
     val onToggleCrop: (() -> Unit)? = null,
@@ -57,9 +60,10 @@ internal data class EinkReaderQuickSheetActions(
     val onBottomBarStyleChange: ((EinkBottomBarStyle) -> Unit)? = null,
     val onHighContrastChange: ((Boolean) -> Unit)? = null,
     val onDarkModeChange: ((Boolean) -> Unit)? = null,
-    val onOpenModeFallback: () -> Unit = {},
-    val onOpenOrientationFallback: () -> Unit = {},
-    val onOpenFullSettings: () -> Unit = {},
+    val onOpenModeFallback: (() -> Unit)? = null,
+    val onOpenOrientationFallback: (() -> Unit)? = null,
+    val onOpenColorSettings: (() -> Unit)? = null,
+    val onOpenFullSettings: (() -> Unit)? = null,
 )
 
 internal class EinkReaderQuickSheetHostState {
@@ -67,6 +71,12 @@ internal class EinkReaderQuickSheetHostState {
         private set
     var activeActions by mutableStateOf(EinkReaderQuickSheetActions())
         private set
+
+    fun updateActions(actions: EinkReaderQuickSheetActions) {
+        if (activeActions != actions) {
+            activeActions = actions
+        }
+    }
 
     fun open(kind: EinkReaderQuickSheetKind, actions: EinkReaderQuickSheetActions) {
         activeActions = actions
@@ -130,7 +140,11 @@ private fun ReadingModeQuickSheet(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         for ((label, mode, doublePages) in pair) {
-                            val selected = actions.currentMode == mode && actions.currentDoublePages == doublePages
+                            val selected = if (doublePages) {
+                                actions.currentDoublePages
+                            } else {
+                                !actions.currentDoublePages && actions.currentMode == mode
+                            }
                             EinkButton(
                                 label = label,
                                 modifier = Modifier.weight(1f),
@@ -138,7 +152,7 @@ private fun ReadingModeQuickSheet(
                                 onClick = {
                                     onDismiss()
                                     val cb = actions.onSelectReadingMode
-                                    if (cb != null) cb(mode, doublePages) else actions.onOpenModeFallback()
+                                    if (cb != null) cb(mode, doublePages) else actions.onOpenModeFallback?.invoke()
                                 },
                             )
                         }
@@ -152,7 +166,7 @@ private fun ReadingModeQuickSheet(
                 modifier = Modifier.fillMaxWidth(),
                 onClick = {
                     onDismiss()
-                    actions.onOpenModeFallback()
+                    actions.onOpenModeFallback?.invoke()
                 },
             )
         },
@@ -191,7 +205,7 @@ private fun RotationQuickSheet(
                                 onClick = {
                                     onDismiss()
                                     val cb = actions.onSelectOrientation
-                                    if (cb != null) cb(orientation) else actions.onOpenOrientationFallback()
+                                    if (cb != null) cb(orientation) else actions.onOpenOrientationFallback?.invoke()
                                 },
                             )
                         }
@@ -205,7 +219,7 @@ private fun RotationQuickSheet(
                 modifier = Modifier.fillMaxWidth(),
                 onClick = {
                     onDismiss()
-                    actions.onOpenOrientationFallback()
+                    actions.onOpenOrientationFallback?.invoke()
                 },
             )
         },
@@ -220,7 +234,12 @@ private fun ContrastLevelsQuickSheet(
 ) {
     val context = LocalContext.current
     val tokens = LocalEinkPaletteTokens.current
-    var offloadCfg by remember { mutableStateOf(runCatching { EinkShelfPrefs.loadOffloadConfig(context) }.getOrDefault(io.github.xjogger.fakekomga115.reader.model.EinkOffloadConfig.DEFAULT)) }
+    var fallbackOffloadCfg by remember {
+        mutableStateOf(
+            runCatching { EinkShelfPrefs.loadOffloadConfig(context) }.getOrDefault(EinkOffloadConfig.DEFAULT),
+        )
+    }
+    val offloadCfg = actions.einkOffloadConfig ?: fallbackOffloadCfg
     val presets = listOf(
         ctr("高对比锐化") to EinkOffloadPreset.CRISP_BW,
         ctr("标准画质") to EinkOffloadPreset.BALANCED,
@@ -250,9 +269,9 @@ private fun ContrastLevelsQuickSheet(
                             selected = active,
                             onClick = {
                                 val next = offloadCfg.clearAdvancedOverrides().copy(enabled = true, preset = preset)
-                                offloadCfg = next
-                                runCatching { EinkShelfPrefs.saveOffloadConfig(context, next) }
-                                actions.onSelectContrastPreset?.invoke(preset)
+                                if (actions.einkOffloadConfig == null) fallbackOffloadCfg = next
+                                val cb = actions.onSelectContrastPreset
+                                if (cb != null) cb(preset) else runCatching { EinkShelfPrefs.saveOffloadConfig(context, next) }
                             },
                         )
                     }
@@ -263,9 +282,9 @@ private fun ContrastLevelsQuickSheet(
                     selected = !offloadCfg.enabled,
                     onClick = {
                         val next = offloadCfg.copy(enabled = false)
-                        offloadCfg = next
-                        runCatching { EinkShelfPrefs.saveOffloadConfig(context, next) }
-                        actions.onSelectContrastPreset?.invoke(null)
+                        if (actions.einkOffloadConfig == null) fallbackOffloadCfg = next
+                        val cb = actions.onSelectContrastPreset
+                        if (cb != null) cb(null) else runCatching { EinkShelfPrefs.saveOffloadConfig(context, next) }
                     },
                 )
             }
@@ -278,7 +297,7 @@ private fun ContrastLevelsQuickSheet(
                 EinkButton(
                     label = ctr("自动裁切白边"),
                     modifier = Modifier.weight(1f),
-                    selected = actions.cropBorders,
+                    selected = actions.cropBorders == true,
                     onClick = { actions.onToggleCrop?.invoke() },
                 )
                 EinkButton(
@@ -291,7 +310,7 @@ private fun ContrastLevelsQuickSheet(
                             cb()
                         } else {
                             onDismiss()
-                            actions.onOpenFullSettings()
+                            (actions.onOpenColorSettings ?: actions.onOpenFullSettings)?.invoke()
                         }
                     },
                 )
@@ -303,7 +322,7 @@ private fun ContrastLevelsQuickSheet(
                 modifier = Modifier.fillMaxWidth(),
                 onClick = {
                     onDismiss()
-                    actions.onOpenFullSettings()
+                    (actions.onOpenColorSettings ?: actions.onOpenFullSettings)?.invoke()
                 },
             )
         },
@@ -316,12 +335,12 @@ private fun FullRefreshQuickSheet(
     actions: EinkReaderQuickSheetActions,
     onDismiss: () -> Unit,
 ) {
-    val context = LocalContext.current
     val view = LocalView.current
     val tokens = LocalEinkPaletteTokens.current
-    var interval by remember {
-        mutableIntStateOf(runCatching { EinkShelfPrefs.getAutoFullRefreshEveryPages(context) }.getOrDefault(EinkShelfPrefs.DEFAULT_AUTO_FULL_REFRESH_PAGES))
-    }
+    // Bound strictly to reader NativeReaderSettings (flashOnPageChange / flashEveryPages);
+    // never reads or mutates bookshelf EinkShelfPrefs.autoFullRefreshEveryPages.
+    var fallbackInterval by remember { mutableIntStateOf(actions.refreshIntervalPages ?: 0) }
+    val interval = actions.refreshIntervalPages ?: fallbackInterval
     var refreshedHint by remember { mutableStateOf(false) }
 
     val blocks = listOf<@Composable () -> Unit>(
@@ -335,8 +354,8 @@ private fun FullRefreshQuickSheet(
                     modifier = Modifier.fillMaxWidth(),
                     selected = true,
                     onClick = {
-                        runCatching { EinkRefreshHelper.process.refresh(view) }
-                        actions.onFullRefresh?.invoke()
+                        val cb = actions.onFullRefresh
+                        if (cb != null) cb() else runCatching { EinkRefreshHelper.process.refresh(view) }
                         refreshedHint = true
                     },
                 )
@@ -369,8 +388,7 @@ private fun FullRefreshQuickSheet(
                             modifier = Modifier.weight(1f),
                             selected = interval == pages,
                             onClick = {
-                                interval = pages
-                                runCatching { EinkShelfPrefs.setAutoFullRefreshEveryPages(context, pages) }
+                                if (actions.refreshIntervalPages == null) fallbackInterval = pages
                                 actions.onRefreshIntervalChange?.invoke(pages)
                             },
                         )
@@ -456,7 +474,7 @@ private fun QuickToolsQuickSheet(
                 selected = true,
                 onClick = {
                     onDismiss()
-                    actions.onOpenFullSettings()
+                    actions.onOpenFullSettings?.invoke()
                 },
             )
         },

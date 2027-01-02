@@ -328,9 +328,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                 FlavorEinkHostBridge.switchBackToStandardColorMode(this)
                 return
             }
-            if (bootstrapPrefs.isEinkMode()) {
-                startedInEinkMode = true
-            }
+            if (bootstrapPrefs.isEinkMode()) startedInEinkMode = true
             if (FlavorEinkHostBridge.isLocalEmbeddedMode(this) != isLocalMode) {
                 recreate()
                 return
@@ -339,12 +337,12 @@ class EinkBookshelfActivity : AppCompatActivity() {
                 val configuredRemote = bootstrapPrefs.remoteUrl()
                 if (configuredRemote.isNotBlank() && configuredRemote != currentOrigin?.url) {
                     val parsed = runCatching { ServerOrigin.parse(configuredRemote) }.getOrNull()
-                    if (parsed != null) {
-                        connectAndCheckOrigin(parsed, persistOrigin = false, returnToSetupOnError = true)
-                    }
+                    if (parsed != null) connectAndCheckOrigin(parsed, persistOrigin = false, returnToSetupOnError = true)
                 }
             }
         }
+        val diskOrigin = currentOrigin?.url ?: if (isLocalMode) "" else bootstrapPrefs.remoteUrl()
+        applyShelfPrefsUpdate(shelfPrefs.syncFromDiskPreservingIdentity(EinkShelfPrefs.load(this, diskOrigin)))
         if ((returnedFromReader || awaitingReaderResult) && stage == EinkAppStage.Shelf) {
             returnedFromReader = false
             awaitingReaderResult = false
@@ -1139,17 +1137,18 @@ class EinkBookshelfActivity : AppCompatActivity() {
     }
 
     private fun handlePrefsChange(updated: EinkShelfPrefs) {
+        val next = updated.sanitized()
+        EinkShelfPrefs.save(this, next, currentOrigin?.url ?: if (isLocalMode) "" else bootstrapPrefs.remoteUrl())
+        applyShelfPrefsUpdate(next)
+    }
+
+    private fun applyShelfPrefsUpdate(next: EinkShelfPrefs) {
         val prev = shelfPrefs
-        shelfPrefs = updated.sanitized()
-        val originUrl = currentOrigin?.url ?: bootstrapPrefs.remoteUrl()
-        EinkShelfPrefs.save(this, shelfPrefs, originUrl)
-        if (prev.darkMode != shelfPrefs.darkMode) applyEinkSystemBars(shelfPrefs.darkMode)
-        if (prev.gridDensity != shelfPrefs.gridDensity ||
-            prev.textScale != shelfPrefs.textScale ||
-            prev.bottomBarStyle != shelfPrefs.bottomBarStyle
-        ) {
-            // Only real geometry-affecting display pref changes increment layoutEpoch;
-            // pure route push/pop never invalidates lower stack layers.
+        if (prev == next) return
+        shelfPrefs = next
+        if (prev.darkMode != next.darkMode) applyEinkSystemBars(next.darkMode)
+        if (prev.affectsShelfLayoutComparedTo(next)) {
+            // Only real geometry-affecting display prefs bump layoutEpoch; push/pop preserves lower layers.
             layoutEpoch++
             if (loadJob?.isActive == true) {
                 loadJob?.cancel()

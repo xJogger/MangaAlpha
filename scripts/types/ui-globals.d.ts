@@ -379,7 +379,7 @@ interface MAShelfNamespace {
   // 26-virtual-chapters.js
   isSingleVirtualPackSeries: (books: any[], booksTotal: number) => boolean;
   isUnparsedVirtualCandidate: (book: any) => boolean;
-  resolveVirtualStartTarget: (actionTarget: any, startTarget: any, seriesID: string) => {
+  resolveVirtualStartTarget: (actionTarget: any, startTarget: any, seriesID: string, books?: any[], readBooksCount?: number) => {
     href: string;
     prefix: string;
     middle: string;
@@ -429,7 +429,7 @@ interface MAShelfNamespace {
     parentBookId?: string;
     parentBookName?: string;
   }) => Promise<boolean>;
-  virtualPrimaryActionHTML: (actionTarget: any, startTarget: any, seriesID: string, fallbackHTML: string) => string;
+  virtualPrimaryActionHTML: (actionTarget: any, startTarget: any, seriesID: string, fallbackHTML: string, books?: any[], readBooksCount?: number) => string;
   virtualParseActionButtonHTML: (book: any, attrs: string, cls?: string) => string;
   tryRenderSingleVirtualPackSeries: (opts: any) => boolean;
   renderBookCardOrPackHTML: (book: any, opts: any, fallback: (b: any) => string) => string;

@@ -61,20 +61,54 @@
     return `<div class="poster-card book-poster-card${o.cls || ''}" ${o.attrs}><div class="poster-thumb">${o.thumb}${o.sel || ''}${o.left || ''}${o.right || ''}${o.pct > 0 ? `<div class="poster-progress-bar"><span style="width:${o.pct}%"></span></div>` : ''}</div><div class="poster-body">${o.titleEl}<div class="poster-sub"${o.subAttr || ''}>${o.sub}</div><div class="book-poster-actions">${o.acts}</div></div></div>`;
   }
 
-  /** @param {A} target @param {A} st @param {string} sid */
-  function resolveVirtualStartTarget(target, st, sid) {
+  /** @param {A} target @param {A} st @param {A[]} [books] */
+  function findVirtualPackBook(target, st, books) {
     const bk = target && target.book;
-    const vcID = String((st && st.virtualResumeChapterId) || (bk && bk.isVirtualPack && bk.virtualResumeChapterId) || '').trim();
+    const bid = String((st && st.bookId) || (bk && bk.id) || '').trim();
+    if (bid && Array.isArray(books)) {
+      const hit = books.find((b) => b && String(b.id) === bid);
+      if (hit && hit.isVirtualPack) return hit;
+    }
+    return bk && bk.isVirtualPack ? bk : null;
+  }
+
+  /** @param {A} st @param {A} packBook @param {number} [readBooksCount] */
+  function hasVirtualResumeProgress(st, packBook, readBooksCount) {
+    if (st && st.inProgress) return true;
+    if (Number(readBooksCount) > 0) return true;
+    if (Number(packBook && packBook.virtualChaptersReadCount) > 0) return true;
+    const rp = packBook && packBook.readProgress;
+    return Boolean(rp && !rp.completed && Number(rp.page) > 0);
+  }
+
+  /** @param {A} target @param {A} st @param {string} sid @param {A[]} [books] @param {number} [readBooksCount] */
+  function resolveVirtualStartTarget(target, st, sid, books, readBooksCount) {
+    const packBook = findVirtualPackBook(target, st, books);
+    const vcID = String((st && st.virtualResumeChapterId) || (packBook && packBook.virtualResumeChapterId) || '').trim();
     if (!vcID) return null;
-    const title = String((st && st.virtualResumeChapterTitle) || (bk && bk.virtualResumeChapterTitle) || '').trim();
+    const title = String((st && st.virtualResumeChapterTitle) || (packBook && packBook.virtualResumeChapterTitle) || '').trim();
     const href = rdrURL(sid, vcID);
     if (st && st.allRead) {
       const lbl = title ? _t('从第一话重读：{title}', { title }) : _t('从第一话重读');
       return { href, prefix: lbl, middle: '', suffix: '', fullLabel: lbl };
     }
-    const res = Boolean((st && (st.inProgress || Number(st.page) > 0)) || (bk && Number(bk.virtualChaptersReadCount) > 0));
+    const res = hasVirtualResumeProgress(st, packBook, readBooksCount);
     const verb = res ? _t('继续阅读') : _t('开始阅读');
     return { href, prefix: title ? `${verb} ·\u00a0` : verb, middle: title, suffix: '', fullLabel: title ? _t(res ? '继续阅读：{title}' : '开始阅读：{title}', { title }) : verb };
+  }
+
+  /** @param {A[]} list */
+  function mergeChapters(list) {
+    const arr = Array.isArray(list) ? list : [];
+    const merge = MA.shelf && typeof MA.shelf.mergePendingBookProgress === 'function' ? MA.shelf.mergePendingBookProgress : null;
+    return merge ? arr.map((vc) => merge(vc)) : arr;
+  }
+
+  /** @param {A} vc @param {A} rp */
+  function progressTimestamp(vc, rp) {
+    const raw = vc && vc._pendingMerged ? (rp.readDate || rp.lastModified) : (rp.lastModified || rp.readDate);
+    const ts = Date.parse(String(raw || ''));
+    return Number.isNaN(ts) ? -Infinity : ts;
   }
 
   /** @param {A[]} list */
@@ -85,7 +119,7 @@
       if (rp && rp.completed) { read += 1; continue; }
       if (uIdx < 0) uIdx = i;
       if (rp && Number(rp.page) > 0) {
-        const ts = Date.parse(String(rp.lastModified || '')), sc = Number.isNaN(ts) ? -Infinity : ts;
+        const sc = progressTimestamp(list[i], rp);
         if (pIdx < 0 || sc > pTs) { pIdx = i; pTs = sc; }
       }
     }
@@ -163,7 +197,7 @@
     void api(bookURL(packID, '/virtual-chapters'), sig ? { signal: sig, isCurrent: alive } : { isCurrent: alive })
       .then((list) => {
         if (!alive()) return;
-        const arr = Array.isArray(list) ? list : [];
+        const arr = mergeChapters(list);
         onOK(arr, arr.length > SEG ? Math.floor(Math.max(0, summarize(arr).index) / SEG) : 'all');
       })
       .catch((e) => { if (alive()) onErr(errMsg(e)); });
@@ -310,23 +344,30 @@
     });
   }
 
+  /** @param {A} book @param {A} res @param {A} cfg */
+  async function handleSingleParseResult(book, res, cfg) {
+    if (res && res.state === 'parsed') {
+      if (Array.isArray(res.chapters)) res.chapters = mergeChapters(res.chapters);
+      const count = Number(res.chapterCount || (res.chapters && res.chapters.length) || 0);
+      toast(_t('已解析出 {count} 个包内章节', { count }));
+      if (cfg.onParsed) await cfg.onParsed(res);
+      return;
+    }
+    book.virtualPackParseState = 'single';
+    toast(_t('未检测到多话子文件夹，保持单卷显示'));
+    if (cfg.onSingle) await cfg.onSingle(res);
+  }
+
   /** @param {A} book @param {A} [opts] */
   async function parseSingleBookVirtualChapters(book, opts) {
     const cfg = opts || {}, el = cfg.triggerBtn || null;
     if (!book || !book.id || (el && el.disabled)) return null;
-    const isCurrent = typeof cfg.isCurrent === 'function' ? cfg.isCurrent : () => true, prev = el ? String(el.textContent || '') : '';
+    const isCurrent = typeof cfg.isCurrent === 'function' ? cfg.isCurrent : () => true;
+    const prev = el ? String(el.textContent || '') : '';
     if (el) { el.disabled = true; el.textContent = _t('解析中…'); }
     try {
       const res = await api(bookURL(book.id, '/virtual-chapters/parse'), { method: 'POST', body: cfg.force ? { force: true } : {}, isCurrent });
-      if (!isCurrent()) return res;
-      if (res && res.state === 'parsed') {
-        toast(_t('已解析出 {count} 个包内章节', { count: Number(res.chapterCount || (res.chapters && res.chapters.length) || 0) }));
-        if (cfg.onParsed) await cfg.onParsed(res);
-      } else {
-        book.virtualPackParseState = 'single';
-        toast(_t('未检测到多话子文件夹，保持单卷显示'));
-        if (cfg.onSingle) await cfg.onSingle(res);
-      }
+      if (isCurrent()) await handleSingleParseResult(book, res, cfg);
       return res;
     } catch (e) { if (isCurrent()) toast(errMsg(e), 'error'); return null; }
     finally { if (el && el.isConnected !== false) { el.disabled = false; el.textContent = prev; } }
@@ -334,7 +375,9 @@
 
   /** @param {{ parentBookId?: string, parentBookName?: string, parentFileUrl?: string }} info */
   function openVirtualChapterFileNotice(info) {
-    const pid = String((info && info.parentBookId) || '').trim(), url = String((info && info.parentFileUrl) || (pid ? bookURL(pid, '/file') : '')).trim();
+    const pid = String((info && info.parentBookId) || '').trim();
+    const rawUrl = String((info && info.parentFileUrl) || '').trim();
+    const url = /^\/(?!\/)/.test(rawUrl) ? rawUrl : (pid ? bookURL(pid, '/file') : '');
     const name = String((info && info.parentBookName) || '').trim();
     openModal({
       title: _t('下载整包原文件'), maxWidth: '480px',
@@ -344,22 +387,50 @@
     });
   }
 
+  /** @param {number} status */
+  function downloadHttpErrorMsg(status) {
+    const codeStatus = status > 0 ? status : undefined;
+    const translated = MA.i18n && typeof MA.i18n.translateApiError === 'function'
+      ? MA.i18n.translateApiError('', '', codeStatus) : '';
+    return translated || _t('操作失败');
+  }
+
+  /** @param {string} url @param {A} fallback */
+  async function fetchVirtualChapterFileConflict(url, fallback) {
+    try {
+      const g = await fetch(url, { credentials: 'same-origin' });
+      const p = g && g.status === 409 ? await g.json() : null;
+      if (p && p.code === 'VIRTUAL_CHAPTER_FILE_UNAVAILABLE') return p;
+    } catch (_) {}
+    return fallback || {};
+  }
+
+  /** @param {string} url */
+  function triggerFileDownload(url) {
+    const bridge = MA.androidDownload;
+    if (bridge && typeof bridge.downloadGet === 'function' && bridge.downloadGet(url, '')) return true;
+    if (window.location) window.location.assign(url);
+    return true;
+  }
+
   /** @param {A} bookOrId @param {{ parentBookId?: string, parentBookName?: string }} [opts] */
   async function downloadBookFileOrGuideParent(bookOrId, opts) {
-    const isObj = Boolean(bookOrId && typeof bookOrId === 'object'), id = isObj ? String(bookOrId.id || '') : String(bookOrId || '');
+    const isObj = Boolean(bookOrId && typeof bookOrId === 'object');
+    const id = isObj ? String(bookOrId.id || '') : String(bookOrId || '');
     if (!id) return false;
     if (isObj && bookOrId.virtualChapter && bookOrId.parentBookId) { openVirtualChapterFileNotice(bookOrId); return false; }
     const url = bookURL(id, '/file');
     try {
       const r = await fetch(url, { method: 'HEAD', credentials: 'same-origin' });
       if (r && r.status === 409) {
-        let info = opts || {};
-        try { const g = await fetch(url, { credentials: 'same-origin' }), p = g && g.status === 409 ? await g.json() : null; if (p && p.code === 'VIRTUAL_CHAPTER_FILE_UNAVAILABLE') info = p; } catch (_) {}
-        openVirtualChapterFileNotice(info);
+        openVirtualChapterFileNotice(await fetchVirtualChapterFileConflict(url, opts));
         return false;
       }
-      if (window.location) window.location.assign(url);
-      return true;
+      if (!r || !r.ok) {
+        toast(downloadHttpErrorMsg(Number((r && r.status) || 0)), 'error');
+        return false;
+      }
+      return triggerFileDownload(url);
     } catch (e) { toast(errMsg(e), 'error'); return false; }
   }
 
@@ -375,7 +446,11 @@
   }
 
   /** @param {A} ctl */
-  const stopBatch = (ctl) => { if (ctl.sse) { try { ctl.sse.close(); } catch (_) {} ctl.sse = null; } stopPolling(ctl.boundSeq); };
+  const stopBatch = (ctl) => {
+    ctl.stateEpoch = (ctl.stateEpoch || 0) + 1;
+    if (ctl.sse) { try { ctl.sse.close(); } catch (_) {} ctl.sse = null; }
+    stopPolling(ctl.boundSeq);
+  };
 
   /** @param {A} ctl @param {A} st */
   function applyBatch(ctl, st) {
@@ -393,11 +468,14 @@
   /** @param {A} ctl */
   async function pollBatch(ctl) {
     if (!ctl.alive()) { stopBatch(ctl); return; }
+    const epoch = ctl.stateEpoch;
     try {
       const st = await api(libURL(ctl.libID, '-status'), { signal: ctl.sig, isCurrent: ctl.alive });
+      if (!ctl.alive() || epoch !== ctl.stateEpoch) return;
       applyBatch(ctl, st);
-      if (st && st.running && ctl.alive()) schedulePoll(() => pollBatch(ctl), 2000, ctl.boundSeq);
-    } catch (_) { if (ctl.alive() && ctl.wasRunning) schedulePoll(() => pollBatch(ctl), 3000, ctl.boundSeq); }
+    } catch (_) {
+      if (epoch === ctl.stateEpoch && ctl.alive() && ctl.wasRunning) schedulePoll(() => pollBatch(ctl), 3000, ctl.boundSeq);
+    }
   }
 
   /** @param {A} ctl */
@@ -407,7 +485,10 @@
         const es = new EventSource('/sse/v1/events', { withCredentials: true });
         es.addEventListener('VirtualChaptersParseProgress', (ev) => {
           if (!ctl.alive()) { stopBatch(ctl); return; }
-          try { const d = JSON.parse(String((ev && ev.data) || '{}')); if (d && String(d.libraryId || '') === ctl.libID) applyBatch(ctl, d); } catch (_) {}
+          try {
+            const d = JSON.parse(String((ev && ev.data) || '{}'));
+            if (d && String(d.libraryId || '') === ctl.libID) { ctl.stateEpoch += 1; applyBatch(ctl, d); }
+          } catch (_) {}
         });
         ctl.sse = es;
       } catch (_) {}
@@ -419,9 +500,10 @@
   async function submitBatch(ctl, confirmRemote) {
     const force = Boolean(ctl.forceEl && ctl.forceEl.checked);
     if (ctl.startBtn) ctl.startBtn.disabled = true;
+    ctl.stateEpoch += 1;
     try {
       const st = await api(libURL(ctl.libID), { method: 'POST', body: confirmRemote ? { force, confirmRemoteTraffic: true } : { force }, signal: ctl.sig, isCurrent: ctl.alive });
-      if (ctl.alive()) { toast(_t('批量解析任务已启动')); applyBatch(ctl, st); }
+      if (ctl.alive()) { ctl.stateEpoch += 1; toast(_t('批量解析任务已启动')); applyBatch(ctl, st); }
     } catch (e) {
       if (!ctl.alive()) return;
       if (e && e.status === 409 && e.code === 'REMOTE_TRAFFIC_CONFIRM_REQUIRED' && !confirmRemote) {
@@ -439,11 +521,13 @@
   async function cancelBatch(ctl) {
     if (!ctl.cancelBtn || ctl.cancelBtn.disabled) return;
     ctl.cancelBtn.disabled = true;
+    ctl.stateEpoch += 1;
     try {
       const res = await api(libURL(ctl.libID), { method: 'DELETE', signal: ctl.sig, isCurrent: ctl.alive });
       if (!ctl.alive()) return;
+      ctl.stateEpoch += 1;
       if (res && res.status) applyBatch(ctl, res.status);
-      else { stopBatch(ctl); toast(_t('批量解析任务已取消')); }
+      else { stopBatch(ctl); ctl.wasRunning = false; toast(_t('批量解析任务已取消')); }
     } catch (e) { if (ctl.alive()) { ctl.cancelBtn.disabled = false; toast(errMsg(e), 'error'); } }
   }
 
@@ -451,7 +535,7 @@
   function mountBatchModal(body, libID, boundSeq, onFinished) {
     const sig = getModalSignal();
     const ctl = {
-      libID, sig, boundSeq, sse: null, wasRunning: false, onFinished,
+      libID, sig, boundSeq, sse: null, wasRunning: false, stateEpoch: 0, onFinished,
       alive: () => Boolean(body && body.isConnected !== false && !(sig && sig.aborted) && (!state || Number(state.routeSeq || 0) === boundSeq)),
       startBtn: /** @type {HTMLButtonElement | null} */ ($('vc-batch-start')),
       cancelBtn: /** @type {HTMLButtonElement | null} */ ($('vc-batch-cancel')),
@@ -481,9 +565,9 @@
     });
   }
 
-  /** @param {A} target @param {A} st @param {string} sid @param {string} fallbackHTML */
-  function virtualPrimaryActionHTML(target, st, sid, fallbackHTML) {
-    const vt = resolveVirtualStartTarget(target, st, sid);
+  /** @param {A} target @param {A} st @param {string} sid @param {string} fallbackHTML @param {A[]} [books] @param {number} [readBooksCount] */
+  function virtualPrimaryActionHTML(target, st, sid, fallbackHTML, books, readBooksCount) {
+    const vt = resolveVirtualStartTarget(target, st, sid, books, readBooksCount);
     if (!vt) return fallbackHTML;
     return `<a href="${esc(vt.href)}" class="btn btn-primary btn-cta-read" title="${esc(vt.fullLabel)}"><span class="btn-part-fixed">▶\u00a0${esc(vt.prefix)}</span>${vt.middle ? `<span class="btn-part-ellipsis">${esc(vt.middle)}</span>` : ''}${vt.suffix ? `<span class="btn-part-fixed">${esc(vt.suffix)}</span>` : ''}</a>`;
   }

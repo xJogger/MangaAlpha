@@ -339,9 +339,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             override val isSessionCurrent: Boolean get() = offlineMode || api.session.current()
             override val isStatusVisible: Boolean get() = status != null
             override val isHudVisible: Boolean get() = showChrome || colorTabVisible
-            override val hasBlockingModal: Boolean
-                get() = pendingUnlock != null || sheet != null || pageActionsTarget != null ||
-                    pageFavoriteController.hasChooserOpen || pageJumpOpen
+            override val hasBlockingModal: Boolean get() = this@NativeReaderActivity.hasBlockingModal
             override val config: ReaderConfigSnapshot? get() = settingsController.config
             override val viewer: ReaderViewer? get() = this@NativeReaderActivity.viewer
             override val viewerSpec: ViewerSpec? get() = this@NativeReaderActivity.viewerSpec
@@ -476,6 +474,10 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private val chromeVisible: Boolean
         get() = showChrome && !colorTabVisible && status == null
 
+    private val hasBlockingModal: Boolean
+        get() = pendingUnlock != null || sheet != null || pageActionsTarget != null ||
+            pageFavoriteController.hasChooserOpen || pageJumpOpen || settingsController.isEinkQuickSheetOpen
+
     override fun onCreate(savedInstanceState: Bundle?) {
         ServerHttp.init(this)
         AppStrings.init(this)
@@ -561,7 +563,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         root.addView(
             ComposeView(this).apply {
                 setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
-                setContent { ReaderTheme(einkMode = einkMode) { ReaderScreenOverlay() } }
+                setContent { ReaderTheme(einkMode = einkMode, quickSheetHost = settingsController.einkQuickSheetHost) { ReaderScreenOverlay() } }
             },
             FrameLayout.LayoutParams(-1, -1),
         )
@@ -613,8 +615,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         val crop = if (effectiveMode.isWebtoonType) snapshot?.cropBordersWebtoon == true
         else snapshot?.cropBordersPager == true
         val activeUnlock = pendingUnlock.takeIf { resumed }
-        val guideVisible = showGuide && sheet == null && pageActionsTarget == null &&
-            !pageFavoriteController.hasChooserOpen && !pageJumpOpen && activeUnlock == null && status == null
+        val guideVisible = showGuide && !hasBlockingModal && status == null
         LaunchedEffect(guideVisible) {
             if (guideVisible) {
                 delay(5_000)
@@ -634,17 +635,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             einkMode = einkMode,
             smartBubbleUnavailable = bubbleUnavailableReason != null,
         )
-        val freeLoupeActiveForHost = !BuildConfig.IS_EINK_EDITION &&
-            !einkMode &&
-            effectiveBubbleCfg.isFreeLoupeActive &&
-            !showChrome &&
-            !colorTab &&
-            sheet == null &&
-            pageActionsTarget == null &&
-            !pageFavoriteController.hasChooserOpen &&
-            !pageJumpOpen &&
-            activeUnlock == null &&
-            status == null
+        val freeLoupeActiveForHost = !BuildConfig.IS_EINK_EDITION && !einkMode &&
+            effectiveBubbleCfg.isFreeLoupeActive && !showChrome && !colorTab && !hasBlockingModal && status == null
         LaunchedEffect(freeLoupeActiveForHost, viewerSpec, currentBook?.id) {
             magnifierController.syncFreeLoupeHost(freeLoupeActiveForHost)
         }
@@ -778,8 +770,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                 },
             )
             val conflictBanner = progressConflictController.state as? RemoteProgressConflictState.ConflictBanner
-            if (conflictBanner != null && status == null && activeUnlock == null && sheet == null &&
-                !pageJumpOpen && pageActionsTarget == null && !pageFavoriteController.hasChooserOpen && !incognito
+            if (conflictBanner != null && status == null && activeUnlock == null && sheet == null && !pageJumpOpen &&
+                pageActionsTarget == null && !pageFavoriteController.hasChooserOpen && !settingsController.isEinkQuickSheetOpen && !incognito
             ) {
                 ReaderProgressConflictBanner(
                     state = conflictBanner,
@@ -811,15 +803,23 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                             )
                         }
                     }
+                    val quickSheetActions = if (einkMode) {
+                        val dbl = viewerSpec?.doublePages == true
+                        remember(settingsController.settingsRevision, effectiveMode, dbl, crop) {
+                            settingsController.buildEinkQuickSheetActions(
+                                dbl, ::refreshAfterPageTurn, { sheet = Sheet.MODE }, { sheet = Sheet.ORIENTATION },
+                                { selectedTab = ReaderColorTab; sheet = Sheet.SETTINGS; settingsController.clearPreviews(); applyAppearance() },
+                                { selectedTab = 0; sheet = Sheet.SETTINGS },
+                            )
+                        }
+                    } else null
                     ReaderBottomBar(
-                        crop, { sheet = Sheet.MODE }, { sheet = Sheet.ORIENTATION },
-                        settingsController::toggleCrop, {
-                            selectedTab = 0
-                            sheet = Sheet.SETTINGS
-                        },
+                        crop, { sheet = Sheet.MODE }, { sheet = Sheet.ORIENTATION }, settingsController::toggleCrop,
+                        { selectedTab = 0; sheet = Sheet.SETTINGS },
                         bubbleEnabled = effectiveBubbleCfg.isSmartBubbleActive,
                         onToggleBubble = if (einkMode && bubbleUnavailableReason != null) null else magnifierController::toggleBubbleMagnifier,
                         magnifierMode = if (einkMode) null else effectiveBubbleCfg.magnifierMode,
+                        quickSheetActions = quickSheetActions,
                     )
                 }
             }
@@ -1865,10 +1865,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         if (event.action == KeyEvent.ACTION_UP && pageKeys.remove(event.keyCode)) return true
         val snapshot = config
         val current = viewer
-        if (event.action == KeyEvent.ACTION_DOWN && current != null && snapshot != null && status == null &&
-            pendingUnlock == null && sheet == null && pageActionsTarget == null &&
-            !pageFavoriteController.hasChooserOpen && !pageJumpOpen && !closing
-        ) {
+        if (event.action == KeyEvent.ACTION_DOWN && current != null && snapshot != null && status == null && !hasBlockingModal && !closing) {
             val bubbleOpen = magnifierController.isBubbleOpen
             val activeMode = viewerSpec?.effectiveMode ?: effectiveMode
             val forward = readerKeyDirection(
