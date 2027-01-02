@@ -53,7 +53,7 @@
 
 ### 3.3 HTTP/1.1 同源 6 连接下冷封面 `503` 快退与非 `defer` 前台等待预算
 - **契约红线**：
-  - `bgmSlotPool` 满载或超时时对 `defer=1` 快返 `503`（`Retry-After: 1` + `X-FK115-Cover-Status: warming`）；SPA（`90-cover-loader-and-init.js`）按传输协议自适应有界并发（`HTTP/1.1` 及未知协议 `<= 4` 为同页交互保底留出 2 条连接、`HTTP/2`/`HTTP/3` `<= 8`）以干净 URL 退避重试（`600ms` 首轮快探）并在切页时取消。
+  - `bgmSlotPool` 满载/超时对 `defer=1` 快返 `503`（`Retry-After: 1` + `X-FK115-Cover-Status: warming`）；SPA（`90-cover-loader-and-init.js`）按协议限并发（`HTTP/1.1`/未知 `<= 4`、`HTTP/2+` `<= 8`），以干净 URL 退避重试（`600ms` 首探）并切页取消。
   - **非 `defer=1` 客户端（Mihon/OPDS/裸 `<img>`）不会退避重试 `503 warming`**，`deferSet && !deferEnabled` 时必禁用 60ms 快退、改走前台等待预算直接出图。
 - **易踩坑与破坏面**：`defer=1` 改为长阻塞或无界 `new Image()` 会占满 HTTP/1.1 同源 6 连接引发队头阻塞；对非 `defer=1` 套用 60ms 快退会令 Mihon/OPDS 书架大面积裂图。
 - **守卫单测**：`internal/thumbnail/pillar1_test.go`、`scripts/ui-series-and-covers.test.cjs`。
@@ -66,7 +66,7 @@
   - **Google Drive 账号级代理分流、环境代理隔离与连接池生命周期**：`gdrive.Manager`（`internal/gdrive/client.go`、`direct_proxy.go`）维护直连与刮削代理双连接池，`useProxy=false` 时全链路强制直连并经受鉴权回环直连中继屏蔽宿主机 `HTTP_PROXY`/`HTTPS_PROXY`/`RCLONE_HTTP_PROXY`；`lazyDriveFs` 缓存签名纳入 `UseProxy` 与生效代理，初始化绑定 `Manager.closeCtx` 引用计数单飞（全等待方取消或 `Close()` 立即中止，成功后存活供后续内部 Token 续期）。
   - **远端挂载源站钉扎双 Transport 与防环路**：`netguard.NewPinnedOriginClient`（`internal/netguard/pinned_origin.go`）按 `(scheme, host, port)` 钉扎上游并隔离源站与跨源 `Transport`（跨源撤销局域网/回环/自签 TLS 豁免、封死元数据与非规范 IP、仅放行经 `CheckRedirect` 批准的媒体 302 且剥离 `Authorization`/`X-API-Key`/`Cookie`/`Proxy-Authorization`/`X-MA-Mount-Chain`，阻断直发跨源首发请求）；`admin_remote_mount.go` 经 `X-MA-Instance-ID` 阻断自挂载、经 `X-MA-Mount-Chain` 拦截环路与 `> 3` 跳，且 `mangaalpha` 探测须在身份校验后附带凭据验权。
   - **上游加密归档解锁代理限流与零落盘**：仅 `remote_ma` 允许经 `UnlockVirtualBook` 走 `PinnedOriginClient` 将密码代理至上游 `/api/v1/books/{bookID}/unlock` 并受每账号 `10/min` 滑动窗限流（`DefaultUnlockRateLimitPerMinute`），成功仅刷新下游 `zip_indexes.page_count` 且**严禁写入下游 `archive_passwords`**；`suwayomi` 与 EPUB 明确拒绝（`400 VIRTUAL_UNLOCK_UNSUPPORTED`）。
-  - Bangumi 追番 `UpdateConfig` 外部 Token 网络验权**必在全局互斥锁外执行**，经每用户 `userRefreshLock` 串行化防 `refresh_token` 双花；收藏状态同步仅单向晋升，**严禁将远端 `读过`/`搁置`/`抛弃` 降级回 `在读`**；公开封面池化拉取（`internal/app/public_cover.go`）与 `LiveClient.FetchCoverBytes` 均遵守 `bangumi.CoverTierFromContext`（`CoverTierLarge` 单跳拦截 `302` 优先改写 `/r/800/pic/cover/l/` 并加 `<= 6s` 子超时防预算倒挂，非 `200` 或子超时无缝回退原始 `/pic/cover/l/` 及 `common`）。
+  - Bangumi 追番 `UpdateConfig` 网络验权**必在全局锁外执行**，经每用户 `userRefreshLock` 防 `refresh_token` 双花；收藏仅单向晋升，**严禁将远端 `读过`/`搁置`/`抛弃` 降级回 `在读`**；公开封面（`public_cover.go`）与 `LiveClient.FetchCoverBytes` 遵守 `CoverTierFromContext`（`CoverTierLarge` 单跳拦 `302` 优先 `/r/800/pic/cover/l/` + `<= 6s` 子超时，非 `200`/超时回退原 `/pic/cover/l/` 与 `common`）。
 - **易踩坑与破坏面**：临时新建 `http.Client`、放开 115 无界突发上限或验通前改写 `c.sdk` 会引发握手风暴、IPv6 黑洞卡死 20s、连接泄漏或风控；子超时倒挂会饿死兜底分支；低优单飞不提权或不随全取消中止会令翻页卡死在低优队列或泄漏 `pageSem`；锁内网络验权拖垮多用户并发，反向降级覆写站内终态。
 - **守卫单测**：`internal/netlimit/limiter_test.go`、`internal/archive/page_prefetch_test.go`、`internal/archive/prefetch_and_range_budget_gate_test.go`、`internal/remotemount/media_preemption_test.go`、`internal/kobo/queue_test.go`、`internal/extmeta/pillar2_test.go`、`internal/archive/pillar3_test.go`、`internal/bangumi/tracker_oauth_test.go`、`internal/bangumi/tracker_test.go`、`internal/webdav/client_test.go`、`internal/gdrive/gdrive_test.go`、`internal/httpserver/admin_gdrive_test.go`、`internal/netguard/pinned_origin_test.go`、`internal/httpserver/admin_remote_mount_test.go`、`internal/app/public_cover_test.go`。
 
