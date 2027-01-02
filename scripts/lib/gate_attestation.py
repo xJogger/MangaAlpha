@@ -38,17 +38,7 @@ _GATE_LIB_DIR = str(Path(__file__).resolve().parent)
 if _GATE_LIB_DIR not in sys.path:
     sys.path.insert(0, _GATE_LIB_DIR)
 
-try:
-    import gate_inheritance_policy as _inheritance_policy  # type: ignore[import-not-found]
-except ModuleNotFoundError as _policy_exc:
-    if (
-        _policy_exc.name != "gate_inheritance_policy"
-        or (Path(__file__).resolve().parent / "gate_inheritance_policy.py").is_file()
-    ):
-        raise
-    # BESTBEFORE(v4.12.0): Legacy single-file temp-repo fixtures in test_privacy_and_gates.py copy only
-    # gate_attestation.py without sibling helper modules; degrade fail-closed when sibling file is absent.
-    _inheritance_policy = None
+import gate_inheritance_policy as _inheritance_policy  # type: ignore[import-not-found]
 
 
 SCHEMA_VERSION = 2
@@ -632,24 +622,16 @@ COMPILED_GATE_RUNNER_EXTRA_RULES: dict[str, tuple[re.Pattern[str], ...]] = {
     for gate, patterns in GATE_RUNNER_EXTRA_RULES.items()
 }
 
-GATE_PATH_EXCLUDE_RULES: dict[str, tuple[str, ...]] = (
-    _inheritance_policy.GATE_PATH_EXCLUDE_RULES if _inheritance_policy is not None else {}
-)
+GATE_PATH_EXCLUDE_RULES: dict[str, tuple[str, ...]] = _inheritance_policy.GATE_PATH_EXCLUDE_RULES
 COMPILED_GATE_EXCLUDE_RULES: dict[str, tuple[re.Pattern[str], ...]] = (
-    _inheritance_policy.COMPILED_GATE_EXCLUDE_RULES if _inheritance_policy is not None else {}
+    _inheritance_policy.COMPILED_GATE_EXCLUDE_RULES
 )
-PURE_UNIT_TEST_ONLY_PATTERNS: tuple[str, ...] = (
-    _inheritance_policy.PURE_UNIT_TEST_ONLY_PATTERNS if _inheritance_policy is not None else ()
-)
-PURE_TEST_ONLY_INHERITABLE_GATES: frozenset[str] = (
-    _inheritance_policy.PURE_TEST_ONLY_INHERITABLE_GATES if _inheritance_policy is not None else frozenset()
-)
+PURE_UNIT_TEST_ONLY_PATTERNS: tuple[str, ...] = _inheritance_policy.PURE_UNIT_TEST_ONLY_PATTERNS
+PURE_TEST_ONLY_INHERITABLE_GATES: frozenset[str] = _inheritance_policy.PURE_TEST_ONLY_INHERITABLE_GATES
 
 
 def is_pure_unit_test_only_delta(delta_files: Iterable[str] | None) -> bool:
-    """Delegate to gate_inheritance_policy (fail-closed False if sibling module is absent)."""
-    if _inheritance_policy is None:
-        return False
+    """Delegate pure-unit-test delta classification to gate_inheritance_policy."""
     return _inheritance_policy.is_pure_unit_test_only_delta(delta_files)
 
 
@@ -657,17 +639,12 @@ def matches_gate_watch(rel_path: str, gate: str, *, include_runners: bool = True
     """Return True if rel_path triggers/invalidates gate after applying GATE_PATH_EXCLUDE_RULES."""
     inc_pats = COMPILED_GATE_RULES.get(gate, ())
     run_pats = COMPILED_GATE_RUNNER_EXTRA_RULES.get(gate, ()) if include_runners else ()
-    if _inheritance_policy is not None:
-        return _inheritance_policy.matches_gate_watch(
-            rel_path,
-            gate,
-            include_patterns=inc_pats,
-            runner_patterns=run_pats,
-        )
-    norm = normalize_repo_path(rel_path)
-    if not norm:
-        return False
-    return any(p.match(norm) for p in run_pats) or any(p.match(norm) for p in inc_pats)
+    return _inheritance_policy.matches_gate_watch(
+        rel_path,
+        gate,
+        include_patterns=inc_pats,
+        runner_patterns=run_pats,
+    )
 
 _COMPILED_GCP_STAGE_RULES: dict[str, tuple[tuple[re.Pattern[str], ...], tuple[re.Pattern[str], ...]]] = {
     stage: (

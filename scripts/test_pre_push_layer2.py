@@ -24,6 +24,7 @@ import gate_attestation  # noqa: E402
 PRIVACY_SCANNER = SCRIPTS_DIR / "privacy-history-scan.py"
 GATES_TOOL = SCRIPTS_DIR / "compute-required-gates.py"
 GATE_ATTESTATION_LIB = LIB_DIR / "gate_attestation.py"
+GATE_POLICY_LIB = LIB_DIR / "gate_inheritance_policy.py"
 PRE_PUSH_HOOK = SCRIPTS_DIR / "git-hooks" / "pre-push"
 
 
@@ -146,6 +147,7 @@ class PrePushLayer2HardLocksTests(unittest.TestCase):
         shutil.copy2(PRIVACY_SCANNER, clone / "scripts" / "privacy-history-scan.py")
         shutil.copy2(GATES_TOOL, clone / "scripts" / "compute-required-gates.py")
         shutil.copy2(GATE_ATTESTATION_LIB, clone / "scripts" / "lib" / "gate_attestation.py")
+        shutil.copy2(GATE_POLICY_LIB, clone / "scripts" / "lib" / "gate_inheritance_policy.py")
         shutil.copy2(PRE_PUSH_HOOK, clone / "scripts" / "git-hooks" / "pre-push")
         os.chmod(clone / "scripts" / "git-hooks" / "pre-push", 0o755)
         _run(["git", "config", "core.hooksPath", "scripts/git-hooks"], cwd=clone)
