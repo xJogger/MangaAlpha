@@ -111,21 +111,21 @@ class _FakeRoundtripAdb:
     def start_activity_action(self, action: str, component: str) -> dict:
         self.shortcut_calls.append((action, component))
         if action == ACTION_OPEN_SETTINGS:
-            self.screen = "settings"
+            self.screen = "mihon_settings"
         return {"status": "ok", "launchState": "HOT", "coldStartTotalTimeMs": 120, "coldStartWaitTimeMs": 130}
 
     def resumed_activity(self) -> str:
         mapping = {
             "reader": f"{STANDARD_PKG}/io.github.xjogger.fakekomga115.NativeReaderActivity",
-            "main_series": f"{STANDARD_PKG}/io.github.xjogger.fakekomga115.MainActivity",
-            "main_admin": f"{STANDARD_PKG}/io.github.xjogger.fakekomga115.MainActivity",
-            "settings": f"{STANDARD_PKG}/io.github.xjogger.fakekomga115.SettingsActivity",
+            "main_series": f"{STANDARD_PKG}/io.github.xjogger.fakekomga115.mihon.StandardMihonActivity",
+            "mihon_settings": f"{STANDARD_PKG}/io.github.xjogger.fakekomga115.mihon.StandardMihonActivity",
+            "mihon_local_setup": f"{STANDARD_PKG}/io.github.xjogger.fakekomga115.mihon.StandardMihonActivity",
             "eink_checking": f"{STANDARD_PKG}/io.github.xjogger.fakekomga115.EinkBookshelfActivity",
             "eink_settled": f"{STANDARD_PKG}/io.github.xjogger.fakekomga115.EinkBookshelfActivity",
             "eink_settings": f"{STANDARD_PKG}/io.github.xjogger.fakekomga115.EinkBookshelfActivity",
             "permission_dialog": "com.google.android.permissioncontroller/com.android.permissioncontroller.permission.ui.GrantPermissionsActivity",
-            "main_return_bypass": f"{STANDARD_PKG}/io.github.xjogger.fakekomga115.MainActivity",
-            "main_return_settled": f"{STANDARD_PKG}/io.github.xjogger.fakekomga115.MainActivity",
+            "main_return_bypass": f"{STANDARD_PKG}/io.github.xjogger.fakekomga115.mihon.StandardMihonActivity",
+            "main_return_settled": f"{STANDARD_PKG}/io.github.xjogger.fakekomga115.mihon.StandardMihonActivity",
         }
         return mapping[self.screen]
 
@@ -155,18 +155,23 @@ class _FakeRoundtripAdb:
             else:
                 xml = _xml_doc(
                     _node("Smoke Manga", "[40,120][400,200]", clickable=False),
-                    _node("管理", "[860,1780][1040,1880]"),
+                    _node("首页", "[20,1780][240,1880]"),
+                    _node("书库", "[280,1780][500,1880]"),
+                    _node("收藏", "[540,1780][760,1880]"),
+                    _node("设置", "[820,1780][1040,1880]"),
                 )
-        elif self.screen == "main_admin":
+        elif self.screen == "mihon_settings":
             xml = _xml_doc(
-                _node("管理后台", "[40,80][260,140]", clickable=False),
-                _node("手机端设置", "[760,80][1040,150]"),
+                _node("设置", "[40,80][260,140]", clickable=False),
+                _node("本机内嵌 Go 服务器", "[40,200][520,260]", clickable=False),
+                _node("启动本机内嵌服务器", "[40,320][1040,420]", cls="android.widget.Button"),
+                _node("切换为电纸书模式", "[40,700][1040,820]", cls="android.widget.Button"),
             )
-        elif self.screen == "settings":
+        elif self.screen == "mihon_local_setup":
             xml = _xml_doc(
-                _node("手机端设置", "[40,80][400,150]", clickable=False),
-                _node("运行模式与服务器", "[40,200][500,260]", clickable=False),
-                _node("以电纸书原生纯黑白书架打开本机书库", "[40,700][1040,820]", cls="android.widget.Button"),
+                _node("服务器尚未初始化管理员", "[40,200][800,280]", clickable=False),
+                _node("打开初始化向导（/setup）", "[40,320][1040,420]", cls="android.widget.Button"),
+                _node("切换为电纸书模式", "[40,700][1040,820]", cls="android.widget.Button"),
             )
         elif self.screen == "eink_checking":
             self.eink_checking_polls += 1
@@ -222,13 +227,14 @@ class _FakeRoundtripAdb:
         else:  # main_return_settled
             if self.mode == "shortcut_shelf_bypass":
                 xml = _xml_doc(
-                    _node("书架", "[40,1780][200,1880]"),
-                    _node("历史", "[640,1780][800,1880]"),
+                    _node("首页", "[40,1780][200,1880]"),
+                    _node("书库", "[320,1780][480,1880]"),
+                    _node("设置", "[840,1780][1000,1880]"),
                 )
             else:
                 xml = _xml_doc(
-                    _node("初始化管理员账号", "[80,240][700,320]", clickable=False),
-                    _node("完成初始化并进入书架", "[80,980][1000,1080]", cls="android.widget.Button"),
+                    _node("服务器尚未初始化管理员", "[80,240][700,320]", clickable=False),
+                    _node("打开初始化向导（/setup）", "[80,980][1000,1080]", cls="android.widget.Button"),
                 )
         local_xml.write_text(xml, encoding="utf-8")
         return xml
@@ -238,10 +244,11 @@ class _FakeRoundtripAdb:
         if self.screen == "reader" and self.immersive_cling and x >= 700 and 450 <= y <= 600:
             self.immersive_cling = False
         elif self.screen == "main_series" and x >= 800 and y >= 1700:
-            self.screen = "main_admin"
-        elif self.screen == "main_admin" and x >= 700 and y <= 200:
-            self.screen = "settings"
-        elif self.screen == "settings" and 650 <= y <= 850:
+            self.screen = "mihon_settings"
+        elif self.screen == "mihon_settings" and 300 <= y <= 450:
+            self.service_alive = True
+            self.screen = "mihon_local_setup"
+        elif self.screen in ("mihon_settings", "mihon_local_setup") and 650 <= y <= 850:
             self.service_alive = True
             self.screen = "eink_checking"
             self.logcat_lines.append(
@@ -275,7 +282,7 @@ class _FakeRoundtripAdb:
         else:
             self.screen = "main_return_settled"
         self.logcat_lines.append(
-            f"12-25 12:00:10.300  2502  2502 I ActivityTaskManager: Displayed {STANDARD_PKG}/.MainActivity: +140ms"
+            f"12-25 12:00:10.300  2502  2502 I ActivityTaskManager: Displayed {STANDARD_PKG}/.mihon.StandardMihonActivity: +140ms"
         )
 
 
@@ -431,6 +438,20 @@ class Stage5SmokeRunnerTests(unittest.TestCase):
             "login",
         )
         self.assertEqual(
+            classify_standard_return_ui_state(parse_ui_nodes(_xml_doc(_node("服务器尚未初始化管理员", clickable=False))))["stage"],
+            "setup",
+        )
+        self.assertEqual(
+            classify_standard_return_ui_state(parse_ui_nodes(_xml_doc(_node("登录 MangaAlpha", clickable=False))))["stage"],
+            "login",
+        )
+        self.assertEqual(
+            classify_standard_return_ui_state(
+                parse_ui_nodes(_xml_doc(_node("首页"), _node("书库"), _node("设置")))
+            )["stage"],
+            "shelf",
+        )
+        self.assertEqual(
             classify_standard_return_ui_state(parse_ui_nodes(_xml_doc(_node("书架"), _node("历史"))))["stage"],
             "shelf",
         )
@@ -537,7 +558,7 @@ class Stage5SmokeRunnerTests(unittest.TestCase):
             real_wait = __import__("android_harness.smoke_runner", fromlist=["wait_for_ui_condition"]).wait_for_ui_condition
 
             def fast_wait(adb, xml_path, predicate, timeout_sec, desc, **kwargs):
-                if "settings or admin/account nav" in desc:
+                if "Settings tab or settings entry" in desc:
                     raise RuntimeError("nav not exposed in test fixture")
                 return real_wait(adb, xml_path, predicate, timeout_sec, desc, **kwargs)
 

@@ -136,6 +136,7 @@ internal fun StandardMihonHistoryScreen(
                                     resource = if (book.seriesId.isNotBlank()) MihonCoverResource.SERIES else MihonCoverResource.BOOKS,
                                     itemId = book.seriesId.ifBlank { book.id },
                                     userId = userId,
+                                    version = book.lastModified,
                                     contentDescription = entry.seriesTitle,
                                     modifier = Modifier
                                         .width(50.dp)

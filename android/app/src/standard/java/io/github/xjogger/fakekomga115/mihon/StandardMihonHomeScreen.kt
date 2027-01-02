@@ -351,6 +351,7 @@ private fun ContinueReadingCard(
                 resource = if (book.seriesId.isNotBlank()) MihonCoverResource.SERIES else MihonCoverResource.BOOKS,
                 itemId = book.seriesId.ifBlank { book.id },
                 userId = userId,
+                version = book.lastModified,
                 contentDescription = book.seriesTitle.ifBlank { book.title },
                 modifier = Modifier.fillMaxSize(),
             )
@@ -430,6 +431,7 @@ private fun HomeSeriesPosterCard(
                 resource = MihonCoverResource.SERIES,
                 itemId = series.id,
                 userId = userId,
+                version = series.lastModified,
                 contentDescription = series.title,
                 modifier = Modifier.fillMaxSize(),
             )

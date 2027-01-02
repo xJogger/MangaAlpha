@@ -94,6 +94,7 @@ internal fun StandardMihonSettingsScreen(
     onStartLocalServer: () -> Unit,
     onStopLocalServer: () -> Unit,
     onPickSafFolder: () -> Unit,
+    onOpenAdminWithSafFolder: (String) -> Unit,
     onToggleLan: (enabled: Boolean, port: Int) -> Unit,
     onCopyLanUrl: (String) -> Unit,
     onOpenAdminWeb: (String) -> Unit,
@@ -213,6 +214,11 @@ internal fun StandardMihonSettingsScreen(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        if (authStatus?.isAdmin == true) {
+                            TextButton(onClick = { onOpenAdminWithSafFolder(mihonSettings.safFolders.first()) }) {
+                                Text(mtr(MihonText.ADD_IN_ADMIN))
+                            }
+                        }
                     }
                     if (localServer.isLocalMode) {
                         HorizontalDivider()

@@ -54,6 +54,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import io.github.xjogger.fakekomga115.i18n.AppLanguageRegistry
 import io.github.xjogger.fakekomga115.i18n.AppStrings
+import io.github.xjogger.fakekomga115.i18n.LocalAppLanguage
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs
 import io.github.xjogger.fakekomga115.shell.DiagnosticsLog
 import io.github.xjogger.fakekomga115.shell.EndpointSession
@@ -87,6 +88,8 @@ class AdminWebViewActivity : AppCompatActivity() {
     private var pageTitle by mutableStateOf("")
     private var pendingSafFolder: String? = null
     private var lastLoadedIsDark: Boolean = false
+    private var mainFrameFinished: Boolean = false
+    private var lastSyncedSignature: String? = null
 
     private val safFolderPicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (!isLocal || uri == null) return@registerForActivityResult
@@ -101,6 +104,16 @@ class AdminWebViewActivity : AppCompatActivity() {
         }
     }
 
+    private fun handleJsLanguageChange(rawCode: String?) {
+        val normalized = AppLanguageRegistry.normalize(rawCode)
+        runOnUiThread {
+            if (!isSameOriginBridgeUrl(origin, webView?.url)) return@runOnUiThread
+            if (normalized != bootstrap.uiLang() || normalized != AppStrings.currentLanguage()) {
+                AppStrings.setLanguage(this@AdminWebViewActivity, normalized)
+            }
+        }
+    }
+
     private inner class AdminJsBridge {
         @JavascriptInterface
         fun isLocalMode(): Boolean = isLocal
@@ -110,10 +123,7 @@ class AdminWebViewActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun setAppLanguage(rawCode: String?) {
-            val normalized = AppLanguageRegistry.normalize(rawCode)
-            runOnUiThread {
-                AppStrings.setLanguage(this@AdminWebViewActivity, normalized)
-            }
+            handleJsLanguageChange(rawCode)
         }
 
         @JavascriptInterface
@@ -127,8 +137,7 @@ class AdminWebViewActivity : AppCompatActivity() {
         @JavascriptInterface fun isEinkMode(): Boolean = false
         @JavascriptInterface fun getUiLang(): String = bootstrap.uiLang()
         @JavascriptInterface fun setUiLang(rawCode: String?) {
-            val normalized = AppLanguageRegistry.normalize(rawCode)
-            runOnUiThread { AppStrings.setLanguage(this@AdminWebViewActivity, normalized) }
+            handleJsLanguageChange(rawCode)
         }
         @JavascriptInterface fun downloadGet(pathOrUrl: String?, fallbackFilename: String?): Boolean =
             downloadBridge?.downloadGet(pathOrUrl.orEmpty(), fallbackFilename) == true
@@ -157,6 +166,7 @@ class AdminWebViewActivity : AppCompatActivity() {
         isLocal = intent.getBooleanExtra(EXTRA_LOCAL, false)
         targetPath = resolveAllowedTargetPath(intent.getStringExtra(EXTRA_TARGET_PATH))
         val guardToken = intent.getStringExtra(EXTRA_GUARD_TOKEN)
+        pendingSafFolder = intent.getStringExtra(EXTRA_PENDING_SAF_URI)?.trim()?.takeIf { isLocal && it.isNotEmpty() }
         pageTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { defaultTitleForPath(targetPath) }
 
         val parsedOrigin = runCatching { ServerOrigin.parse(rawOrigin) }.getOrNull()
@@ -203,6 +213,7 @@ class AdminWebViewActivity : AppCompatActivity() {
                 amoledPureBlack = settings.amoledPureBlack,
             ) {
                 val isDark = LocalMihonDarkTheme.current
+                val activeLang = LocalAppLanguage.current
                 lastLoadedIsDark = isDark
                 Scaffold(
                     topBar = {
@@ -247,6 +258,10 @@ class AdminWebViewActivity : AppCompatActivity() {
                         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                             AndroidView(
                                 factory = { ctx -> createConfiguredWebView(ctx, parsedOrigin, isDark) },
+                                update = { view ->
+                                    lastLoadedIsDark = isDark
+                                    syncWebThemeAndLanguageIfReady(view, activeLang, isDark)
+                                },
                                 modifier = Modifier.fillMaxSize(),
                             )
                             errorText?.let { err ->
@@ -354,6 +369,8 @@ class AdminWebViewActivity : AppCompatActivity() {
                     openExternal(Uri.parse(url))
                     return
                 }
+                mainFrameFinished = false
+                lastSyncedSignature = null
                 errorText = null
                 downloadBridge?.onMainFramePageStarted(url)
             }
@@ -366,12 +383,11 @@ class AdminWebViewActivity : AppCompatActivity() {
 
             override fun onPageFinished(current: WebView, url: String) {
                 if (!target.contains(url)) return
+                mainFrameFinished = true
+                lastSyncedSignature = null
                 downloadBridge?.updateCurrentPageUrl(url)
                 PlatformCookieStore.reconcileWithCookieManager(target.url)
-                current.evaluateJavascript(
-                    buildThemeAndLanguageSyncScript(bootstrap.uiLang(), lastLoadedIsDark),
-                    null,
-                )
+                syncWebThemeAndLanguageIfReady(current, AppStrings.currentLanguage(), lastLoadedIsDark)
                 dispatchPendingSafFolder()
             }
 
@@ -396,15 +412,21 @@ class AdminWebViewActivity : AppCompatActivity() {
         view.loadUrl(url, Collections.singletonMap(ServerHttp.DEVICE_ID_HEADER, bootstrap.deviceId()))
     }
 
+    private fun syncWebThemeAndLanguageIfReady(view: WebView, lang: String, isDark: Boolean) {
+        if (!mainFrameFinished) return
+        if (!isSameOriginBridgeUrl(origin, view.url)) return
+        val signature = "${AppLanguageRegistry.normalize(lang)}|$isDark"
+        if (signature == lastSyncedSignature) return
+        lastSyncedSignature = signature
+        view.evaluateJavascript(buildThemeAndLanguageSyncScript(lang, isDark), null)
+    }
+
     private fun dispatchPendingSafFolder() {
         val folder = pendingSafFolder ?: return
         val wv = webView ?: return
-        val url = wv.url ?: return
-        val orig = origin ?: return
-        if (!orig.contains(url)) return
+        if (!isSameOriginBridgeUrl(origin, wv.url)) return
         pendingSafFolder = null
-        val script = "window.dispatchEvent(new CustomEvent('fk115-folder',{detail:${JSONObject.quote(folder)}}));"
-        wv.evaluateJavascript(script, null)
+        wv.evaluateJavascript(buildPendingSafDispatchScript(folder), null)
     }
 
     private fun openExternal(uri: Uri) {
@@ -415,7 +437,10 @@ class AdminWebViewActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
-        origin?.let { PlatformCookieStore.reconcileWithCookieManager(it.url) }
+        origin?.let { orig ->
+            PlatformCookieStore.reconcileWithCookieManager(orig.url)
+            if (!isLocal) OriginWebRequests.syncRemoteCacheOwner(this, orig, false)
+        }
         super.onPause()
     }
 
@@ -428,7 +453,10 @@ class AdminWebViewActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        origin?.let { PlatformCookieStore.reconcileWithCookieManager(it.url) }
+        origin?.let { orig ->
+            PlatformCookieStore.reconcileWithCookieManager(orig.url)
+            if (!isLocal) OriginWebRequests.syncRemoteCacheOwner(this, orig, false)
+        }
         webRequests?.close()
         webRequests = null
         downloadBridge?.cleanup()
@@ -451,6 +479,7 @@ class AdminWebViewActivity : AppCompatActivity() {
         const val EXTRA_TARGET_PATH = "admin_target_path"
         const val EXTRA_TITLE = "admin_title"
         const val EXTRA_GUARD_TOKEN = "admin_guard_token"
+        const val EXTRA_PENDING_SAF_URI = "admin_pending_saf_uri"
 
         fun createIntent(
             context: Context,
@@ -459,6 +488,7 @@ class AdminWebViewActivity : AppCompatActivity() {
             targetPath: String,
             title: String = "",
             guardToken: String? = null,
+            pendingSafUri: String? = null,
         ): Intent {
             val safePath = resolveAllowedTargetPath(targetPath)
             return Intent(context, AdminWebViewActivity::class.java)
@@ -468,7 +498,32 @@ class AdminWebViewActivity : AppCompatActivity() {
                 .putExtra(EXTRA_TITLE, title.ifBlank { defaultTitleForPath(safePath) })
                 .apply {
                     if (!guardToken.isNullOrBlank()) putExtra(EXTRA_GUARD_TOKEN, guardToken)
+                    if (isLocal && !pendingSafUri.isNullOrBlank()) putExtra(EXTRA_PENDING_SAF_URI, pendingSafUri.trim())
                 }
+        }
+
+        fun isSameOriginBridgeUrl(origin: ServerOrigin?, currentUrl: String?): Boolean =
+            origin != null && !currentUrl.isNullOrBlank() && origin.contains(currentUrl)
+
+        /**
+         * Pure ES5 script dispatching `fk115-folder` into the `/admin` create-library modal,
+         * opening `#lib-create-open-btn` and switching `#nl-provider` to `local` when needed.
+         */
+        fun buildPendingSafDispatchScript(folderUri: String): String {
+            val qFolder = JSONObject.quote(folderUri)
+            return "(function(f){try{" +
+                "var opened=false,tries=0;" +
+                "function apply(){" +
+                "var inp=document.getElementById('nl-local-path');" +
+                "if(inp){" +
+                "var sel=document.getElementById('nl-provider');" +
+                "if(sel&&sel.value!=='local'){sel.value='local';if(typeof sel.onchange==='function'){sel.onchange();}}" +
+                "window.dispatchEvent(new CustomEvent('fk115-folder',{detail:f}));" +
+                "return true;}" +
+                "if(!opened){var btn=document.getElementById('lib-create-open-btn');if(btn){opened=true;btn.click();}}" +
+                "return false;}" +
+                "if(!apply()){var t=window.setInterval(function(){tries+=1;if(apply()||tries>=40){window.clearInterval(t);}},150);}" +
+                "}catch(e){}})($qFolder);"
         }
 
         fun resolveAllowedTargetPath(rawPath: String?): String {

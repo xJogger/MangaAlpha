@@ -245,6 +245,7 @@ data class MihonSeries(
     val authors: List<MihonAuthor> = emptyList(),
     val genres: List<String> = emptyList(),
     val tags: List<String> = emptyList(),
+    val lastModified: String = "",
 ) {
     val effectiveUnreadCount: Int
         get() = if (booksUnreadCount > 0 || booksReadCount > 0 || booksCount <= 0) {
@@ -271,6 +272,7 @@ data class MihonBook(
     val readPage: Int = 0,
     val readCompleted: Boolean = false,
     val readLastModified: String = "",
+    val lastModified: String = "",
     // #25 virtual chapter / collapsed pack fields
     val virtualChapter: Boolean = false,
     val parentBookId: String = "",
@@ -318,6 +320,8 @@ data class MihonBook(
 data class MihonSeriesDetail(
     val series: MihonSeries,
     val books: List<MihonBook>,
+    val booksTotal: Long = books.size.toLong(),
+    val hasMoreBooks: Boolean = false,
     val totalSize: String = "",
     val libraryName: String = "",
     val libraryProvider: String = "",
@@ -325,6 +329,12 @@ data class MihonSeriesDetail(
     val startTargetPage: Int = 1,
     val startTargetVirtualResumeChapterId: String = "",
     val startTargetVirtualResumeChapterTitle: String = "",
+)
+
+data class MihonSeriesBooksSlice(
+    val books: List<MihonBook>,
+    val booksTotal: Long,
+    val hasMoreBooks: Boolean,
 )
 
 data class MihonPageFavorite(
@@ -357,6 +367,7 @@ data class MihonCollection(
     val id: String,
     val name: String,
     val seriesIds: List<String>,
+    val lastModified: String = "",
 )
 
 data class MihonReadList(
@@ -364,6 +375,7 @@ data class MihonReadList(
     val name: String,
     val summary: String,
     val bookIds: List<String>,
+    val lastModified: String = "",
 )
 
 data class MihonTaxonomyStat(
@@ -403,8 +415,11 @@ data class ChapterRangeSlice(
 object VirtualPackLayoutHelper {
     const val DEFAULT_RANGE_SLICE_SIZE = 50
 
-    fun classifySeriesDetailLayout(books: List<MihonBook>): SeriesDetailPackLayout {
-        if (books.size == 1 && books[0].isParsedVirtualPack) {
+    fun classifySeriesDetailLayout(
+        books: List<MihonBook>,
+        booksTotal: Long = books.size.toLong(),
+    ): SeriesDetailPackLayout {
+        if (booksTotal == 1L && books.size == 1 && books[0].isVirtualPack) {
             return SeriesDetailPackLayout.SingleMultiChapterPack(books[0])
         }
         return SeriesDetailPackLayout.MixedOrStandard(books)
@@ -448,6 +463,13 @@ object VirtualPackLayoutHelper {
         return chapters.first()
     }
 
+    /**
+     * Resolves the target book or virtual chapter to resume for a series detail screen.
+     *
+     * Always returns `page = 0` so `NativeReaderActivity` resolves the book/virtual-chapter's own
+     * relative `resumePage` and local snapshot via `ReaderProgressConflictController`, never
+     * passing a parent pack's absolute `startTargetPage` into a virtual chapter.
+     */
     fun resolveSeriesResumeTarget(
         detail: MihonSeriesDetail,
         singlePackChapters: List<MihonBook> = emptyList(),
@@ -456,12 +478,7 @@ object VirtualPackLayoutHelper {
             val targetId = detail.startTargetVirtualResumeChapterId
                 .ifBlank { detail.books.firstOrNull()?.virtualResumeChapterId.orEmpty() }
             val chosen = resolvePackResumeChapter(singlePackChapters, targetId) ?: return null
-            val page = if (chosen.id == detail.startTargetBookId && detail.startTargetPage > 0) {
-                detail.startTargetPage
-            } else {
-                chosen.resumePage
-            }
-            return chosen to page
+            return chosen to 0
         }
         if (detail.startTargetVirtualResumeChapterId.isNotBlank()) {
             val pack = detail.books.firstOrNull { it.id == detail.startTargetBookId } ?: detail.books.firstOrNull()
@@ -473,9 +490,8 @@ object VirtualPackLayoutHelper {
                 title = detail.startTargetVirtualResumeChapterTitle.ifBlank { detail.series.title },
                 virtualChapter = true,
                 parentBookId = pack?.id.orEmpty(),
-                readPage = detail.startTargetPage,
             )
-            return synthetic to detail.startTargetPage.coerceAtLeast(1)
+            return synthetic to 0
         }
         if (detail.startTargetBookId.isNotBlank()) {
             detail.books.firstOrNull { it.id == detail.startTargetBookId }?.let { target ->
@@ -486,10 +502,12 @@ object VirtualPackLayoutHelper {
                         virtualChapter = true,
                         parentBookId = target.id,
                         isVirtualPack = false,
+                        readPage = 0,
+                        readCompleted = false,
                     )
-                    return synthetic to detail.startTargetPage.coerceAtLeast(1)
+                    return synthetic to 0
                 }
-                return target to detail.startTargetPage.coerceAtLeast(1)
+                return target to 0
             }
         }
         val firstUnread = detail.books.firstOrNull { !it.readCompleted } ?: detail.books.firstOrNull() ?: return null
@@ -500,10 +518,12 @@ object VirtualPackLayoutHelper {
                 virtualChapter = true,
                 parentBookId = firstUnread.id,
                 isVirtualPack = false,
+                readPage = 0,
+                readCompleted = false,
             )
-            return synthetic to 1
+            return synthetic to 0
         }
-        return firstUnread to firstUnread.resumePage
+        return firstUnread to 0
     }
 
     fun toOfflineDownloadRequest(

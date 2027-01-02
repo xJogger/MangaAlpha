@@ -9,9 +9,9 @@ import android.content.Intent;
 import java.io.Closeable;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-import io.github.xjogger.fakekomga115.MainActivity;
 import io.github.xjogger.fakekomga115.SettingsActivity;
 import io.github.xjogger.fakekomga115.i18n.AppStrings;
+import io.github.xjogger.fakekomga115.mihon.StandardMihonActivity;
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs;
 import io.github.xjogger.fakekomga115.shell.EmbeddedServerBinding;
 import io.github.xjogger.fakekomga115.shell.PlatformCookieStore;
@@ -116,7 +116,7 @@ public final class FlavorEinkHostBridge {
         if (activity == null) return;
         AppBootstrapPrefs prefs = new AppBootstrapPrefs(activity);
         prefs.setEinkMode(false);
-        Intent intent = new Intent(activity, MainActivity.class)
+        Intent intent = new Intent(activity, StandardMihonActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         activity.startActivity(intent);
         activity.finish();

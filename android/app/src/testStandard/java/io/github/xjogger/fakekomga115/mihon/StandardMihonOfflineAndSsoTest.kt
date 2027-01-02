@@ -167,11 +167,46 @@ class StandardMihonOfflineAndSsoTest {
         val colUrl = buildStandardCoverUrl(origin, MihonCoverResource.COLLECTIONS, "c-1", userId = "u-1")
         assertEquals("https://manga.example.com/api/v1/collections/c-1/thumbnail?placeholder=0&u=u-1", colUrl)
 
+        val versionedUrl = buildStandardCoverUrl(
+            origin, MihonCoverResource.SERIES, "s-1", userId = "u-1", version = "2027-01-02T10:00:00Z",
+        )
+        assertTrue(versionedUrl.contains("v=2027-01-02T10%3A00%3A00Z"))
+        val keyV1 = StandardMihonCoverLoader.diskKeyFor(origin, MihonCoverResource.SERIES, "s-1", "u-1", "v1")
+        val keyV2 = StandardMihonCoverLoader.diskKeyFor(origin, MihonCoverResource.SERIES, "s-1", "u-1", "v2")
+        assertTrue("Cover disk key must vary with version stamp", keyV1 != keyV2)
+
         val adminIntent = AdminWebViewActivity.createIntent(
             context, origin, isLocal = false, targetPath = AdminWebViewActivity.PATH_ACCOUNT,
+            pendingSafUri = "content://ignored-in-remote",
         )
         assertNotNull(adminIntent.component)
         assertEquals(AdminWebViewActivity::class.java.name, adminIntent.component?.className)
         assertEquals("/account", adminIntent.getStringExtra(AdminWebViewActivity.EXTRA_TARGET_PATH))
+        assertEquals(null, adminIntent.getStringExtra(AdminWebViewActivity.EXTRA_PENDING_SAF_URI))
+
+        val localSafIntent = AdminWebViewActivity.createIntent(
+            context, ServerOrigin.parse("http://127.0.0.1:25600"), isLocal = true,
+            targetPath = "${AdminWebViewActivity.PATH_ADMIN}?tab=libraries",
+            pendingSafUri = "content://com.android.externalstorage.documents/tree/primary%3AManga",
+        )
+        assertEquals("/admin?tab=libraries", localSafIntent.getStringExtra(AdminWebViewActivity.EXTRA_TARGET_PATH))
+        assertEquals(
+            "content://com.android.externalstorage.documents/tree/primary%3AManga",
+            localSafIntent.getStringExtra(AdminWebViewActivity.EXTRA_PENDING_SAF_URI),
+        )
+
+        // Same-origin bridge URL check & pure ES5 pending SAF dispatch script (P2-10)
+        assertTrue(AdminWebViewActivity.isSameOriginBridgeUrl(origin, "https://manga.example.com/admin"))
+        assertFalse(AdminWebViewActivity.isSameOriginBridgeUrl(origin, "https://evil.example.com/admin"))
+        assertFalse(AdminWebViewActivity.isSameOriginBridgeUrl(origin, null))
+        assertFalse(AdminWebViewActivity.isSameOriginBridgeUrl(null, "https://manga.example.com/admin"))
+
+        val safScript = AdminWebViewActivity.buildPendingSafDispatchScript("content://tree/primary%3AComics")
+        assertTrue(safScript.contains("fk115-folder"))
+        assertTrue(safScript.contains("nl-local-path"))
+        assertTrue(safScript.contains("nl-provider"))
+        assertTrue(safScript.contains("lib-create-open-btn"))
+        val es6Pattern = Pattern.compile("\\b(?:const|let)\\s|=>|\\?\\.|\\?\\?")
+        assertFalse("Pending SAF dispatch script must stay pure ES5", es6Pattern.matcher(safScript).find())
     }
 }

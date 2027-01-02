@@ -65,6 +65,9 @@ internal data class SeriesDetailUiState(
     val loading: Boolean = false,
     val error: String? = null,
     val detail: MihonSeriesDetail? = null,
+    val booksTotal: Long = 0L,
+    val hasMoreBooks: Boolean = false,
+    val loadingMoreBooks: Boolean = false,
     val singlePackChapters: List<MihonBook> = emptyList(),
     val loadingSinglePack: Boolean = false,
     val parsingBookIds: Set<String> = emptySet(),
@@ -88,6 +91,7 @@ internal fun StandardMihonSeriesDetailScreen(
     collections: List<MihonCollection>,
     onBack: () -> Unit,
     onRefresh: () -> Unit,
+    onLoadMoreBooks: () -> Unit,
     onAuthorClick: (String) -> Unit,
     onGenreClick: (String) -> Unit,
     onTagClick: (String) -> Unit,
@@ -105,8 +109,8 @@ internal fun StandardMihonSeriesDetailScreen(
     var showCollectionDialog by remember { mutableStateOf(false) }
     var singlePackSliceIdx by remember(detail?.series?.id, uiState.singlePackChapters.size) { mutableIntStateOf(0) }
 
-    val layout = remember(detail?.books) {
-        detail?.let { VirtualPackLayoutHelper.classifySeriesDetailLayout(it.books) }
+    val layout = remember(detail?.books, detail?.booksTotal) {
+        detail?.let { VirtualPackLayoutHelper.classifySeriesDetailLayout(it.books, it.booksTotal) }
     }
     val resumeTarget = remember(detail, uiState.singlePackChapters) {
         detail?.let { VirtualPackLayoutHelper.resolveSeriesResumeTarget(it, uiState.singlePackChapters) }
@@ -271,7 +275,7 @@ internal fun StandardMihonSeriesDetailScreen(
                                         book = ch,
                                         manifest = offlineStatusMap[ch.id],
                                         parsing = false,
-                                        onClick = { onOpenBook(ch, ch.resumePage) },
+                                        onClick = { onOpenBook(ch, 0) },
                                         onParseClick = {},
                                         onDownloadAction = { onBookDownloadAction(ch, offlineStatusMap[ch.id]) },
                                     )
@@ -291,10 +295,26 @@ internal fun StandardMihonSeriesDetailScreen(
                                         book = book,
                                         manifest = offlineStatusMap[book.id],
                                         parsing = book.id in uiState.parsingBookIds,
-                                        onClick = { onOpenBook(book, book.resumePage) },
+                                        onClick = { onOpenBook(book, 0) },
                                         onParseClick = { onParseBookVirtualChapters(book) },
                                         onDownloadAction = { onBookDownloadAction(book, offlineStatusMap[book.id]) },
                                     )
+                                }
+                            }
+                            if (uiState.hasMoreBooks) {
+                                item(key = "load_more_books") {
+                                    Box(
+                                        modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        if (uiState.loadingMoreBooks) {
+                                            CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                                        } else {
+                                            OutlinedButton(onClick = onLoadMoreBooks) {
+                                                Text(mtr(MihonText.LOAD_MORE))
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -316,7 +336,7 @@ internal fun StandardMihonSeriesDetailScreen(
             offlineStatusMap = offlineStatusMap,
             onOpenChapter = { ch ->
                 onCloseVirtualPackDrawer()
-                onOpenBook(ch, ch.resumePage)
+                onOpenBook(ch, 0)
             },
             onChapterDownloadAction = onBookDownloadAction,
             onBatchDownloadPack = { chs ->
@@ -367,6 +387,7 @@ private fun SeriesHeaderBlock(
                 resource = MihonCoverResource.SERIES,
                 itemId = series.id,
                 userId = userId,
+                version = series.lastModified,
                 contentDescription = series.title,
                 modifier = Modifier
                     .width(106.dp)

@@ -8,6 +8,6 @@
         <intent
             android:action="io.github.xjogger.mangaalpha.OPEN_SETTINGS"
             android:targetPackage="io.github.xjogger.mangaalpha"
-            android:targetClass="io.github.xjogger.fakekomga115.MainActivity" />
+            android:targetClass="io.github.xjogger.fakekomga115.mihon.StandardMihonActivity" />
     </shortcut>
 </shortcuts>

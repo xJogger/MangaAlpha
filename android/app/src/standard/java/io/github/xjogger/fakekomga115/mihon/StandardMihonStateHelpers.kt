@@ -38,7 +38,7 @@ object StandardMihonLaunchHelpers {
         userId: String,
         seriesId: String,
         bookId: String,
-        page: Int,
+        page: Int = 0,
     ): Intent {
         val sessionKey = ReaderPreferences.Session(origin, isLocal).key
         return Intent(context, NativeReaderActivity::class.java)
@@ -47,7 +47,7 @@ object StandardMihonLaunchHelpers {
             .putExtra("sessionKey", sessionKey)
             .putExtra("seriesId", seriesId)
             .putExtra("bookId", bookId)
-            .putExtra("page", page.coerceAtLeast(1))
+            .putExtra("page", page.coerceAtLeast(0))
             .putExtra("incognito", false)
             .putExtra("einkMode", false)
             .apply {

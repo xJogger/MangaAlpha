@@ -12,6 +12,7 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.TextView;
 
+import io.github.xjogger.fakekomga115.mihon.StandardMihonActivity;
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs;
 import io.github.xjogger.fakekomga115.shell.WebViewCompat;
 
@@ -178,7 +179,7 @@ public class StandardBootstrapFlowTest {
             assertFalse(prefs.isEinkMode());
             Intent viewerIntent = shadowOf(settings).getNextStartedActivity();
             assertNotNull(viewerIntent);
-            assertEquals(MainActivity.class.getName(), viewerIntent.getComponent().getClassName());
+            assertEquals(StandardMihonActivity.class.getName(), viewerIntent.getComponent().getClassName());
             assertTrue(settings.isFinishing());
         }
     }
@@ -267,7 +268,7 @@ public class StandardBootstrapFlowTest {
             assertEquals(SERVER, prefs.remoteUrl());
             Intent next = shadowOf(settings).getNextStartedActivity();
             assertNotNull(next);
-            assertEquals(MainActivity.class.getName(), next.getComponent().getClassName());
+            assertEquals(StandardMihonActivity.class.getName(), next.getComponent().getClassName());
             assertTrue(settings.isFinishing());
         }
 
@@ -287,7 +288,7 @@ public class StandardBootstrapFlowTest {
             assertFalse(prefs.isEinkMode());
             Intent next = shadowOf(settings).getNextStartedActivity();
             assertNotNull(next);
-            assertEquals(MainActivity.class.getName(), next.getComponent().getClassName());
+            assertEquals(StandardMihonActivity.class.getName(), next.getComponent().getClassName());
             assertTrue(settings.isFinishing());
         }
 

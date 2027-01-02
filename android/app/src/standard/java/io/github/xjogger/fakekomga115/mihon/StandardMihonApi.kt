@@ -28,29 +28,27 @@ import java.nio.charset.StandardCharsets
 /**
  * Standard-edition HTTP JSON API client for the Mihon 4-Tab native shell.
  *
- * Enforces same-origin containment, `Origin` CSRF headers on all writes, `X-FK115-User-Id`
- * user-context pinning, `409 USER_CONTEXT_MISMATCH` session invalidation, optional `X-API-Key`
- * header support, and zero implicit archive unpacking (`?collapseVirtualPacks=true`).
+ * Enforces same-origin containment, session-cookie authentication via [ServerHttp], `Origin` CSRF
+ * headers on all writes, `X-FK115-User-Id` user-context pinning, `409 USER_CONTEXT_MISMATCH`
+ * session invalidation, and zero implicit archive unpacking.
  */
 class StandardMihonApi(
     val origin: ServerOrigin,
     private val isLocal: Boolean = false,
     private val deviceId: String = "",
     private val userIdProvider: () -> String = { "" },
-    private val apiKeyProvider: () -> String = { "" },
     private val httpClient: OkHttpClient = ServerHttp.client(),
 ) {
     private val endpoint = EndpointSession(origin, isLocal)
     private val baseHttpUrl: HttpUrl = origin.url.toHttpUrl()
 
-    suspend fun authStatus(explicitApiKey: String? = null): MihonAuthStatus {
+    suspend fun authStatus(): MihonAuthStatus {
         val url = urlBuilder("admin", "api", "auth", "status").build()
         val body = executeJson(
             method = "GET",
             url = url,
             jsonBody = null,
             treat401AsUnauthorized = false,
-            overrideApiKey = explicitApiKey,
         )
         val obj = JSONObject(body)
         return MihonAuthStatus(
@@ -94,8 +92,12 @@ class StandardMihonApi(
             .put("label", label)
             .put("isEink", false)
             .toString()
-        runCatching {
+        try {
             executeJson("POST", url, jsonBody = payload, treat401AsUnauthorized = false, allowNoContent = true)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            // Best-effort device telemetry registration.
         }
     }
 
@@ -272,8 +274,16 @@ class StandardMihonApi(
         return out
     }
 
-    suspend fun seriesDetail(seriesId: String): MihonSeriesDetail {
+    suspend fun seriesDetail(
+        seriesId: String,
+        booksLimit: Int = DEFAULT_DETAIL_BOOKS_LIMIT,
+        booksOffset: Int = 0,
+    ): MihonSeriesDetail {
+        val safeLimit = booksLimit.coerceIn(1, 500)
+        val safeOffset = booksOffset.coerceAtLeast(0)
         val url = urlBuilder("admin", "api", "series", seriesId, "detail")
+            .addQueryParameter("booksLimit", safeLimit.toString())
+            .addQueryParameter("booksOffset", safeOffset.toString())
             .addQueryParameter("includeMaint", "0")
             .build()
         val obj = JSONObject(executeJson("GET", url, jsonBody = null))
@@ -283,11 +293,15 @@ class StandardMihonApi(
             ?: throw IOException(MihonStrings.tr(MihonText.INVALID_SERIES_DATA))
         val booksArr = obj.optJSONArray("books")
         val books = parseBookArray(booksArr)
+        val booksTotal = obj.optLong("booksTotal", books.size.toLong()).coerceAtLeast(books.size.toLong())
+        val hasMoreBooks = obj.optBoolean("hasMoreBooks", safeOffset.toLong() + books.size < booksTotal)
         val libObj = obj.optJSONObject("library")
         val startObj = obj.optJSONObject("startTarget")
         return MihonSeriesDetail(
             series = series,
             books = books,
+            booksTotal = booksTotal,
+            hasMoreBooks = hasMoreBooks,
             totalSize = obj.optStringSafe("totalSize"),
             libraryName = libObj?.optStringSafe("name").orEmpty(),
             libraryProvider = libObj?.optStringSafe("providerType").orEmpty(),
@@ -298,13 +312,24 @@ class StandardMihonApi(
         )
     }
 
-    suspend fun seriesBooksCollapsed(seriesId: String, page: Int = 0, size: Int = 200): MihonPage<MihonBook> {
-        val url = urlBuilder("api", "v1", "series", seriesId, "books")
-            .addQueryParameter("collapseVirtualPacks", "true")
-            .addQueryParameter("page", page.coerceAtLeast(0).toString())
-            .addQueryParameter("size", size.coerceIn(1, 500).toString())
+    suspend fun seriesDetailBooksSlice(
+        seriesId: String,
+        booksOffset: Int,
+        booksLimit: Int = DEFAULT_DETAIL_BOOKS_LIMIT,
+    ): MihonSeriesBooksSlice {
+        val safeLimit = booksLimit.coerceIn(1, 500)
+        val safeOffset = booksOffset.coerceAtLeast(0)
+        val url = urlBuilder("admin", "api", "series", seriesId, "detail")
+            .addQueryParameter("booksOnly", "1")
+            .addQueryParameter("booksLimit", safeLimit.toString())
+            .addQueryParameter("booksOffset", safeOffset.toString())
             .build()
-        return parsePage(JSONObject(executeJson("GET", url, jsonBody = null)), ::parseBook)
+        val obj = JSONObject(executeJson("GET", url, jsonBody = null))
+        val books = parseBookArray(obj.optJSONArray("books"))
+        val booksTotal = obj.optLong("booksTotal", safeOffset.toLong() + books.size)
+            .coerceAtLeast(safeOffset.toLong() + books.size)
+        val hasMoreBooks = obj.optBoolean("hasMoreBooks", safeOffset.toLong() + books.size < booksTotal)
+        return MihonSeriesBooksSlice(books = books, booksTotal = booksTotal, hasMoreBooks = hasMoreBooks)
     }
 
     suspend fun seriesBooksFlattened(seriesId: String, page: Int = 0, size: Int = 200): MihonPage<MihonBook> {
@@ -422,7 +447,7 @@ class StandardMihonApi(
                 .url(resolved)
                 .header("Accept", "image/*")
                 .header("X-FK115-UI", "1")
-            attachAuthHeaders(builder, urlString, overrideApiKey = null)
+            attachAuthHeaders(builder, urlString)
             val call = httpClient.newCall(builder.build())
             call.executeCancellable { response ->
                 ServerHttp.acceptCookies(endpoint, urlString, response.headers.toMultimap())
@@ -493,14 +518,9 @@ class StandardMihonApi(
         return builder
     }
 
-    private fun attachAuthHeaders(builder: Request.Builder, urlString: String, overrideApiKey: String?) {
-        val apiKey = (overrideApiKey ?: apiKeyProvider()).trim()
-        if (apiKey.isNotEmpty()) {
-            builder.header("X-API-Key", apiKey)
-        } else {
-            val cookie = ServerHttp.cookies(endpoint, urlString)
-            if (cookie.isNotEmpty()) builder.header("Cookie", cookie)
-        }
+    private fun attachAuthHeaders(builder: Request.Builder, urlString: String) {
+        val cookie = ServerHttp.cookies(endpoint, urlString)
+        if (cookie.isNotEmpty()) builder.header("Cookie", cookie)
         val cleanDevice = deviceId.trim()
         if (cleanDevice.isNotEmpty()) builder.header(ServerHttp.DEVICE_ID_HEADER, cleanDevice)
         val pinnedUser = userIdProvider().trim()
@@ -513,7 +533,6 @@ class StandardMihonApi(
         jsonBody: String?,
         treat401AsUnauthorized: Boolean = true,
         allowNoContent: Boolean = false,
-        overrideApiKey: String? = null,
     ): String = withContext(Dispatchers.IO) {
         val urlString = url.toString()
         if (!origin.contains(urlString)) {
@@ -524,7 +543,7 @@ class StandardMihonApi(
             .cacheControl(CacheControl.FORCE_NETWORK)
             .header("Accept", "application/json")
             .header("X-FK115-UI", "1")
-        attachAuthHeaders(builder, urlString, overrideApiKey)
+        attachAuthHeaders(builder, urlString)
 
         val isWriteMethod = method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE"
         if (isWriteMethod) builder.header("Origin", origin.url)
@@ -655,6 +674,7 @@ class StandardMihonApi(
             authors = authors,
             genres = genres,
             tags = tags,
+            lastModified = obj.optStringSafe("lastModified").ifBlank { meta?.optStringSafe("lastModified").orEmpty() },
         )
     }
 
@@ -689,6 +709,7 @@ class StandardMihonApi(
             readPage = progress?.optInt("page", 0)?.coerceAtLeast(0) ?: 0,
             readCompleted = progress?.optBoolean("completed", false) ?: false,
             readLastModified = progress?.optStringSafe("lastModified").orEmpty(),
+            lastModified = obj.optStringSafe("lastModified").ifBlank { meta?.optStringSafe("lastModified").orEmpty() },
             virtualChapter = obj.optBoolean("virtualChapter", false),
             parentBookId = obj.optStringSafe("parentBookId"),
             parentBookName = obj.optStringSafe("parentBookName"),
@@ -710,6 +731,7 @@ class StandardMihonApi(
             id = id,
             name = obj.optStringSafe("name").ifBlank { id },
             seriesIds = parseStringList(obj.optJSONArray("seriesIds")),
+            lastModified = obj.optStringSafe("lastModifiedDate").ifBlank { obj.optStringSafe("lastModified") },
         )
     }
 
@@ -721,6 +743,7 @@ class StandardMihonApi(
             name = obj.optStringSafe("name").ifBlank { id },
             summary = obj.optStringSafe("summary"),
             bookIds = parseStringList(obj.optJSONArray("bookIds")),
+            lastModified = obj.optStringSafe("lastModifiedDate").ifBlank { obj.optStringSafe("lastModified") },
         )
     }
 
@@ -775,6 +798,7 @@ class StandardMihonApi(
     }
 
     companion object {
+        const val DEFAULT_DETAIL_BOOKS_LIMIT = 200
         private const val MAX_JSON_BYTES = 8 * 1024 * 1024
         private const val MAX_IMAGE_BYTES = 32 * 1024 * 1024
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()

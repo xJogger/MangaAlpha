@@ -562,7 +562,7 @@ run_redroid_apk_part() {
   : > "${results_tmp}"
 
   if [[ -f "${std_apk}" ]]; then
-    if verify_single_apk_redroid "standard" "${std_apk}" "io.github.xjogger.mangaalpha" "io.github.xjogger.fakekomga115.MainActivity"; then
+    if verify_single_apk_redroid "standard" "${std_apk}" "io.github.xjogger.mangaalpha" "io.github.xjogger.fakekomga115.mihon.StandardMihonActivity"; then
       printf 'standard\tPASS\t%s\n' "${std_apk}" >> "${results_tmp}"
     else
       printf 'standard\tFAIL\t%s\n' "${std_apk}" >> "${results_tmp}"

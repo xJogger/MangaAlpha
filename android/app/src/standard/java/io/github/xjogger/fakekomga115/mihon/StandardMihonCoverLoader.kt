@@ -61,6 +61,7 @@ fun buildStandardCoverUrl(
     resource: MihonCoverResource,
     itemId: String,
     userId: String = "",
+    version: String = "",
     defer: Boolean = resource.supportsDefer,
 ): String {
     val builder = origin.url.toHttpUrl().newBuilder()
@@ -73,6 +74,8 @@ fun buildStandardCoverUrl(
     builder.addQueryParameter("placeholder", "0")
     val cleanUser = userId.trim()
     if (cleanUser.isNotEmpty()) builder.addQueryParameter("u", cleanUser)
+    val cleanVersion = version.trim()
+    if (cleanVersion.isNotEmpty()) builder.addQueryParameter("v", cleanVersion)
     return builder.build().toString()
 }
 
@@ -86,7 +89,6 @@ class StandardMihonCoverLoader(
     private val httpClient: OkHttpClient = ServerHttp.client(),
     private val deviceId: String = "",
     private val isLocalProvider: () -> Boolean = { false },
-    private val apiKeyProvider: () -> String = { "" },
     memoryCacheBytes: Int = DEFAULT_MEM_BYTES,
     private val diskCacheMaxBytes: Long = DEFAULT_DISK_BYTES,
 ) {
@@ -94,13 +96,11 @@ class StandardMihonCoverLoader(
         context: Context,
         deviceId: String = "",
         isLocalProvider: () -> Boolean = { false },
-        apiKeyProvider: () -> String = { "" },
     ) : this(
         diskCacheDir = File((context.applicationContext ?: context).cacheDir, CACHE_DIR_NAME),
         httpClient = ServerHttp.client(),
         deviceId = deviceId,
         isLocalProvider = isLocalProvider,
-        apiKeyProvider = apiKeyProvider,
         memoryCacheBytes = computeMemoryBudget(),
     )
 
@@ -140,12 +140,13 @@ class StandardMihonCoverLoader(
         resource: MihonCoverResource,
         itemId: String,
         userId: String,
+        version: String = "",
         targetWidthPx: Int = 360,
         targetHeightPx: Int = 540,
     ): Bitmap? {
         if (itemId.isBlank()) return null
         val startEpoch = memoryEpoch.get()
-        val diskKey = sha256Hex("${origin.url}|${resource.pathSegment}|$itemId|${userId.trim()}")
+        val diskKey = diskKeyFor(origin, resource, itemId, userId, version)
         val memKey = "$diskKey|${bucket(targetWidthPx)}x${bucket(targetHeightPx)}"
         memoryCache.get(memKey)?.takeIf { !it.isRecycled }?.let { return it }
 
@@ -158,7 +159,7 @@ class StandardMihonCoverLoader(
             }
         }
 
-        val fetched = fetchCoverWithBackoff(origin, resource, itemId, userId) ?: return null
+        val fetched = fetchCoverWithBackoff(origin, resource, itemId, userId, version) ?: return null
         if (fetched.cacheable) {
             withContext(Dispatchers.IO) { writeDisk(diskKey, fetched.bytes) }
         }
@@ -247,8 +248,9 @@ class StandardMihonCoverLoader(
         resource: MihonCoverResource,
         itemId: String,
         userId: String,
+        version: String,
     ): FetchResult? {
-        val url = buildStandardCoverUrl(origin, resource, itemId, userId, defer = resource.supportsDefer)
+        val url = buildStandardCoverUrl(origin, resource, itemId, userId, version = version, defer = resource.supportsDefer)
         if (!resource.supportsDefer) {
             return (executeUnderPermit(origin, url, userId) as? FetchOutcome.Success)?.result
         }
@@ -259,7 +261,7 @@ class StandardMihonCoverLoader(
                 FetchOutcome.Failed -> return null
                 is FetchOutcome.Warming -> {
                     if (attempt >= RETRY_DELAYS_MS.size) {
-                        val fallbackUrl = buildStandardCoverUrl(origin, resource, itemId, userId, defer = false)
+                        val fallbackUrl = buildStandardCoverUrl(origin, resource, itemId, userId, version = version, defer = false)
                         return (executeUnderPermit(origin, fallbackUrl, userId) as? FetchOutcome.Success)?.result
                     }
                     val waitMs = parseRetryAfterMs(outcome.retryAfter, RETRY_DELAYS_MS[attempt])
@@ -279,13 +281,8 @@ class StandardMihonCoverLoader(
                     .header("Accept", "image/*")
                     .header("X-FK115-UI", "1")
                 val endpoint = EndpointSession(origin, isLocalProvider())
-                val apiKey = apiKeyProvider().trim()
-                if (apiKey.isNotEmpty()) {
-                    builder.header("X-API-Key", apiKey)
-                } else {
-                    val cookie = ServerHttp.cookies(endpoint, url)
-                    if (cookie.isNotEmpty()) builder.header("Cookie", cookie)
-                }
+                val cookie = ServerHttp.cookies(endpoint, url)
+                if (cookie.isNotEmpty()) builder.header("Cookie", cookie)
                 if (deviceId.isNotBlank()) builder.header(ServerHttp.DEVICE_ID_HEADER, deviceId.trim())
                 if (userId.isNotBlank()) builder.header("X-FK115-User-Id", userId.trim())
                 val call = httpClient.newCall(builder.build())
@@ -379,6 +376,14 @@ class StandardMihonCoverLoader(
             return maxOf(fallback, minOf(10_000L, Math.round(secs * 1000.0)))
         }
 
+        internal fun diskKeyFor(
+            origin: ServerOrigin,
+            resource: MihonCoverResource,
+            itemId: String,
+            userId: String,
+            version: String = "",
+        ): String = sha256Hex("${origin.url}|${resource.pathSegment}|$itemId|${userId.trim()}|${version.trim()}")
+
         private fun sha256Hex(raw: String): String {
             val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(StandardCharsets.UTF_8))
             val out = CharArray(digest.size * 2)
@@ -435,11 +440,12 @@ internal fun MihonCoverImage(
     userId: String,
     contentDescription: String?,
     modifier: Modifier = Modifier,
+    version: String = "",
     contentScale: ContentScale = ContentScale.Crop,
     targetWidthPx: Int = 360,
     targetHeightPx: Int = 540,
 ) {
-    var bitmap by remember(origin?.url, resource, itemId, userId) { mutableStateOf<Bitmap?>(null) }
+    var bitmap by remember(origin?.url, resource, itemId, userId, version) { mutableStateOf<Bitmap?>(null) }
     DisposableEffect(loader) {
         val slot = object : StandardMihonCoverLoader.UiSlot {
             override fun clear() { bitmap = null }
@@ -447,9 +453,9 @@ internal fun MihonCoverImage(
         loader.registerSlot(slot)
         onDispose { loader.unregisterSlot(slot) }
     }
-    LaunchedEffect(origin?.url, resource, itemId, userId, targetWidthPx, targetHeightPx) {
+    LaunchedEffect(origin?.url, resource, itemId, userId, version, targetWidthPx, targetHeightPx) {
         if (origin != null && itemId.isNotBlank()) {
-            bitmap = loader.loadCover(origin, resource, itemId, userId, targetWidthPx, targetHeightPx)
+            bitmap = loader.loadCover(origin, resource, itemId, userId, version, targetWidthPx, targetHeightPx)
         }
     }
     MihonBitmapSurface(bitmap = bitmap, contentDescription = contentDescription, modifier = modifier, contentScale = contentScale)

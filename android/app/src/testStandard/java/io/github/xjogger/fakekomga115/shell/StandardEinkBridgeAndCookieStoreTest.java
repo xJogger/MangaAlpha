@@ -19,6 +19,7 @@ import android.webkit.WebView;
 import io.github.xjogger.fakekomga115.MainActivity;
 import io.github.xjogger.fakekomga115.SettingsActivity;
 import io.github.xjogger.fakekomga115.eink.FlavorEinkHostBridge;
+import io.github.xjogger.fakekomga115.mihon.StandardMihonActivity;
 import io.github.xjogger.fakekomga115.updater.AutoUpdateChecker;
 
 import okhttp3.Cookie;
@@ -147,7 +148,7 @@ public class StandardEinkBridgeAndCookieStoreTest {
         assertFalse(FlavorEinkHostBridge.isLocalEmbeddedMode(app));
         Intent mainIntent = shadowOf(host).getNextStartedActivity();
         assertNotNull(mainIntent);
-        assertEquals(MainActivity.class.getName(), mainIntent.getComponent().getClassName());
+        assertEquals(StandardMihonActivity.class.getName(), mainIntent.getComponent().getClassName());
         assertTrue(host.isFinishing());
     }
 

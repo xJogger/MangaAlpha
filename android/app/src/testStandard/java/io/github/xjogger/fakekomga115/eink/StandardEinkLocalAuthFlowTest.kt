@@ -13,8 +13,8 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import io.github.xjogger.fakekomga115.EinkBookshelfActivity
-import io.github.xjogger.fakekomga115.MainActivity
 import io.github.xjogger.fakekomga115.SettingsActivity
+import io.github.xjogger.fakekomga115.mihon.StandardMihonActivity
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs
 import io.github.xjogger.fakekomga115.shell.EndpointSession
 import io.github.xjogger.fakekomga115.shell.LocalTestHttpServer
@@ -169,7 +169,7 @@ class StandardEinkLocalAuthFlowTest {
             assertFalse(prefs.isEinkMode())
             val mainIntent = shadowOf(activity).nextStartedActivity
             assertNotNull(mainIntent)
-            assertEquals(MainActivity::class.java.name, mainIntent.component?.className)
+            assertEquals(StandardMihonActivity::class.java.name, mainIntent.component?.className)
             assertTrue(activity.isFinishing)
         }
     }

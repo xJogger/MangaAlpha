@@ -3,13 +3,10 @@ package io.github.xjogger.fakekomga115.mihon
 
 import android.content.Context
 import android.content.SharedPreferences
-import io.github.xjogger.fakekomga115.shell.ServerOrigin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
-import org.json.JSONObject
-import java.util.Locale
 
 enum class MihonThemeMode {
     SYSTEM,
@@ -102,35 +99,6 @@ class StandardMihonPrefs(private val prefs: SharedPreferences) {
     fun removeSafFolder(treeUri: String): StandardMihonSettings =
         update { cur -> cur.copy(safFolders = cur.safFolders.filterNot { it == treeUri }) }
 
-    fun apiKeyForOrigin(originUrl: String): String {
-        val norm = normalizeOriginKey(originUrl)
-        if (norm.isEmpty()) return ""
-        val map = decodeStringMap(prefs.getString(KEY_API_KEYS, null))
-        return map[norm].orEmpty()
-    }
-
-    fun setApiKeyForOrigin(originUrl: String, rawApiKey: String) {
-        val norm = normalizeOriginKey(originUrl)
-        if (norm.isEmpty()) return
-        val map = decodeStringMap(prefs.getString(KEY_API_KEYS, null)).toMutableMap()
-        val trimmed = rawApiKey.trim()
-        if (trimmed.isEmpty()) {
-            map.remove(norm)
-        } else {
-            map[norm] = trimmed
-        }
-        prefs.edit().putString(KEY_API_KEYS, encodeStringMap(map)).apply()
-    }
-
-    fun clearApiKeyForOrigin(originUrl: String) = setApiKeyForOrigin(originUrl, "")
-
-    private fun normalizeOriginKey(raw: String): String {
-        val trimmed = raw.trim().trimEnd('/')
-        if (trimmed.isEmpty()) return ""
-        return runCatching { ServerOrigin.parse(trimmed).url }
-            .getOrElse { trimmed.lowercase(Locale.ROOT) }
-    }
-
     private fun decodeStringList(raw: String?): List<String> {
         if (raw.isNullOrBlank()) return emptyList()
         val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
@@ -148,25 +116,6 @@ class StandardMihonPrefs(private val prefs: SharedPreferences) {
         return arr.toString()
     }
 
-    private fun decodeStringMap(raw: String?): Map<String, String> {
-        if (raw.isNullOrBlank()) return emptyMap()
-        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return emptyMap()
-        val out = LinkedHashMap<String, String>()
-        val keys = obj.keys()
-        while (keys.hasNext()) {
-            val k = keys.next()
-            val v = obj.optString(k, "").trim()
-            if (k.isNotBlank() && v.isNotEmpty()) out[k] = v
-        }
-        return out
-    }
-
-    private fun encodeStringMap(map: Map<String, String>): String {
-        val obj = JSONObject()
-        for ((k, v) in map) obj.put(k, v)
-        return obj.toString()
-    }
-
     companion object {
         const val PREFS_NAME = "standard_mihon_prefs"
         private const val KEY_THEME_MODE = "theme_mode"
@@ -175,7 +124,6 @@ class StandardMihonPrefs(private val prefs: SharedPreferences) {
         private const val KEY_MERGE_BANGUMI = "merge_bangumi"
         private const val KEY_LAST_LIBRARY_ID = "last_library_id"
         private const val KEY_SAF_FOLDERS = "saf_folders"
-        private const val KEY_API_KEYS = "origin_api_keys"
         private const val MAX_SAF_FOLDERS = 16
     }
 }

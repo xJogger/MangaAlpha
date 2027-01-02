@@ -18,6 +18,7 @@ import android.os.IBinder;
 import android.os.Looper;
 
 import io.github.xjogger.fakekomga115.i18n.AppStrings;
+import io.github.xjogger.fakekomga115.mihon.StandardMihonActivity;
 import io.github.xjogger.fakekomga115.shell.CellularNetworkGuard;
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs;
 import io.github.xjogger.fakekomga115.shell.DiagnosticsLog;
@@ -421,7 +422,7 @@ public final class ReaderService extends Service {
         if (nm != null) {
             nm.createNotificationChannel(new NotificationChannel(CHANNEL, AppStrings.tr("本机书库"), NotificationManager.IMPORTANCE_LOW));
         }
-        Intent openIntent = new Intent(this, MainActivity.class)
+        Intent openIntent = new Intent(this, StandardMihonActivity.class)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         Intent settingsIntent = new Intent(this, SettingsActivity.class)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);

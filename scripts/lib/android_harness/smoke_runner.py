@@ -62,7 +62,7 @@ REMOTE_UI_XML = DEFAULT_REMOTE_UI_XML
 ACTION_OPEN_SETTINGS = "io.github.xjogger.mangaalpha.OPEN_SETTINGS"
 SETTINGS_ACTIVITY_TOKEN = "SettingsActivity"
 EINK_ACTIVITY_TOKEN = "EinkBookshelfActivity"
-MAIN_ACTIVITY_TOKEN = "MainActivity"
+MAIN_ACTIVITY_TOKEN = "StandardMihonActivity"
 READER_SERVICE_TOKEN = "ReaderService"
 
 _LOCAL_EINK_ERROR_PHRASES: tuple[str, ...] = (
@@ -94,7 +94,7 @@ FLAVOR_CONFIG = {
     },
     "standard": {
         "package": "io.github.xjogger.mangaalpha",
-        "main_activity": "io.github.xjogger.mangaalpha/io.github.xjogger.fakekomga115.MainActivity",
+        "main_activity": "io.github.xjogger.mangaalpha/io.github.xjogger.fakekomga115.mihon.StandardMihonActivity",
         "reader_activity_token": "NativeReaderActivity",
     },
 }
@@ -623,7 +623,7 @@ def classify_local_eink_ui_state(nodes: list[dict]) -> dict | None:
 
 
 def classify_standard_return_ui_state(nodes: list[dict]) -> dict | None:
-    """Classify MainActivity UI after returning from native E-Ink to standard color mode."""
+    """Classify StandardMihonActivity UI after returning from native E-Ink to standard color mode."""
     err = find_local_eink_ui_error(nodes)
     if err:
         raise RuntimeError(f"Standard color mode return screen displayed error: '{err}'")
@@ -632,14 +632,23 @@ def classify_standard_return_ui_state(nodes: list[dict]) -> dict | None:
     if bypass:
         return {"stage": "bypass", "bypassButton": bypass}
 
-    if find_node_by_text(nodes, ["初始化管理员账号", "完成初始化并进入书架"]):
+    if find_node_by_text(
+        nodes,
+        ["初始化管理员账号", "完成初始化并进入书架", "服务器尚未初始化管理员", "打开初始化向导（/setup）"],
+    ):
         return {"stage": "setup"}
 
-    if find_node_by_text(nodes, "登录书架"):
+    if find_node_by_text(nodes, ["登录书架", "登录 MangaAlpha"]):
         return {"stage": "login"}
 
-    if find_node_by_text(nodes, [SERIES_TITLE, "浏览书库"]) or (
-        find_node_by_text(nodes, "书架", exact=True) and find_node_by_text(nodes, "历史", exact=True)
+    if (
+        find_node_by_text(nodes, [SERIES_TITLE, "浏览书库"])
+        or (find_node_by_text(nodes, "书架", exact=True) and find_node_by_text(nodes, "历史", exact=True))
+        or (
+            find_node_by_text(nodes, "首页", exact=True)
+            and find_node_by_text(nodes, "书库", exact=True)
+            and find_node_by_text(nodes, "设置", exact=True)
+        )
     ):
         return {"stage": "shelf"}
 
@@ -741,68 +750,153 @@ def _open_standard_settings_activity(
     screen_w: int,
     screen_h: int,
 ) -> str:
-    """Open SettingsActivity via pure WebView UI first, falling back to exported OPEN_SETTINGS shortcut."""
+    """Open Standard Mihon Settings tab via UI first, falling back to exported OPEN_SETTINGS shortcut."""
     if SETTINGS_ACTIVITY_TOKEN in adb.resumed_activity():
         return "already_open"
 
     ui_opened = False
     try:
-        def settings_or_nav(ns):
+        # Exit SeriesDetail overlay if needed so bottom 4-Tab navigation bar is visible.
+        initial_nodes = parse_ui_nodes(adb.dump_ui_xml(xml_path))
+        if (
+            not find_node_by_text(initial_nodes, "设置", exact=True)
+            and not find_node_by_text(initial_nodes, ["启动本机内嵌服务器", "手机端设置", "打开手机端设置"])
+            and find_node_by_text(initial_nodes, ["继续阅读", "加入收藏夹", "批量离线"])
+        ):
+            log("Exiting series detail overlay via KEYCODE_BACK to expose 4-Tab bottom bar ...")
+            adb.keyevent("KEYCODE_BACK")
+            time.sleep(0.6)
+
+        def settings_entry_node(ns):
+            if find_node_by_text(ns, ["启动本机内嵌服务器", "本机内嵌 Go 服务器"]):
+                return ("already_settings_tab", None)
+            tab = find_node_by_text(ns, "设置", exact=True)
+            if tab:
+                return ("mihon_settings_tab", tab)
             direct = find_node_by_text(ns, ["手机端设置", "打开手机端设置"])
             if direct:
-                return ("settings", direct)
-            nav = find_node_by_text(ns, ["管理", "管理后台", USERNAME, "账号设置", "我的"], exact=True)
-            if nav:
-                return ("nav", nav)
+                return ("legacy_settings", direct)
             return None
 
         (kind, node), _ = wait_for_ui_condition(
             adb,
             xml_path,
-            settings_or_nav,
+            settings_entry_node,
             timeout_sec=12.0,
-            desc="Standard WebView settings or admin/account nav entry",
+            desc="Standard Settings tab or settings entry",
             log_fn=log,
         )
-        if kind == "nav":
-            log(f"Opening WebView nav '{node_label(node)}' at ({node['cx']}, {node['cy']}) to reach phone settings ...")
+        if kind == "already_settings_tab":
+            return "already_open"
+        if kind == "mihon_settings_tab":
+            log(f"Tapping bottom tab '设置' at ({node['cx']}, {node['cy']}) ...")
             adb.tap(node["cx"], node["cy"])
-            settings_btn, _ = wait_for_ui_condition(
+            wait_for_ui_condition(
                 adb,
                 xml_path,
-                lambda ns: find_node_by_text(ns, ["手机端设置", "打开手机端设置"]),
-                timeout_sec=15.0,
-                desc="WebView '手机端设置' link",
+                lambda ns: find_node_by_text(ns, ["启动本机内嵌服务器", "本机内嵌 Go 服务器", "切换为电纸书模式"]),
+                timeout_sec=12.0,
+                desc="StandardMihonActivity Settings tab",
                 log_fn=log,
             )
+            ui_opened = True
         else:
-            settings_btn = node
-
-        log(f"Tapping '{node_label(settings_btn)}' at ({settings_btn['cx']}, {settings_btn['cy']}) ...")
-        adb.tap(settings_btn["cx"], settings_btn["cy"])
-        wait_for_resumed_activity(
-            adb,
-            xml_path,
-            SETTINGS_ACTIVITY_TOKEN,
-            timeout_sec=12.0,
-            desc="SettingsActivity via WebView UI",
-        )
-        ui_opened = True
+            log(f"Tapping '{node_label(node)}' at ({node['cx']}, {node['cy']}) ...")
+            adb.tap(node["cx"], node["cy"])
+            wait_for_resumed_activity(
+                adb,
+                xml_path,
+                SETTINGS_ACTIVITY_TOKEN,
+                timeout_sec=12.0,
+                desc="SettingsActivity via UI",
+            )
+            ui_opened = True
     except Exception as ui_err:
-        log(f"Pure WebView UI settings navigation did not reach SettingsActivity ({ui_err}); trying exported shortcut ...")
+        log(f"UI settings navigation did not reach Settings tab ({ui_err}); trying exported shortcut ...")
 
     if ui_opened:
         return "ui"
 
     adb.start_activity_action(ACTION_OPEN_SETTINGS, cfg["main_activity"])
-    wait_for_resumed_activity(
+    wait_for_ui_condition(
         adb,
         xml_path,
-        SETTINGS_ACTIVITY_TOKEN,
+        lambda ns: (
+            SETTINGS_ACTIVITY_TOKEN in adb.resumed_activity()
+            or find_node_by_text(ns, ["启动本机内嵌服务器", "本机内嵌 Go 服务器", "以电纸书原生纯黑白书架打开本机书库"])
+        ),
         timeout_sec=15.0,
-        desc="SettingsActivity via OPEN_SETTINGS shortcut",
+        desc="Settings tab or SettingsActivity via OPEN_SETTINGS shortcut",
+        log_fn=log,
     )
     return "shortcut"
+
+
+def _launch_local_eink_from_standard_settings(
+    adb: AdbClient,
+    xml_path: Path,
+    package: str,
+    screen_w: int,
+    screen_h: int,
+) -> None:
+    """Start local embedded Go server and switch into native EinkBookshelfActivity."""
+    adb.hide_keyboard_if_shown()
+    if SETTINGS_ACTIVITY_TOKEN in adb.resumed_activity():
+        local_eink_btn, _ = find_or_scroll_node_by_text(
+            adb,
+            xml_path,
+            "以电纸书原生纯黑白书架打开本机书库",
+            screen_w,
+            screen_h,
+            max_scrolls=3,
+        )
+        if not local_eink_btn:
+            raise RuntimeError("Could not find '以电纸书原生纯黑白书架打开本机书库' button in SettingsActivity")
+        log(
+            f"Tapping '以电纸书原生纯黑白书架打开本机书库' at ({local_eink_btn['cx']}, {local_eink_btn['cy']}) ..."
+        )
+        adb.tap(local_eink_btn["cx"], local_eink_btn["cy"])
+        return
+
+    start_local_btn, _ = find_or_scroll_node_by_text(
+        adb,
+        xml_path,
+        "启动本机内嵌服务器",
+        screen_w,
+        screen_h,
+        max_scrolls=4,
+    )
+    if start_local_btn:
+        log(f"Tapping '启动本机内嵌服务器' at ({start_local_btn['cx']}, {start_local_btn['cy']}) ...")
+        adb.tap(start_local_btn["cx"], start_local_btn["cy"])
+        wait_for_reader_service_alive(
+            adb,
+            package,
+            timeout_sec=20.0,
+            step_label="standard:local_server_started",
+        )
+        # Wait for local probe to settle on Setup (unclaimed) or Settings before switching to E-Ink.
+        wait_for_ui_condition(
+            adb,
+            xml_path,
+            lambda ns: find_node_by_text(ns, ["切换为电纸书模式", "服务器尚未初始化管理员", "停止服务"]),
+            timeout_sec=45.0,
+            desc="StandardMihonActivity local embedded server ready",
+            log_fn=log,
+        )
+
+    switch_eink_btn, _ = find_or_scroll_node_by_text(
+        adb,
+        xml_path,
+        "切换为电纸书模式",
+        screen_w,
+        screen_h,
+        max_scrolls=5,
+    )
+    if not switch_eink_btn:
+        raise RuntimeError("Could not find '切换为电纸书模式' button in StandardMihonActivity")
+    log(f"Tapping '切换为电纸书模式' at ({switch_eink_btn['cx']}, {switch_eink_btn['cy']}) ...")
+    adb.tap(switch_eink_btn["cx"], switch_eink_btn["cy"])
 
 
 def drive_standard_local_eink_roundtrip(
@@ -842,28 +936,14 @@ def drive_standard_local_eink_roundtrip(
         xml_path,
         MAIN_ACTIVITY_TOKEN,
         timeout_sec=15.0,
-        desc="MainActivity after closing NativeReaderActivity",
+        desc="StandardMihonActivity after closing NativeReaderActivity",
     )
     observe_app_pids(adb, package, tracked_app_pids, last_live_pids, "standard:local_eink_back_to_main")
 
     settings_entry = _open_standard_settings_activity(adb, xml_path, cfg, screen_w, screen_h)
     observe_app_pids(adb, package, tracked_app_pids, last_live_pids, "standard:local_eink_settings_opened")
 
-    adb.hide_keyboard_if_shown()
-    local_eink_btn, _ = find_or_scroll_node_by_text(
-        adb,
-        xml_path,
-        "以电纸书原生纯黑白书架打开本机书库",
-        screen_w,
-        screen_h,
-        max_scrolls=3,
-    )
-    if not local_eink_btn:
-        raise RuntimeError("Could not find '以电纸书原生纯黑白书架打开本机书库' button in SettingsActivity")
-    log(
-        f"Tapping '以电纸书原生纯黑白书架打开本机书库' at ({local_eink_btn['cx']}, {local_eink_btn['cy']}) ..."
-    )
-    adb.tap(local_eink_btn["cx"], local_eink_btn["cy"])
+    _launch_local_eink_from_standard_settings(adb, xml_path, package, screen_w, screen_h)
 
     eink_resumed = wait_for_resumed_activity(
         adb,
@@ -972,9 +1052,9 @@ def drive_standard_local_eink_roundtrip(
         xml_path,
         MAIN_ACTIVITY_TOKEN,
         timeout_sec=30.0,
-        desc="MainActivity after returning to standard color mode",
+        desc="StandardMihonActivity after returning to standard color mode",
     )
-    log(f"Returned to MainActivity: {return_resumed}")
+    log(f"Returned to StandardMihonActivity: {return_resumed}")
 
     return_ui_state, _ = wait_for_ui_condition(
         adb,
@@ -1011,7 +1091,7 @@ def drive_standard_local_eink_roundtrip(
         xml_path,
         MAIN_ACTIVITY_TOKEN,
         timeout_sec=10.0,
-        desc="MainActivity active after standard color mode render",
+        desc="StandardMihonActivity active after standard color mode render",
     )
     svc_after_return = wait_for_reader_service_alive(
         adb,

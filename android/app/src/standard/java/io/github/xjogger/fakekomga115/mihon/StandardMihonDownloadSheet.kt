@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -35,6 +36,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.xjogger.fakekomga115.offline.OfflineBatchPlanner
 import io.github.xjogger.fakekomga115.offline.OfflineBatchPreset
+import io.github.xjogger.fakekomga115.offline.OfflineBookManifest
 import io.github.xjogger.fakekomga115.offline.OfflineDownloadRequest
 import io.github.xjogger.fakekomga115.offline.OfflineDownloadStatus
 import io.github.xjogger.fakekomga115.offline.OfflineQualityMode
@@ -207,4 +209,46 @@ internal fun StandardMihonDownloadSheet(
             }
         }
     }
+}
+
+@Composable
+internal fun SingleBookOfflineActionDialog(
+    book: MihonBook,
+    manifest: OfflineBookManifest?,
+    onDownload: () -> Unit,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
+    onOpenOffline: () -> Unit,
+    onDelete: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(book.title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+        text = {
+            val statusLine = when (manifest?.status) {
+                OfflineDownloadStatus.COMPLETED -> "${mtr(MihonText.DOWNLOADS)} · ${formatMihonBytes(manifest.bytesOnDisk)}"
+                OfflineDownloadStatus.DOWNLOADING, OfflineDownloadStatus.QUEUED -> "${manifest.downloadedPages}/${manifest.totalPages}"
+                OfflineDownloadStatus.PAUSED -> mtr(MihonText.PAUSED)
+                OfflineDownloadStatus.FAILED -> manifest.errorMessage.ifBlank { mtr(MihonText.DOWNLOAD_FAILED) }
+                null -> mtr(MihonText.NOT_CACHED_YET)
+            }
+            Text(statusLine)
+        },
+        confirmButton = {
+            when (manifest?.status) {
+                OfflineDownloadStatus.COMPLETED -> TextButton(onClick = onOpenOffline) { Text(mtr(MihonText.READ_OFFLINE)) }
+                OfflineDownloadStatus.DOWNLOADING, OfflineDownloadStatus.QUEUED -> TextButton(onClick = onPause) { Text(mtr(MihonText.PAUSE)) }
+                OfflineDownloadStatus.PAUSED, OfflineDownloadStatus.FAILED -> TextButton(onClick = onResume) { Text(mtr(MihonText.RESUME)) }
+                null -> TextButton(onClick = onDownload) { Text(mtr(MihonText.DOWNLOAD)) }
+            }
+        },
+        dismissButton = {
+            if (manifest != null) {
+                TextButton(onClick = onDelete) { Text(mtr(MihonText.DELETE), color = MaterialTheme.colorScheme.error) }
+            } else {
+                TextButton(onClick = onDismiss) { Text(mtr(MihonText.CANCEL)) }
+            }
+        },
+    )
 }

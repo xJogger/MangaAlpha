@@ -3,7 +3,11 @@ package io.github.xjogger.fakekomga115.mihon
 
 import android.content.Context
 import androidx.compose.ui.graphics.Color
+import io.github.xjogger.fakekomga115.shell.LocalTestHttpServer
+import io.github.xjogger.fakekomga115.shell.PlatformCookieStore
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
+import kotlinx.coroutines.runBlocking
+import java.util.concurrent.CopyOnWriteArrayList
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -131,7 +135,10 @@ class StandardMihonThemeAndFilterTest {
     }
 
     @Test
-    fun prefsPersistSettingsSafFoldersAndOriginApiKeys() {
+    fun prefsPersistSettingsSafFoldersAndSessionCookieLoginOnly() = runBlocking {
+        PlatformCookieStore.resetMemoryForTest()
+        PlatformCookieStore.init(context)
+        PlatformCookieStore.clearAll()
         val prefs = StandardMihonPrefs(context)
         val updated = prefs.update {
             it.copy(
@@ -148,17 +155,47 @@ class StandardMihonThemeAndFilterTest {
         assertEquals(4, MihonGridDensity.COMPACT.columnsForWidthDp(390))
         assertEquals(6, MihonGridDensity.COMPACT.columnsForWidthDp(640))
 
-        prefs.addSafFolder("content://com.android.externalstorage.documents/tree/primary%3AManga")
-        prefs.setApiKeyForOrigin("https://manga.example.com/", "ma_test_key_123")
+        val folder = "content://com.android.externalstorage.documents/tree/primary%3AManga"
+        prefs.addSafFolder(folder)
 
         val reloaded = StandardMihonPrefs(context)
         assertEquals(MihonThemeMode.DARK, reloaded.load().themeMode)
         assertTrue(reloaded.load().amoledPureBlack)
-        assertEquals(1, reloaded.load().safFolders.size)
-        assertEquals("ma_test_key_123", reloaded.apiKeyForOrigin("https://manga.example.com"))
+        assertEquals(listOf(folder), reloaded.load().safFolders)
+        reloaded.removeSafFolder(folder)
+        assertTrue(reloaded.load().safFolders.isEmpty())
 
-        reloaded.clearApiKeyForOrigin("https://manga.example.com")
-        assertEquals("", reloaded.apiKeyForOrigin("https://manga.example.com"))
+        // Session-cookie single source of truth (P0-1): login persists session cookie and never sends X-API-Key.
+        val seenApiKeyHeaders = CopyOnWriteArrayList<String>()
+        val seenCookies = CopyOnWriteArrayList<String>()
+        LocalTestHttpServer { req ->
+            req.header("X-API-Key")?.let(seenApiKeyHeaders::add)
+            req.header("Cookie")?.let(seenCookies::add)
+            when {
+                req.path == "/admin/api/auth/login" && req.method == "POST" ->
+                    LocalTestHttpServer.Response(200, "OK")
+                        .setHeader("Content-Type", "application/json")
+                        .setHeader("Set-Cookie", "fk115_session=cookie-login-ok; Path=/; HttpOnly")
+                        .body("""{"ok":true}""")
+                req.path == "/admin/api/auth/status" ->
+                    LocalTestHttpServer.Response(200, "OK")
+                        .setHeader("Content-Type", "application/json")
+                        .body("""{"claimed":true,"authenticated":true,"userId":"u-cookie","username":"reader","isAdmin":false}""")
+                else -> LocalTestHttpServer.Response(404, "Not Found")
+            }
+        }.use { server ->
+            val origin = ServerOrigin.parse(server.url())
+            val api = StandardMihonApi(origin)
+            val status = api.login("reader", "secret")
+            assertTrue(status.authenticated)
+            assertEquals("u-cookie", status.userId)
+            assertTrue("Must never emit X-API-Key header", seenApiKeyHeaders.isEmpty())
+            assertTrue(
+                "Subsequent authStatus must authenticate via stored session cookie",
+                seenCookies.any { it.contains("fk115_session=cookie-login-ok") },
+            )
+        }
+        PlatformCookieStore.resetMemoryForTest()
     }
 
     @Test

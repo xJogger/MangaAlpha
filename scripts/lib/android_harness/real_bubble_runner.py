@@ -65,7 +65,7 @@ SERIES_TITLE = "RealBubbleCorpus"
 BOOK_TITLE = "RealBubbleTest"
 USERNAME = "bubbleadmin"
 PACKAGE_NAME = "io.github.xjogger.mangaalpha"
-MAIN_ACTIVITY = "io.github.xjogger.mangaalpha/io.github.xjogger.fakekomga115.MainActivity"
+MAIN_ACTIVITY = "io.github.xjogger.mangaalpha/io.github.xjogger.fakekomga115.mihon.StandardMihonActivity"
 READER_ACTIVITY_TOKEN = "NativeReaderActivity"
 
 REMOTE_SHOT = "/data/local/tmp/ma_rb_shot.png"

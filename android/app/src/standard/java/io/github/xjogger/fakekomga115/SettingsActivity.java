@@ -661,7 +661,7 @@ public final class SettingsActivity extends Activity {
     private void openViewer() {
         Class<?> target = bootstrap != null && bootstrap.isEinkMode()
                 ? EinkBookshelfActivity.class
-                : MainActivity.class;
+                : io.github.xjogger.fakekomga115.mihon.StandardMihonActivity.class;
         startActivity(new Intent(this, target)
                 .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
         finish();

@@ -292,6 +292,7 @@ internal fun LibrarySeriesGridCard(
                 resource = MihonCoverResource.SERIES,
                 itemId = series.id,
                 userId = userId,
+                version = series.lastModified,
                 contentDescription = series.title,
                 modifier = Modifier.fillMaxSize(),
             )

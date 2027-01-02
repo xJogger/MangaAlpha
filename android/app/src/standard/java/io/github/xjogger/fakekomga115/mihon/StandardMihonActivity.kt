@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 package io.github.xjogger.fakekomga115.mihon
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
@@ -16,17 +18,13 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -37,8 +35,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import io.github.xjogger.fakekomga115.EinkBookshelfActivity
+import io.github.xjogger.fakekomga115.MainActivity
 import io.github.xjogger.fakekomga115.ReaderService
 import io.github.xjogger.fakekomga115.eink.EinkDownloadedEpub
 import io.github.xjogger.fakekomga115.eink.EinkEpubExporter
@@ -54,11 +52,15 @@ import io.github.xjogger.fakekomga115.offline.OfflineScopeKey
 import io.github.xjogger.fakekomga115.offline.OfflineSeriesSummary
 import io.github.xjogger.fakekomga115.offline.OfflineStorageStats
 import io.github.xjogger.fakekomga115.reader.data.ReaderProgressReplayer
+import io.github.xjogger.fakekomga115.reader.data.SharedPreferencesProgressQueueStore
+import io.github.xjogger.fakekomga115.reader.data.progressOriginKey
 import io.github.xjogger.fakekomga115.shell.AppBootstrapPrefs
 import io.github.xjogger.fakekomga115.shell.DiagnosticsLog
 import io.github.xjogger.fakekomga115.shell.EmbeddedServerBinding
 import io.github.xjogger.fakekomga115.shell.EndpointSession
+import io.github.xjogger.fakekomga115.shell.OriginWebRequests
 import io.github.xjogger.fakekomga115.shell.PlatformCookieStore
+import io.github.xjogger.fakekomga115.shell.PublicDownloadStore
 import io.github.xjogger.fakekomga115.shell.ReaderPreferences
 import io.github.xjogger.fakekomga115.shell.ServerHttp
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
@@ -73,8 +75,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import mobile.Instance
 
 /**
@@ -103,6 +107,12 @@ class StandardMihonActivity : AppCompatActivity() {
     private var activeScopeKey by mutableStateOf<OfflineScopeKey?>(null)
     private var stage by mutableStateOf<MihonAppStage>(MihonAppStage.Checking(""))
     private var authBusy by mutableStateOf(false)
+    private var accountTransitionInProgress by mutableStateOf(false)
+    private var lastAuthenticatedUserId: String = ""
+    private var awaitingAdminWebViewReturn: Boolean = false
+    private var pendingOpenSettingsTab: Boolean = false
+    private var coldStartBootstrapPending: Boolean = false
+    private var pendingSavePageFavorite: MihonPageFavorite? = null
 
     private var activeTab by mutableStateOf(MihonBottomTab.HOME)
     private var favoritesSubTab by mutableStateOf(MihonFavoritesSubTab.COLLECTIONS)
@@ -116,13 +126,30 @@ class StandardMihonActivity : AppCompatActivity() {
     private var pendingTofuError by mutableStateOf<TofuCertificateUntrustedException?>(null)
     private var pendingTofuRetry: (() -> Unit)? = null
     private var connectJob: Job? = null
+    private var authTransitionJob: Job? = null
+    private var resumeVerifyJob: Job? = null
+
+    private val pageFavoriteStoragePermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            val pending = pendingSavePageFavorite ?: return@registerForActivityResult
+            pendingSavePageFavorite = null
+            if (granted) {
+                data.savePageFavoriteImage(pending)
+            } else {
+                Toast.makeText(this, MihonStrings.tr(MihonText.STORAGE_PERMISSION_DENIED), Toast.LENGTH_LONG).show()
+            }
+        }
 
     private val safFolderPicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri == null) return@registerForActivityResult
         try {
             contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            mihonPrefs.addSafFolder(uri.toString())
+            val uriStr = uri.toString()
+            mihonPrefs.addSafFolder(uriStr)
             Toast.makeText(this, MihonStrings.tr(MihonText.SAF_AUTHORIZED), Toast.LENGTH_LONG).show()
+            if (isLocalMode && authStatus?.isAdmin == true && activeOrigin != null) {
+                openAdminWebPath("${AdminWebViewActivity.PATH_ADMIN}?tab=libraries", pendingSafUri = uriStr)
+            }
         } catch (_: SecurityException) {
             DiagnosticsLog.append(this, "error", "android_saf", "mihon_pick_folder", "SECURITY_EXCEPTION", "")
             Toast.makeText(this, MihonStrings.tr(MihonText.SAF_PERM_FAILED), Toast.LENGTH_LONG).show()
@@ -154,7 +181,6 @@ class StandardMihonActivity : AppCompatActivity() {
             context = this,
             deviceId = bootstrap.deviceId(),
             isLocalProvider = { isLocalMode },
-            apiKeyProvider = { activeOrigin?.let { mihonPrefs.apiKeyForOrigin(it.url) }.orEmpty() },
         )
         data = StandardMihonDataController(
             context = this,
@@ -172,6 +198,7 @@ class StandardMihonActivity : AppCompatActivity() {
 
         if (redirectToEinkIfEnabled()) return
 
+        handleOpenSettingsIntent(intent)
         registerBackHandler()
         registerNetworkCallback()
         uiScope.launch(Dispatchers.IO) { UpdateInstaller.cleanupStaleApks(applicationContext, null) }
@@ -180,25 +207,62 @@ class StandardMihonActivity : AppCompatActivity() {
         bootstrapSession()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleOpenSettingsIntent(intent)
+    }
+
     override fun onResume() {
         super.onResume()
         if (redirectToEinkIfEnabled()) return
         AppStrings.init(this)
-        activeOrigin?.let { PlatformCookieStore.reconcileWithCookieManager(it.url) }
-        replayPendingProgress()
+        val returnedFromAdmin = awaitingAdminWebViewReturn
+        awaitingAdminWebViewReturn = false
+        activeOrigin?.let { orig ->
+            PlatformCookieStore.reconcileWithCookieManager(orig.url)
+            if (!isLocalMode) OriginWebRequests.syncRemoteCacheOwner(this, orig, false)
+        }
+        if (returnedFromAdmin) {
+            verifySessionAfterAdminReturn()
+        } else {
+            replayPendingProgress()
+        }
         if (stage == MihonAppStage.MainShell) {
             if (!isLocalMode) refreshAutoUpdateBanner()
             refreshLocalServerUiSnapshot()
         }
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW && ::coverLoader.isInitialized) {
+            coverLoader.evictMemoryForReader()
+        }
+    }
+
     override fun onDestroy() {
+        connectJob?.cancel()
+        authTransitionJob?.cancel()
+        resumeVerifyJob?.cancel()
         unregisterNetworkCallback()
         localBinding?.close()
         localBinding = null
         coverLoader.evictMemoryForReader()
         uiScope.cancel()
         super.onDestroy()
+    }
+
+    private fun handleOpenSettingsIntent(intent: Intent?) {
+        if (intent == null || MainActivity.ACTION_OPEN_SETTINGS != intent.action) return
+        intent.action = Intent.ACTION_MAIN
+        if (stage == MihonAppStage.MainShell) {
+            pendingOpenSettingsTab = false
+            overlayRoute = MihonOverlayRoute.None
+            selectBottomTab(MihonBottomTab.SETTINGS)
+        } else {
+            pendingOpenSettingsTab = true
+        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -282,7 +346,9 @@ class StandardMihonActivity : AppCompatActivity() {
         val offlineStats = remember(scopedQueue.books, scopeHash, availableDiskBytes) {
             OfflineStorageStats.fromManifests(scopeHash, scopedQueue.books, availableDiskBytes)
         }
-        val hasColdOffline = remember(stage) { findColdOfflineScope() != null }
+        val hasColdOffline = remember(stage, accountTransitionInProgress) {
+            if (accountTransitionInProgress) false else findColdOfflineScope() != null
+        }
 
         MangaAlphaMihonTheme(themeMode = mihonSettings.themeMode, amoledPureBlack = mihonSettings.amoledPureBlack) {
             when (val cur = stage) {
@@ -311,7 +377,6 @@ class StandardMihonActivity : AppCompatActivity() {
                     busy = authBusy,
                     hasOfflineFallback = hasColdOffline,
                     onLoginPassword = ::performPasswordLogin,
-                    onLoginApiKey = ::performApiKeyLogin,
                     onSwitchServer = ::switchToSetupStage,
                     onOpenOfflineShelf = ::enterOfflineShelfFromColdStart,
                 )
@@ -423,6 +488,7 @@ class StandardMihonActivity : AppCompatActivity() {
                     collections = data.favoritesState.collections,
                     onBack = { overlayRoute = MihonOverlayRoute.None },
                     onRefresh = { data.loadSeriesDetail(overlay.seriesId) },
+                    onLoadMoreBooks = data::loadMoreSeriesBooks,
                     onAuthorClick = ::jumpToLibraryWithAuthor,
                     onGenreClick = ::jumpToLibraryWithGenre,
                     onTagClick = ::jumpToLibraryWithTag,
@@ -446,7 +512,7 @@ class StandardMihonActivity : AppCompatActivity() {
                     onBack = { overlayRoute = MihonOverlayRoute.None },
                     onRefresh = { data.loadHistory(reset = true) },
                     onLoadMore = { data.loadHistory(reset = false) },
-                    onResumeBook = { book -> openOnlineBook(book, book.resumePage) },
+                    onResumeBook = { book -> openOnlineBook(book, 0) },
                     onOpenSeries = ::openSeriesDetail,
                     onDeleteProgress = data::deleteHistoryBookProgress,
                 )
@@ -493,7 +559,7 @@ class StandardMihonActivity : AppCompatActivity() {
                             homeUpdateBannerVersion?.let { AutoUpdateChecker.dismissVersion(this@StandardMihonActivity, it) }
                             homeUpdateBannerVersion = null
                         },
-                        onResumeBook = { book -> openOnlineBook(book, book.resumePage) },
+                        onResumeBook = { book -> openOnlineBook(book, 0) },
                         onOpenSeries = ::openSeriesDetail,
                     )
                     MihonBottomTab.LIBRARY -> StandardMihonLibraryScreen(
@@ -537,7 +603,7 @@ class StandardMihonActivity : AppCompatActivity() {
                         onOpenReadList = data::openReadList,
                         onCloseReadList = data::closeReadList,
                         onOpenSeries = ::openSeriesDetail,
-                        onOpenOnlineBook = { book -> openOnlineBook(book, book.resumePage) },
+                        onOpenOnlineBook = { book -> openOnlineBook(book, 0) },
                         onLoadMorePageFavorites = { data.loadPageFavorites(reset = false) },
                         onJumpPageFavorite = { fav ->
                             val synthetic = MihonBook(
@@ -548,9 +614,9 @@ class StandardMihonActivity : AppCompatActivity() {
                                 title = fav.bookTitle,
                                 readPage = fav.pageNumber,
                             )
-                            openOnlineBook(synthetic, fav.pageNumber)
+                            openOnlineBook(synthetic, fav.pageNumber.coerceAtLeast(1))
                         },
-                        onSavePageFavoriteOriginal = data::savePageFavoriteImage,
+                        onSavePageFavoriteOriginal = ::requestSavePageFavoriteOriginal,
                         onDeletePageFavorite = data::deletePageFavorite,
                         onOpenOfflineBook = ::openOfflineBook,
                         onPauseOfflineBook = { m -> activeScopeKey?.let { offlineManager.pauseBook(it.scopeHash, m.bookId) } },
@@ -582,6 +648,9 @@ class StandardMihonActivity : AppCompatActivity() {
                         onStartLocalServer = ::enableLocalEmbeddedMode,
                         onStopLocalServer = ::stopLocalEmbeddedServer,
                         onPickSafFolder = { runCatching { safFolderPicker.launch(null) } },
+                        onOpenAdminWithSafFolder = { uri ->
+                            openAdminWebPath("${AdminWebViewActivity.PATH_ADMIN}?tab=libraries", pendingSafUri = uri)
+                        },
                         onToggleLan = ::applyLanSettings,
                         onCopyLanUrl = ::copyTextToClipboard,
                         onOpenAdminWeb = { path -> openAdminWebPath(path) },
@@ -624,25 +693,27 @@ class StandardMihonActivity : AppCompatActivity() {
             isLocal = isLocalMode,
             deviceId = bootstrap.deviceId(),
             userIdProvider = { authStatus?.userId ?: activeScopeKey?.userId.orEmpty() },
-            apiKeyProvider = { mihonPrefs.apiKeyForOrigin(origin.url) },
         )
     }
 
     private fun bootstrapSession() {
         when (bootstrap.mode()) {
             AppBootstrapPrefs.Mode.LOCAL -> {
+                coldStartBootstrapPending = true
                 isLocalMode = true
                 stage = MihonAppStage.Checking(MihonStrings.tr(MihonText.STARTING_LOCAL))
                 startAndBindLocalServer()
             }
             AppBootstrapPrefs.Mode.REMOTE -> {
+                coldStartBootstrapPending = false
                 isLocalMode = false
                 val remote = bootstrap.remoteUrl()
                 val parsed = runCatching { ServerOrigin.parse(remote) }.getOrNull()
                 if (parsed == null) stage = MihonAppStage.Setup(initialUrl = remote)
-                else probeServerAndEnter(parsed, local = false)
+                else probeServerAndEnter(parsed, local = false, allowColdOfflineFallback = true)
             }
             AppBootstrapPrefs.Mode.UNSET -> {
+                coldStartBootstrapPending = false
                 isLocalMode = false
                 stage = MihonAppStage.Setup(initialUrl = bootstrap.remoteUrl())
             }
@@ -656,13 +727,27 @@ class StandardMihonActivity : AppCompatActivity() {
             stage = MihonAppStage.Setup(initialUrl = rawUrl, errorMessage = e.message?.let(MihonStrings::tr))
             return
         }
+        coldStartBootstrapPending = false
+        val prevOrigin = activeOrigin
+        if (prevOrigin != null && prevOrigin.url != parsed.url) {
+            unbindAllOfflineScopesAndClearLast()
+            OriginWebRequests.syncRemoteCacheOwner(this, prevOrigin, false)
+            clearInMemorySessionUiState()
+        }
         bootstrap.useRemote(parsed.url)
         disconnectLocalServer(stopService = true)
         isLocalMode = false
-        probeServerAndEnter(parsed, local = false)
+        probeServerAndEnter(parsed, local = false, allowColdOfflineFallback = false)
     }
 
     private fun enableLocalEmbeddedMode() {
+        coldStartBootstrapPending = false
+        val prevOrigin = activeOrigin
+        if (!isLocalMode && prevOrigin != null) {
+            unbindAllOfflineScopesAndClearLast()
+            OriginWebRequests.syncRemoteCacheOwner(this, prevOrigin, false)
+            clearInMemorySessionUiState()
+        }
         bootstrap.useLocal(false)
         isLocalMode = true
         stage = MihonAppStage.Checking(MihonStrings.tr(MihonText.STARTING_LOCAL))
@@ -711,7 +796,9 @@ class StandardMihonActivity : AppCompatActivity() {
             PlatformCookieStore.setCookie(parsed.url, "${ServerHttp.GUARD}=$token; Path=/; HttpOnly; SameSite=Lax")
         }
         if (activeOrigin?.url != parsed.url || stage !is MihonAppStage.MainShell) {
-            probeServerAndEnter(parsed, local = true)
+            val allowFallback = coldStartBootstrapPending
+            coldStartBootstrapPending = false
+            probeServerAndEnter(parsed, local = true, allowColdOfflineFallback = allowFallback)
         }
     }
 
@@ -740,8 +827,13 @@ class StandardMihonActivity : AppCompatActivity() {
         binder.applyLanConfig(enabled, port) { refreshLocalServerUiSnapshot() }
     }
 
-    private fun probeServerAndEnter(origin: ServerOrigin, local: Boolean) {
+    private fun probeServerAndEnter(
+        origin: ServerOrigin,
+        local: Boolean,
+        allowColdOfflineFallback: Boolean = false,
+    ) {
         connectJob?.cancel()
+        resumeVerifyJob?.cancel()
         activeOrigin = origin
         isLocalMode = local
         authBusy = true
@@ -760,11 +852,15 @@ class StandardMihonActivity : AppCompatActivity() {
             } catch (tofu: TofuCertificateUntrustedException) {
                 authBusy = false
                 pendingTofuError = tofu
-                pendingTofuRetry = { probeServerAndEnter(origin, local) }
+                pendingTofuRetry = { probeServerAndEnter(origin, local, allowColdOfflineFallback) }
                 stage = MihonAppStage.Setup(initialUrl = origin.url)
             } catch (err: Throwable) {
                 authBusy = false
-                val coldOffline = findColdOfflineScope()
+                val coldOffline = if (allowColdOfflineFallback) {
+                    findColdOfflineScope()?.takeIf { it.originUrl == origin.url && it.isLocal == local }
+                } else {
+                    null
+                }
                 if (coldOffline != null) {
                     enterOfflineModeInShell(coldOffline, err.message ?: MihonStrings.tr(MihonText.SERVER_UNREACHABLE))
                 } else {
@@ -780,7 +876,6 @@ class StandardMihonActivity : AppCompatActivity() {
         authBusy = true
         uiScope.launch {
             try {
-                mihonPrefs.clearApiKeyForOrigin(origin.url)
                 val status = api.login(username, password)
                 authBusy = false
                 if (status.authenticated) enterAuthenticatedShell(origin, isLocalMode, status)
@@ -798,38 +893,144 @@ class StandardMihonActivity : AppCompatActivity() {
         }
     }
 
-    private fun performApiKeyLogin(rawKey: String) {
-        val origin = activeOrigin ?: return
-        val api = currentApi() ?: return
-        val trimmed = rawKey.trim()
-        authBusy = true
-        uiScope.launch {
-            try {
-                val status = api.authStatus(explicitApiKey = trimmed)
-                authBusy = false
-                if (status.authenticated && status.userId.isNotBlank()) {
-                    mihonPrefs.setApiKeyForOrigin(origin.url, trimmed)
-                    enterAuthenticatedShell(origin, isLocalMode, status)
-                } else {
-                    stage = MihonAppStage.Login(origin.url, isLocalMode, MihonStrings.tr(MihonText.API_KEY_INVALID))
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (err: Throwable) {
-                authBusy = false
-                stage = MihonAppStage.Login(origin.url, isLocalMode, err.message ?: MihonStrings.tr(MihonText.API_KEY_FAILED))
-            }
-        }
-    }
-
     private fun enterAuthenticatedShell(origin: ServerOrigin, local: Boolean, status: MihonAuthStatus) {
+        val prevUserId = authStatus?.userId?.ifBlank { null }
+            ?: activeScopeKey?.userId?.ifBlank { null }
+            ?: lastAuthenticatedUserId
+        val prevOriginUrl = activeScopeKey?.serverOrigin.orEmpty()
+        val identityChanged = (prevUserId.isNotBlank() && prevUserId != status.userId) ||
+            (prevOriginUrl.isNotBlank() && prevOriginUrl != origin.url)
+        if (identityChanged) {
+            unbindAllOfflineScopesAndClearLast()
+            clearInMemorySessionUiState()
+        }
         authStatus = status
+        lastAuthenticatedUserId = status.userId
         stage = MihonAppStage.MainShell
+        val session = ReaderPreferences.Session(origin, local)
+        ReaderPreferences.noteIdentity(session, status.userId, status.isAdmin, true)
+        if (!local) OriginWebRequests.syncRemoteCacheOwner(this, origin, false)
         bindOfflineScope(origin, local, status.userId, status.username)
+        if (pendingOpenSettingsTab) {
+            pendingOpenSettingsTab = false
+            overlayRoute = MihonOverlayRoute.None
+            activeTab = MihonBottomTab.SETTINGS
+        }
         uiScope.launch { currentApi()?.registerDevice("${Build.MANUFACTURER} ${Build.MODEL}") }
         replayPendingProgress()
         refreshAutoUpdateBanner()
         data.loadInitialShellData()
+    }
+
+    private fun verifySessionAfterAdminReturn() {
+        val orig = activeOrigin ?: return
+        val local = isLocalMode
+        val api = currentApi() ?: return
+        resumeVerifyJob?.cancel()
+        resumeVerifyJob = uiScope.launch {
+            try {
+                val status = api.authStatus()
+                if (activeOrigin?.url != orig.url || isLocalMode != local) return@launch
+                applyAdminReturnAuthStatus(orig, local, status)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                if (stage == MihonAppStage.MainShell && !hasSessionCookie(orig, local)) {
+                    resetAccountToLoginAfterWebViewLogout(orig, local)
+                }
+            }
+        }
+    }
+
+    private fun applyAdminReturnAuthStatus(orig: ServerOrigin, local: Boolean, status: MihonAuthStatus) {
+        if (!status.claimed) {
+            unbindAllOfflineScopesAndClearLast()
+            clearOriginCookiesAndCacheOwner(orig, local, localGuardToken)
+            clearInMemorySessionUiState()
+            stage = MihonAppStage.Setup(initialUrl = orig.url, unclaimedOriginUrl = orig.url)
+            return
+        }
+        if (!status.authenticated) {
+            resetAccountToLoginAfterWebViewLogout(orig, local)
+            return
+        }
+        val prevUserId = authStatus?.userId?.ifBlank { null }
+            ?: activeScopeKey?.userId?.ifBlank { null }
+            ?: lastAuthenticatedUserId
+        if (stage != MihonAppStage.MainShell || prevUserId != status.userId) {
+            enterAuthenticatedShell(orig, local, status)
+            return
+        }
+        authStatus = status
+        ReaderPreferences.noteIdentity(ReaderPreferences.Session(orig, local), status.userId, status.isAdmin, true)
+        replayPendingProgress()
+        data.loadAccountAndLibraries()
+    }
+
+    private fun resetAccountToLoginAfterWebViewLogout(orig: ServerOrigin, local: Boolean) {
+        unbindAllOfflineScopesAndClearLast()
+        clearOriginCookiesAndCacheOwner(orig, local, localGuardToken)
+        clearInMemorySessionUiState()
+        stage = MihonAppStage.Login(orig.url, local)
+    }
+
+    private fun hasSessionCookie(origin: ServerOrigin, local: Boolean): Boolean {
+        val header = ServerHttp.cookies(EndpointSession(origin, local), "${origin.url}/")
+        return header.contains("fk115_session=") || header.contains("KOMGA-SESSION=")
+    }
+
+    private fun unbindAllOfflineScopesAndClearLast() {
+        val activeHash = activeScopeKey?.scopeHash.orEmpty()
+        val managerHash = offlineManager.currentScopeHash()
+        if (activeHash.isNotEmpty()) offlineManager.unbindScope(activeHash)
+        if (managerHash.isNotEmpty() && managerHash != activeHash) offlineManager.unbindScope(managerHash)
+        offlineManager.prefs.clearLastScope()
+        activeScopeKey = null
+    }
+
+    private fun clearOriginCookiesAndCacheOwner(origin: ServerOrigin?, local: Boolean, guard: String?) {
+        if (origin != null) {
+            PlatformCookieStore.clearOrigin(origin)
+            OriginWebRequests.syncRemoteCacheOwner(this, origin, false)
+            if (local && !guard.isNullOrBlank()) {
+                PlatformCookieStore.setCookie(origin.url, "${ServerHttp.GUARD}=$guard; Path=/; HttpOnly; SameSite=Lax")
+            }
+        } else {
+            OriginWebRequests.syncRemoteCacheOwner(this, null, false)
+        }
+    }
+
+    private fun clearInMemorySessionUiState() {
+        coverLoader.evictMemoryForReader()
+        data.clearAccountState()
+        pendingSavePageFavorite = null
+        authStatus = null
+        lastAuthenticatedUserId = ""
+        overlayRoute = MihonOverlayRoute.None
+        activeTab = MihonBottomTab.HOME
+    }
+
+    private suspend fun flushProgressBeforeAccountChange(origin: ServerOrigin, local: Boolean, userId: String) {
+        if (userId.isBlank()) return
+        val session = ReaderPreferences.Session(origin, local)
+        if (!session.current()) return
+        val store = SharedPreferencesProgressQueueStore.forContext(this)
+        val key = progressOriginKey(origin, local)
+        if (!store.hasPending(key, userId)) return
+        withTimeoutOrNull(PROGRESS_FLUSH_TIMEOUT_MS) {
+            val job = ReaderProgressReplayer.replayIfPending(
+                store = store,
+                session = session,
+                userId = userId,
+                deviceId = bootstrap.deviceId(),
+                callback = null,
+            )
+            if (job != null) {
+                job.join()
+            } else {
+                while (store.hasPending(key, userId)) delay(100L)
+            }
+        }
     }
 
     private fun bindOfflineScope(origin: ServerOrigin, local: Boolean, userId: String, username: String) {
@@ -843,11 +1044,13 @@ class StandardMihonActivity : AppCompatActivity() {
         offlineManager.bindScope(scope, EndpointSession(origin, local), bootstrap.deviceId())
     }
 
-    private fun findColdOfflineScope(): OfflineLastScopeRecord? =
-        offlineManager.prefs.loadLastScope()?.takeIf { rec ->
+    private fun findColdOfflineScope(): OfflineLastScopeRecord? {
+        if (accountTransitionInProgress) return null
+        return offlineManager.prefs.loadLastScope()?.takeIf { rec ->
             val key = rec.toScopeKey()
             key.isValid && offlineManager.store.hasAnyOfflineBooks(key.scopeHash)
         }
+    }
 
     private fun enterOfflineShelfFromColdStart() {
         val rec = findColdOfflineScope() ?: return
@@ -868,35 +1071,62 @@ class StandardMihonActivity : AppCompatActivity() {
     }
 
     private fun switchToSetupStage() {
-        activeScopeKey?.scopeHash?.takeIf { it.isNotEmpty() }?.let { offlineManager.unbindScope(it) }
-        overlayRoute = MihonOverlayRoute.None
-        stage = MihonAppStage.Setup(initialUrl = activeOrigin?.url ?: bootstrap.remoteUrl())
+        val initialUrl = activeOrigin?.url ?: bootstrap.remoteUrl()
+        runAccountExitTransition(
+            message = MihonStrings.tr(MihonText.SWITCHING_SERVER),
+            clearOfflineCache = false,
+            nextStage = { _, _ -> MihonAppStage.Setup(initialUrl = initialUrl) },
+        )
     }
 
     private fun performLogout(clearOfflineCache: Boolean) {
+        runAccountExitTransition(
+            message = MihonStrings.tr(MihonText.SIGNING_OUT),
+            clearOfflineCache = clearOfflineCache,
+            nextStage = { orig, local ->
+                if (orig != null) MihonAppStage.Login(orig.url, local) else MihonAppStage.Setup()
+            },
+        )
+    }
+
+    private fun runAccountExitTransition(
+        message: String,
+        clearOfflineCache: Boolean,
+        nextStage: (ServerOrigin?, Boolean) -> MihonAppStage,
+    ) {
         val orig = activeOrigin
         val scopeHash = activeScopeKey?.scopeHash.orEmpty()
         val local = isLocalMode
         val guard = localGuardToken
-        uiScope.launch {
-            runCatching { currentApi()?.logout() }
-            if (orig != null) {
-                PlatformCookieStore.clearOrigin(orig)
-                mihonPrefs.clearApiKeyForOrigin(orig.url)
-                if (local && !guard.isNullOrBlank()) {
-                    PlatformCookieStore.setCookie(orig.url, "${ServerHttp.GUARD}=$guard; Path=/; HttpOnly; SameSite=Lax")
+        val userId = authStatus?.userId ?: activeScopeKey?.userId.orEmpty()
+        connectJob?.cancel()
+        resumeVerifyJob?.cancel()
+        authTransitionJob?.cancel()
+        accountTransitionInProgress = true
+        unbindAllOfflineScopesAndClearLast()
+        overlayRoute = MihonOverlayRoute.None
+        stage = MihonAppStage.Checking(message)
+        authTransitionJob = uiScope.launch {
+            try {
+                if (orig != null) {
+                    flushProgressBeforeAccountChange(orig, local, userId)
+                    try {
+                        withTimeoutOrNull(LOGOUT_TIMEOUT_MS) { currentApi()?.logout() }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        // Proceed with local cleanup even if server is unreachable.
+                    }
                 }
+                if (clearOfflineCache && scopeHash.isNotEmpty()) {
+                    withContext(Dispatchers.IO) { offlineManager.clearScope(scopeHash) }
+                }
+                clearOriginCookiesAndCacheOwner(orig, local, guard)
+                clearInMemorySessionUiState()
+                stage = nextStage(orig, local)
+            } finally {
+                accountTransitionInProgress = false
             }
-            if (scopeHash.isNotEmpty()) {
-                offlineManager.unbindScope(scopeHash)
-                if (clearOfflineCache) offlineManager.clearScope(scopeHash)
-            }
-            offlineManager.prefs.clearLastScope()
-            activeScopeKey = null
-            authStatus = null
-            data.clearAccountState()
-            overlayRoute = MihonOverlayRoute.None
-            stage = if (orig != null) MihonAppStage.Login(orig.url, local) else MihonAppStage.Setup()
         }
     }
 
@@ -976,10 +1206,14 @@ class StandardMihonActivity : AppCompatActivity() {
         if (manifest.mediaKind == OfflineMediaKind.EPUB_REFLOW) {
             uiScope.launch {
                 val prepared = withContext(Dispatchers.IO) {
-                    runCatching {
+                    try {
                         OfflinePageDataSource(offlineManager.store, scope)
                             .prepareOfflineEpubForExternalViewer(this@StandardMihonActivity, manifest.bookId)
-                    }.getOrNull()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        null
+                    }
                 }
                 if (prepared == null) {
                     Toast.makeText(this@StandardMihonActivity, MihonStrings.tr(MihonText.OFFLINE_EPUB_MISSING), Toast.LENGTH_SHORT).show()
@@ -999,10 +1233,25 @@ class StandardMihonActivity : AppCompatActivity() {
         startActivityForResult(intent, StandardMihonLaunchHelpers.REQUEST_NATIVE_READER)
     }
 
-    private fun openAdminWebPath(path: String, overrideOriginUrl: String? = null) {
+    private fun requestSavePageFavoriteOriginal(item: MihonPageFavorite) {
+        if (PublicDownloadStore.requiresLegacyStoragePermission(this)) {
+            pendingSavePageFavorite = item
+            pageFavoriteStoragePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            return
+        }
+        data.savePageFavoriteImage(item)
+    }
+
+    private fun openAdminWebPath(
+        path: String,
+        overrideOriginUrl: String? = null,
+        pendingSafUri: String? = null,
+    ) {
         val target = overrideOriginUrl?.let { runCatching { ServerOrigin.parse(it) }.getOrNull() }
             ?: activeOrigin
             ?: return
+        coverLoader.evictMemoryForReader()
+        awaitingAdminWebViewReturn = true
         startActivity(
             AdminWebViewActivity.createIntent(
                 context = this,
@@ -1010,11 +1259,19 @@ class StandardMihonActivity : AppCompatActivity() {
                 isLocal = isLocalMode,
                 targetPath = path,
                 guardToken = localGuardToken,
+                pendingSafUri = pendingSafUri,
             ),
         )
     }
 
     private fun handleSessionExpired() {
+        val activeHash = activeScopeKey?.scopeHash.orEmpty()
+        val managerHash = offlineManager.currentScopeHash()
+        if (activeHash.isNotEmpty()) offlineManager.pauseAll(activeHash)
+        if (managerHash.isNotEmpty() && managerHash != activeHash) offlineManager.pauseAll(managerHash)
+        authStatus?.userId?.takeIf { it.isNotBlank() }?.let { lastAuthenticatedUserId = it }
+        pendingSavePageFavorite = null
+        authStatus = null
         val orig = activeOrigin
         stage = if (orig != null) {
             MihonAppStage.Login(orig.url, isLocalMode, MihonStrings.tr(MihonText.SESSION_EXPIRED))
@@ -1137,66 +1394,9 @@ class StandardMihonActivity : AppCompatActivity() {
             }
         }
     }
-}
 
-@Composable
-private fun TofuTrustDialog(
-    error: TofuCertificateUntrustedException,
-    onTrust: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(if (error.fingerprintChanged) mtr(MihonText.TOFU_TITLE_CHANGED) else mtr(MihonText.TOFU_TITLE_NEW)) },
-        text = {
-            Column {
-                Text(error.originUrl, style = MaterialTheme.typography.bodySmall)
-                Text("SHA-256: ${error.formattedFingerprint()}", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(top = 8.dp))
-            }
-        },
-        confirmButton = { TextButton(onClick = onTrust) { Text(mtr(MihonText.TRUST_CERT)) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(mtr(MihonText.CANCEL)) } },
-    )
-}
-
-@Composable
-private fun SingleBookOfflineActionDialog(
-    book: MihonBook,
-    manifest: OfflineBookManifest?,
-    onDownload: () -> Unit,
-    onPause: () -> Unit,
-    onResume: () -> Unit,
-    onOpenOffline: () -> Unit,
-    onDelete: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(book.title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-        text = {
-            val statusLine = when (manifest?.status) {
-                OfflineDownloadStatus.COMPLETED -> "${mtr(MihonText.DOWNLOADS)} · ${formatMihonBytes(manifest.bytesOnDisk)}"
-                OfflineDownloadStatus.DOWNLOADING, OfflineDownloadStatus.QUEUED -> "${manifest.downloadedPages}/${manifest.totalPages}"
-                OfflineDownloadStatus.PAUSED -> mtr(MihonText.PAUSED)
-                OfflineDownloadStatus.FAILED -> manifest.errorMessage.ifBlank { mtr(MihonText.DOWNLOAD_FAILED) }
-                null -> mtr(MihonText.NOT_CACHED_YET)
-            }
-            Text(statusLine)
-        },
-        confirmButton = {
-            when (manifest?.status) {
-                OfflineDownloadStatus.COMPLETED -> TextButton(onClick = onOpenOffline) { Text(mtr(MihonText.READ_OFFLINE)) }
-                OfflineDownloadStatus.DOWNLOADING, OfflineDownloadStatus.QUEUED -> TextButton(onClick = onPause) { Text(mtr(MihonText.PAUSE)) }
-                OfflineDownloadStatus.PAUSED, OfflineDownloadStatus.FAILED -> TextButton(onClick = onResume) { Text(mtr(MihonText.RESUME)) }
-                null -> TextButton(onClick = onDownload) { Text(mtr(MihonText.DOWNLOAD)) }
-            }
-        },
-        dismissButton = {
-            if (manifest != null) {
-                TextButton(onClick = onDelete) { Text(mtr(MihonText.DELETE), color = MaterialTheme.colorScheme.error) }
-            } else {
-                TextButton(onClick = onDismiss) { Text(mtr(MihonText.CANCEL)) }
-            }
-        },
-    )
+    companion object {
+        private const val PROGRESS_FLUSH_TIMEOUT_MS = 3500L
+        private const val LOGOUT_TIMEOUT_MS = 3000L
+    }
 }

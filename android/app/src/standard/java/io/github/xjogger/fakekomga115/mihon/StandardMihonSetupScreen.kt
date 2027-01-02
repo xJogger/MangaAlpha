@@ -16,11 +16,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -40,6 +40,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import io.github.xjogger.fakekomga115.shell.TofuCertificateUntrustedException
 
 @Composable
 internal fun StandardMihonCheckingScreen(
@@ -275,14 +276,11 @@ internal fun StandardMihonLoginScreen(
     busy: Boolean,
     hasOfflineFallback: Boolean,
     onLoginPassword: (String, String) -> Unit,
-    onLoginApiKey: (String) -> Unit,
     onSwitchServer: () -> Unit,
     onOpenOfflineShelf: () -> Unit,
 ) {
-    var useApiKey by remember { mutableStateOf(false) }
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
-    var apiKey by remember { mutableStateOf("") }
 
     Scaffold { padding ->
         Column(
@@ -307,62 +305,33 @@ internal fun StandardMihonLoginScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = !useApiKey,
-                        onClick = { useApiKey = false },
-                        label = { Text(mtr(MihonText.PASSWORD_LOGIN)) },
-                    )
-                    FilterChip(
-                        selected = useApiKey,
-                        onClick = { useApiKey = true },
-                        label = { Text(mtr(MihonText.API_KEY_LOGIN)) },
-                    )
-                }
-
-                if (!useApiKey) {
-                    OutlinedTextField(
-                        value = username,
-                        onValueChange = { username = it },
-                        label = { Text(mtr(MihonText.USERNAME)) },
-                        singleLine = true,
-                        enabled = !busy,
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = password,
-                        onValueChange = { password = it },
-                        label = { Text(mtr(MihonText.PASSWORD)) },
-                        singleLine = true,
-                        enabled = !busy,
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Password,
-                            imeAction = ImeAction.Done,
-                        ),
-                        keyboardActions = KeyboardActions(onDone = {
-                            if (!busy && username.isNotBlank() && password.isNotEmpty()) {
-                                onLoginPassword(username, password)
-                            }
-                        }),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                } else {
-                    OutlinedTextField(
-                        value = apiKey,
-                        onValueChange = { apiKey = it },
-                        label = { Text("API Key") },
-                        singleLine = true,
-                        enabled = !busy,
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                        keyboardActions = KeyboardActions(onDone = {
-                            if (!busy && apiKey.isNotBlank()) onLoginApiKey(apiKey)
-                        }),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = { username = it },
+                    label = { Text(mtr(MihonText.USERNAME)) },
+                    singleLine = true,
+                    enabled = !busy,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text(mtr(MihonText.PASSWORD)) },
+                    singleLine = true,
+                    enabled = !busy,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Password,
+                        imeAction = ImeAction.Done,
+                    ),
+                    keyboardActions = KeyboardActions(onDone = {
+                        if (!busy && username.isNotBlank() && password.isNotEmpty()) {
+                            onLoginPassword(username, password)
+                        }
+                    }),
+                    modifier = Modifier.fillMaxWidth(),
+                )
 
                 if (!reason.isNullOrBlank()) {
                     Text(
@@ -373,10 +342,8 @@ internal fun StandardMihonLoginScreen(
                 }
 
                 Button(
-                    onClick = {
-                        if (useApiKey) onLoginApiKey(apiKey) else onLoginPassword(username, password)
-                    },
-                    enabled = !busy && if (useApiKey) apiKey.isNotBlank() else (username.isNotBlank() && password.isNotEmpty()),
+                    onClick = { onLoginPassword(username, password) },
+                    enabled = !busy && username.isNotBlank() && password.isNotEmpty(),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     if (busy) {
@@ -403,4 +370,24 @@ internal fun StandardMihonLoginScreen(
             }
         }
     }
+}
+
+@Composable
+internal fun TofuTrustDialog(
+    error: TofuCertificateUntrustedException,
+    onTrust: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (error.fingerprintChanged) mtr(MihonText.TOFU_TITLE_CHANGED) else mtr(MihonText.TOFU_TITLE_NEW)) },
+        text = {
+            Column {
+                Text(error.originUrl, style = MaterialTheme.typography.bodySmall)
+                Text("SHA-256: ${error.formattedFingerprint()}", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(top = 8.dp))
+            }
+        },
+        confirmButton = { TextButton(onClick = onTrust) { Text(mtr(MihonText.TRUST_CERT)) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(mtr(MihonText.CANCEL)) } },
+    )
 }

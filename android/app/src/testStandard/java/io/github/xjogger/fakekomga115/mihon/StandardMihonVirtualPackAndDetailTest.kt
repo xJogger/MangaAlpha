@@ -14,6 +14,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -35,9 +36,13 @@ class StandardMihonVirtualPackAndDetailTest {
             virtualResumeChapterId = "vc-013",
             virtualResumeChapterTitle = "第 13 话",
         )
-        val layout = VirtualPackLayoutHelper.classifySeriesDetailLayout(listOf(pack))
+        val layout = VirtualPackLayoutHelper.classifySeriesDetailLayout(listOf(pack), booksTotal = 1L)
         assertTrue(layout is SeriesDetailPackLayout.SingleMultiChapterPack)
         assertEquals("b-pack-1", (layout as SeriesDetailPackLayout.SingleMultiChapterPack).packBook.id)
+
+        // When booksTotal > 1 (paginated large series), a single loaded pack must NOT misclassify as Case 1.
+        val paginatedLayout = VirtualPackLayoutHelper.classifySeriesDetailLayout(listOf(pack), booksTotal = 5L)
+        assertTrue(paginatedLayout is SeriesDetailPackLayout.MixedOrStandard)
 
         val slices = VirtualPackLayoutHelper.buildChapterRangeSlices(125, chunkSize = 50)
         assertEquals(3, slices.size)
@@ -193,6 +198,80 @@ class StandardMihonVirtualPackAndDetailTest {
 
             api.deletePageFavorite("pf-1")
             assertEquals(listOf(origin.url, origin.url), writeOrigins)
+        }
+    }
+
+    @Test
+    fun resumeTargetUsesPageZeroForVirtualChaptersAndExplicitPageForPageFavorites() {
+        val pack = MihonBook(
+            id = "b-pack-200", seriesId = "s-20", name = "200-300.cbz", title = "200-300",
+            isVirtualPack = true, virtualPackParseState = MihonBook.VIRTUAL_STATE_PARSED,
+            virtualChapterCount = 101, virtualChaptersReadCount = 10,
+            virtualResumeChapterId = "vc-211", virtualResumeChapterTitle = "第 211 话",
+        )
+        val detail = MihonSeriesDetail(
+            series = MihonSeries(id = "s-20", name = "Mixed", title = "Mixed"),
+            books = listOf(pack),
+            booksTotal = 3L,
+            startTargetBookId = "b-pack-200",
+            startTargetPage = 385,
+            startTargetVirtualResumeChapterId = "vc-211",
+            startTargetVirtualResumeChapterTitle = "第 211 话",
+        )
+        val resolved = VirtualPackLayoutHelper.resolveSeriesResumeTarget(detail)
+        assertNotNull(resolved)
+        assertEquals("vc-211", resolved!!.first.id)
+        assertEquals("Virtual chapter resume must pass page=0, never parent absolute page 385", 0, resolved.second)
+        assertEquals(0, resolved.first.readPage)
+
+        val ctx = RuntimeEnvironment.getApplication()
+        val origin = ServerOrigin.parse("https://manga.example.com")
+        val regularIntent = StandardMihonLaunchHelpers.buildOnlineReaderIntent(
+            context = ctx, origin = origin, isLocal = false, userId = "u-1",
+            seriesId = "s-20", bookId = "vc-211", page = 0,
+        )
+        assertEquals("Regular launch must preserve page=0 for NativeReaderActivity resume", 0, regularIntent.getIntExtra("page", -1))
+
+        val favJumpIntent = StandardMihonLaunchHelpers.buildOnlineReaderIntent(
+            context = ctx, origin = origin, isLocal = false, userId = "u-1",
+            seriesId = "s-20", bookId = "vc-211", page = 9,
+        )
+        assertEquals("Explicit page-favorite jump must preserve target page", 9, favJumpIntent.getIntExtra("page", -1))
+    }
+
+    @Test
+    fun seriesDetailSendsBooksLimit200AndLoadsPaginatedBooksOnlySlices() = runBlocking {
+        val seenQueries = CopyOnWriteArrayList<String>()
+        LocalTestHttpServer { req ->
+            seenQueries.add(req.target)
+            when {
+                req.path == "/admin/api/series/s-big/detail" && req.target.contains("booksOnly=1") -> json(
+                    200,
+                    """{"books":[{"id":"b-201","seriesId":"s-big","name":"201.cbz","lastModified":"2027-01-02T00:00:00Z","metadata":{"title":"Vol 201"},"media":{"pagesCount":20}}],"booksTotal":201,"booksOffset":200,"booksLimit":200,"hasMoreBooks":false}""",
+                )
+                req.path == "/admin/api/series/s-big/detail" -> json(
+                    200,
+                    """{"series":{"id":"s-big","name":"Big","lastModified":"2027-01-02T01:00:00Z","metadata":{"title":"Big Series"}},"books":[{"id":"b-001","seriesId":"s-big","name":"001.cbz","lastModified":"2027-01-01T00:00:00Z","metadata":{"title":"Vol 1"},"media":{"pagesCount":20}}],"booksTotal":201,"booksOffset":0,"booksLimit":200,"hasMoreBooks":true}""",
+                )
+                else -> json(404, "{}")
+            }
+        }.use { server ->
+            val api = StandardMihonApi(ServerOrigin.parse(server.url()))
+            val detail = api.seriesDetail("s-big")
+            assertEquals(201L, detail.booksTotal)
+            assertTrue(detail.hasMoreBooks)
+            assertEquals("2027-01-02T01:00:00Z", detail.series.lastModified)
+            assertEquals("2027-01-01T00:00:00Z", detail.books[0].lastModified)
+            assertTrue(seenQueries[0].contains("booksLimit=200"))
+            assertTrue(seenQueries[0].contains("booksOffset=0"))
+
+            val slice = api.seriesDetailBooksSlice("s-big", booksOffset = 200)
+            assertEquals(1, slice.books.size)
+            assertEquals("b-201", slice.books[0].id)
+            assertEquals(201L, slice.booksTotal)
+            assertFalse(slice.hasMoreBooks)
+            assertTrue(seenQueries[1].contains("booksOnly=1"))
+            assertTrue(seenQueries[1].contains("booksOffset=200"))
         }
     }
 

@@ -23,7 +23,7 @@
     },
     "scripts/invariants-gate.test.cjs": {
       "extract_slice": 0,
-      "read_file_sync": 110
+      "read_file_sync": 109
     },
     "scripts/kobo-ui.test.cjs": {
       "extract_slice": 0,
@@ -55,7 +55,7 @@
     },
     "scripts/ui-i18n-completeness.test.cjs": {
       "extract_slice": 0,
-      "read_file_sync": 5
+      "read_file_sync": 4
     },
     "scripts/ui-i18n-runtime.test.cjs": {
       "extract_slice": 0,
@@ -64,7 +64,7 @@
   },
   "totals": {
     "extract_slice": 0,
-    "read_file_sync": 248,
+    "read_file_sync": 246,
     "files": 15
   }
 }
