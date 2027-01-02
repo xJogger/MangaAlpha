@@ -9,12 +9,16 @@ const vm = require('node:vm');
 const {
   ROOT_DIR,
   readAppJSSource,
+  readAppCSSSource,
   loadTypeScriptAPI,
 } = require('./ui-bundle.cjs');
 
 const UI_SRC_DIR = path.join(ROOT_DIR, 'internal/httpserver/static/ui/src');
-const APP_CSS_PATH = path.join(ROOT_DIR, 'internal/httpserver/static/ui/app.css');
 const ERROR_CODES_PATH = path.join(ROOT_DIR, 'tests/contracts/error_codes/error_codes.json');
+
+const USER_EN_EXTRA_DICTS = [
+  '01b-i18n-dict-virtual-chapters-en.js',
+];
 
 const USER_SHARDS = [
   '00-core.js',
@@ -22,6 +26,7 @@ const USER_SHARDS = [
   '10-bookshelf.js',
   '20-detail-series.js',
   '25-detail-modals-book.js',
+  '26-virtual-chapters.js',
   '50-account-collections-history-kobo.js',
   '52-page-favorites.js',
   '90-cover-loader-and-init.js',
@@ -74,25 +79,39 @@ function collectStringsFromExpr(ts, expr, outSet) {
 }
 
 function loadEnDictModule() {
-  const dictPath = path.join(UI_SRC_DIR, '01-i18n-dict-en.js');
-  const src = fs.readFileSync(dictPath, 'utf8');
   let coreDict = null;
   let errorDict = null;
   let meta = null;
-  vm.runInNewContext(src, {
+  const dictFiles = ['01-i18n-dict-en.js', ...USER_EN_EXTRA_DICTS];
+  const sources = [];
+  const overlaps = [];
+  const sandbox = {
     window: {
       __MA_INTERNAL__: {
         i18n: {
           registerLocale(m, coreLoader, errLoader) {
             meta = m;
-            coreDict = typeof coreLoader === 'function' ? coreLoader() : coreLoader;
-            errorDict = typeof errLoader === 'function' ? errLoader() : errLoader;
+            coreDict = Object.assign({}, typeof coreLoader === 'function' ? coreLoader() : coreLoader);
+            errorDict = Object.assign({}, typeof errLoader === 'function' ? errLoader() : errLoader);
+          },
+          extendLocale(code, extraLoader) {
+            if (code !== 'en' || !coreDict) return;
+            const extra = typeof extraLoader === 'function' ? extraLoader() : extraLoader;
+            for (const [k, v] of Object.entries(extra || {})) {
+              if (Object.prototype.hasOwnProperty.call(coreDict, k)) overlaps.push(k);
+              coreDict[k] = v;
+            }
           },
         },
       },
     },
-  }, { filename: '01-i18n-dict-en.js' });
-  return { src, meta, coreDict, errorDict };
+  };
+  for (const filename of dictFiles) {
+    const src = fs.readFileSync(path.join(UI_SRC_DIR, filename), 'utf8');
+    sources.push({ filename, src });
+    vm.runInNewContext(src, sandbox, { filename });
+  }
+  return { src: sources[0].src, sources, overlaps, meta, coreDict, errorDict };
 }
 
 function parseCssRules(cssText) {
@@ -385,32 +404,35 @@ test('01-i18n-dict-en.js covers 100% of user-shard _t/MA.i18n.t keys & static ta
   const ts = loadTypeScriptAPI();
   assert.ok(ts, 'TypeScript compiler API must be available');
 
-  const { src: dictSrc, meta, coreDict, errorDict } = loadEnDictModule();
+  const { src: dictSrc, sources: dictSources, overlaps, meta, coreDict, errorDict } = loadEnDictModule();
   assert.equal(meta && meta.code, 'en');
   assert.ok(coreDict && typeof coreDict === 'object');
   assert.ok(errorDict && typeof errorDict === 'object');
+  assert.deepEqual(overlaps, [], `user EN dictionary shards must have 0 overlapping keys: ${overlaps.join(', ')}`);
 
   const dictLines = dictSrc.replace(/\r\n/g, '\n').split('\n').length;
   assert.ok(dictLines <= 3000, `01-i18n-dict-en.js must stay <= 3000 lines, got ${dictLines}`);
 
-  // 1. AST duplicate-key check inside 01-i18n-dict-en.js
-  const sfDict = ts.createSourceFile('01-i18n-dict-en.js', dictSrc, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  // 1. AST duplicate-key check across 01-i18n-dict-en.js and user-side extension dicts
   const dupes = [];
-  function checkDupes(node) {
-    if (ts.isObjectLiteralExpression(node)) {
-      const seen = new Set();
-      for (const prop of node.properties) {
-        if (ts.isPropertyAssignment(prop) && (ts.isStringLiteral(prop.name) || ts.isIdentifier(prop.name))) {
-          const name = prop.name.text;
-          if (seen.has(name)) dupes.push(name);
-          seen.add(name);
+  for (const { filename, src } of dictSources) {
+    const sfDict = ts.createSourceFile(filename, src, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+    function checkDupes(node) {
+      if (ts.isObjectLiteralExpression(node)) {
+        const seen = new Set();
+        for (const prop of node.properties) {
+          if (ts.isPropertyAssignment(prop) && (ts.isStringLiteral(prop.name) || ts.isIdentifier(prop.name))) {
+            const name = prop.name.text;
+            if (seen.has(name)) dupes.push(`${filename}:${name}`);
+            seen.add(name);
+          }
         }
       }
+      ts.forEachChild(node, checkDupes);
     }
-    ts.forEachChild(node, checkDupes);
+    checkDupes(sfDict);
   }
-  checkDupes(sfDict);
-  assert.deepEqual(dupes, [], `duplicate keys in 01-i18n-dict-en.js: ${dupes.join(', ')}`);
+  assert.deepEqual(dupes, [], `duplicate keys in EN dictionaries: ${dupes.join(', ')}`);
 
   // 2. Extract every key across the 6 user shards + static tables in 00-core.js
   const extracted = new Set();
@@ -577,7 +599,7 @@ test('user-side SPA shards enforce I18N-1 pluggable registry (zero hardcoded lan
 });
 
 test('app.css forbids word-break: break-all and overflow-wrap: anywhere on interactive controls and includes non-zh typography hardening', () => {
-  const css = fs.readFileSync(APP_CSS_PATH, 'utf8');
+  const css = readAppCSSSource();
   const rules = parseCssRules(css);
 
   const INTERACTIVE_SELECTOR_RE = /(?:^|[\s,>+~])\.(?:btn|action-menu-item|topnav|mobile-tabbar-item|chip|badge|lib-pill|org-booklist-tab|filter-adv-toggle|cd2-mount-item)(?:$|[\s,.:>+~\[])/;

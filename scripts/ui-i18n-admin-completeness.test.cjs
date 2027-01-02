@@ -26,6 +26,7 @@ const ADMIN_SHARDS = [
 
 const ADMIN_EN_DICT_FILE = '01-i18n-dict-admin-en.js';
 const CORE_EN_DICT_FILE = '01-i18n-dict-en.js';
+const VC_EN_DICT_FILE = '01b-i18n-dict-virtual-chapters-en.js';
 const I18N_RUNTIME_FILE = '02-i18n-runtime.js';
 
 const CJK_RE = /[\u4e00-\u9fff]/;
@@ -115,6 +116,7 @@ function bootI18nRuntime(initialLocale = 'en') {
   };
   vm.runInContext(readShard(ADMIN_EN_DICT_FILE), ctx, { filename: ADMIN_EN_DICT_FILE });
   vm.runInContext(readShard(CORE_EN_DICT_FILE), ctx, { filename: CORE_EN_DICT_FILE });
+  vm.runInContext(readShard(VC_EN_DICT_FILE), ctx, { filename: VC_EN_DICT_FILE });
   vm.runInContext(readShard(I18N_RUNTIME_FILE), ctx, { filename: I18N_RUNTIME_FILE });
   if (initialLocale && typeof MA.i18n.setUiLang === 'function') {
     MA.i18n.setUiLang(initialLocale, { persist: false, rerender: false });
@@ -129,15 +131,17 @@ test('admin i18n completeness: 100% of _t() keys across all 5 admin shards exist
   assert.ok(adminDict.map.size >= 1200, `expected full admin EN dictionary, got ${adminDict.map.size} entries`);
 
   const coreDict = parseDictEntries(ts, CORE_EN_DICT_FILE, readShard(CORE_EN_DICT_FILE));
-  // Hard gate: core and admin EN dictionaries must have strictly zero overlapping keys
+  const vcDict = parseDictEntries(ts, VC_EN_DICT_FILE, readShard(VC_EN_DICT_FILE));
+  assert.deepEqual(vcDict.duplicates, [], `duplicate keys in ${VC_EN_DICT_FILE}`);
+  // Hard gate: core, virtual-chapters, and admin EN dictionaries must have strictly zero overlapping keys
   // so extendLocale() can never silently overwrite user-facing translations (e.g. Genres vs Type).
-  const overlappingKeys = [...adminDict.map.keys()].filter((k) => coreDict.map.has(k));
+  const overlappingKeys = [...adminDict.map.keys()].filter((k) => coreDict.map.has(k) || vcDict.map.has(k));
   assert.deepEqual(
     overlappingKeys,
     [],
-    `01-i18n-dict-admin-en.js and 01-i18n-dict-en.js must have 0 overlapping keys (${overlappingKeys.length} found): ${overlappingKeys.slice(0, 15).join(' | ')}`,
+    `01-i18n-dict-admin-en.js must have 0 overlapping keys with core/virtual-chapters EN dicts (${overlappingKeys.length} found): ${overlappingKeys.slice(0, 15).join(' | ')}`,
   );
-  const mergedKeys = new Map([...coreDict.map, ...adminDict.map]);
+  const mergedKeys = new Map([...coreDict.map, ...vcDict.map, ...adminDict.map]);
 
   const extractedKeys = new Set(DYNAMIC_TABLE_KEYS);
   for (const shard of ADMIN_SHARDS) {

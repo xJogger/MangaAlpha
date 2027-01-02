@@ -21,6 +21,7 @@ if _READER_DIR not in sys.path:
     sys.path.insert(0, _READER_DIR)
 
 from e2e_harness import launch_e2e_browser, png_page, temporary_server
+from virtual_chapters_e2e_checks import verify_virtual_chapters_ui
 
 
 def seed(context, origin, root):
@@ -814,6 +815,7 @@ def verify(context, origin, root, sid, bid, browser_name="chromium"):
     verify_spa_route_event_listener_zero_slope(context, origin, sid, browser_name=browser_name)
     verify_v412_dual_layer_covers_and_export(context, origin, root, page)
     verify_v413_legacy_cover_preset_and_bilingual_headliners(context, origin, root, page)
+    verify_virtual_chapters_ui(context, origin, root)
     assert not errors, errors
 
     headers = {"Origin": origin, "X-FK115-UI": "1"}

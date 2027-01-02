@@ -22,7 +22,11 @@
   const isAccessRevokedError = (...args) => MA.core.isAccessRevokedError(...args);
   /** @type {MAShelfNamespace['mergePendingBookProgress']} */
   const mergePendingBookProgress = (...args) => MA.shelf.mergePendingBookProgress(...args);
+  /** @type {MAAdminNamespace['openLibraryVirtualChaptersParseModal']} */
+  const openLibraryVirtualChaptersParseModal = (...args) => MA.admin.openLibraryVirtualChaptersParseModal(...args);
+  const shelfContextParseVCItemHTML = (lib) => (MA.admin.shelfContextParseVCItemHTML ? MA.admin.shelfContextParseVCItemHTML(lib) : '');
   // </shard-imports>
+  const _t = (k, v = undefined) => (typeof MA === 'object' && MA?.i18n?.t ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
 
   // --- Home View (/) ---
 
@@ -41,7 +45,6 @@
   }
 
   function renderHome() {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     document.title = _t('书架 · MangaAlpha');
     const seq = (typeof state === 'object' && state ? state.routeSeq : 0);
     teardownHomeGridObserver();
@@ -191,7 +194,6 @@
   }
 
   function renderHomeContinueHTML(res, targetSize = null) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const validGroups = (res?.content || []).filter((g) => {
       const rawBook = (g && g.primary) || g;
       return Boolean(rawBook && rawBook.id);
@@ -519,7 +521,6 @@
 
   function renderSearchFallbackBannerHTML(fallback) {
     if (!fallback || !fallback.applied) return '';
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const fallbackQuery = String(fallback.fallbackQuery || '').trim();
     const hintText = fallbackQuery
       ? _t('未找到精确匹配，已自动放宽尾词搜索：「{query}」', { query: fallbackQuery })
@@ -532,7 +533,6 @@
   }
 
   async function renderLibraries(libraryID, { silent = false, scrollTop = false, shelfAnchor = null, resize = false, throwOnAccessError = false, throwOnError = false, signal = null } = {}) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const seq = (typeof state === 'object' && state ? state.routeSeq : 0);
     const reqSeq = (state.shelfReqSeq = (state.shelfReqSeq || 0) + 1);
     const startPathname = location.pathname || '';
@@ -1557,7 +1557,6 @@
   }
 
   function shelfPagerHTML(page, totalPages, top = false) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const suffix = top ? '-top' : '';
     const btn = top ? 'btn btn-sm' : 'btn';
     return `
@@ -1622,7 +1621,6 @@
   }
 
   function taxonomyTriggerSummary(includeList, excludeList) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const inc = Array.isArray(includeList) ? includeList : [];
     const exc = Array.isArray(excludeList) ? excludeList : [];
     if (inc.length === 0 && exc.length === 0) {
@@ -1671,7 +1669,6 @@
   // debounced full-library search, IME composition guard, and mid-tier Escape capture
   // (yields to confirmModal and stops propagation before openModal).
   function createTaxonomyFilterPicker({ kind, label, trigger, include = [], exclude = [], fetchStats, isStillCurrent, onChange }) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     if (!trigger) return null;
     let isOpen = false;
     let panel = null;
@@ -1990,7 +1987,6 @@
   // library pills (excludes "全部书库", excludes destructive Delete per 1A, ignores
   // touch long-press, and reuses createLibraryActionController with navigateOnTaskStart:false).
   function bindShelfLibraryContextMenu({ stripEl, activeLibraryID, libraries = [], isStillCurrent, onMutated }) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     if (!stripEl || typeof stripEl.addEventListener !== 'function') return;
     const libMap = new Map((libraries || []).map((l) => [l.id, l]));
     let lastPointerType = '';
@@ -2019,6 +2015,7 @@
     const runAction = async (lib, act) => {
       if (!lib || typeof createLibraryActionController !== 'function') return;
       try {
+        if (act === 'parse-vc') { openLibraryVirtualChaptersParseModal({ lib, libID: lib.id, libName: lib.name }); return; }
         const needsFullUnionCover = act === 'cover' && lib.providerType === 'union' && !(Array.isArray(lib.unionLayers) && lib.unionLayers.length > 0);
         if (act === 'sweep' || act === 'edit' || needsFullUnionCover) {
           const { ctl, adminLib } = await loadFullController(lib.id);
@@ -2081,6 +2078,7 @@
         <button type="button" class="action-menu-item" role="menuitem" data-shelf-ctx-act="scan">${esc(isUnion ? _t('重建联合书库') : _t('扫描书库'))}</button>
         <button type="button" class="action-menu-item" role="menuitem" data-shelf-ctx-act="scrape">${esc(_t('元数据刮削'))}</button>
         <button type="button" class="action-menu-item" role="menuitem" data-shelf-ctx-act="cover">${esc(_t('同步封面'))}</button>
+        ${shelfContextParseVCItemHTML(lib)}
         <div class="action-menu-divider"></div>
         <button type="button" class="action-menu-item" role="menuitem" data-shelf-ctx-act="edit">${esc(_t('编辑配置'))}</button>
         <button type="button" class="action-menu-item" role="menuitem" data-shelf-ctx-act="hide">${esc(_t('隐藏此书库'))}</button>`;

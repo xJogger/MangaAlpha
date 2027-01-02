@@ -376,6 +376,65 @@ interface MAShelfNamespace {
   loadDetailRetainedBanner: (kind: string, entityID: string, opts?: any) => Promise<any>;
   renderMetadataDataToolsCardsHTML: (libs: any) => string;
   bindMetadataDataToolsCards: (body: any, libs: any) => void;
+  // 26-virtual-chapters.js
+  isSingleVirtualPackSeries: (books: any[], booksTotal: number) => boolean;
+  isUnparsedVirtualCandidate: (book: any) => boolean;
+  resolveVirtualStartTarget: (actionTarget: any, startTarget: any, seriesID: string) => {
+    href: string;
+    prefix: string;
+    middle: string;
+    suffix: string;
+    fullLabel: string;
+  } | null;
+  renderSinglePackVirtualChapters: (opts: {
+    seriesID: string;
+    pack: any;
+    booksBody: any;
+    headingEl?: any;
+    batchToggleBtn?: any;
+    viewMode: string;
+    isCurrent: () => boolean;
+    bindCovers?: (root: any) => void;
+    onSeriesMutated?: () => Promise<any> | void;
+  }) => void;
+  renderVirtualPackRowInnerHTML: (book: any, opts: {
+    batchSelectMode?: boolean;
+    isSelected?: boolean;
+    extra?: any;
+  }) => string;
+  renderVirtualPackCardHTML: (book: any, opts: {
+    batchSelectMode?: boolean;
+    isSelected?: boolean;
+    extra?: any;
+  }) => string;
+  parseSingleBookVirtualChapters: (book: any, opts?: {
+    triggerBtn?: any;
+    force?: boolean;
+    isCurrent?: () => boolean;
+    onParsed?: (res: any) => Promise<any> | void;
+    onSingle?: (res: any) => Promise<any> | void;
+  }) => Promise<any>;
+  openVirtualPackDrawer: (opts: {
+    seriesID: string;
+    pack: any;
+    onMutated?: () => Promise<any> | void;
+  }) => void;
+  openVirtualChapterFileNotice: (info: {
+    parentBookId?: string;
+    parentBookName?: string;
+    parentFileUrl?: string;
+    message?: string;
+  }) => void;
+  downloadBookFileOrGuideParent: (bookOrId: any, opts?: {
+    parentBookId?: string;
+    parentBookName?: string;
+  }) => Promise<boolean>;
+  virtualPrimaryActionHTML: (actionTarget: any, startTarget: any, seriesID: string, fallbackHTML: string) => string;
+  virtualParseActionButtonHTML: (book: any, attrs: string, cls?: string) => string;
+  tryRenderSingleVirtualPackSeries: (opts: any) => boolean;
+  renderBookCardOrPackHTML: (book: any, opts: any, fallback: (b: any) => string) => string;
+  renderBookRowOrPackHTML: (book: any, opts: any, fallback: (b: any) => string) => string;
+  bindSeriesVirtualChapterControls: (root: any, opts: any) => void;
   // 50-account-collections-history-kobo.js
   loadSeriesCollectionsBar: (seriesID: string) => Promise<void>;
   loadBookReadListsBar: (bookID: string) => Promise<void>;
@@ -403,6 +462,16 @@ interface MAShelfNamespace {
 }
 
 interface MAAdminNamespace {
+  // 26-virtual-chapters.js (admin batch parse modal)
+  openLibraryVirtualChaptersParseModal: (opts: {
+    lib?: any;
+    libID?: string;
+    libName?: string;
+    libByID?: Map<string, any> | null;
+    onFinished?: (status: any) => void;
+  }) => void;
+  shelfContextParseVCItemHTML: (lib: any) => string;
+  bindAdminLibraryParseVCButtons: (body: any, libByID: Map<string, any> | null) => void;
   // 30-admin-libraries-sources.js
   renderAdmin: () => Promise<void>;
   runAdminSubRender: (tab: string, body: any, fn: () => Promise<any>) => Promise<void>;

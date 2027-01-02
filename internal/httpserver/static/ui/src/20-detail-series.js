@@ -52,8 +52,42 @@
 
   // --- Series Detail View (/series/:id) ---
 
+  const _t = (k, v = undefined) => (typeof MA === 'object' && MA?.i18n?.t ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
+  const _vc = (name) => (typeof MA === 'object' && MA?.shelf && typeof MA.shelf[name] === 'function' ? MA.shelf[name] : null);
+
+  function seriesBookCoverProgress(rp, pgCount) {
+    if (rp && rp.completed) return { pct: 100, badge: `<span class="poster-badge-top-right is-read">${esc(_t('已读'))}</span>` };
+    if (rp && rp.page > 0) {
+      const pct = pgCount > 0 ? Math.min(100, Math.round((rp.page / pgCount) * 100)) : 15;
+      return { pct, badge: `<span class="poster-badge-top-right">${esc(pgCount > 0 ? `${rp.page}/${pgCount}` : _t('{page}页', { page: rp.page }))}</span>` };
+    }
+    return { pct: 0, badge: '' };
+  }
+
+  function seriesBookCoverCardHTML(b, ctx) {
+    const { ex, batchSelectMode, isSelected, epubLayout, epubModeOverride, epubLayoutBadgeHTML, actionsHTML } = ctx;
+    const pgCount = (b.media && b.media.pagesCount) || 0;
+    const bookTitle = (b.metadata && b.metadata.title) || b.name;
+    const volNum = (b.metadata && b.metadata.number) ? String(b.metadata.number) : (b.number != null ? String(b.number) : '');
+    const pageSubText = epubLayout === 'reflow' ? ` · ${_t('文本排版')}` : (epubLayout === 'drm' ? ` · ${_t('DRM 受保护')}` : (pgCount > 0 ? ` · ${_t('{n} 页', { n: pgCount })}` : ''));
+    const posterBadges = [
+      epubLayoutBadgeHTML(epubLayout),
+      epubModeOverride === 'force_images' ? `<span class="badge badge-accent" data-epub-mode-badge="force_images">${esc(_t('强制按图片页提取'))}</span>` : '',
+      b._pendingSync ? `<span class="badge badge-warn" data-pending-sync-book="${esc(b.id)}">${esc(_t('待同步'))}</span>` : '',
+    ].filter(Boolean).join('');
+    const { pct, badge: statusBadge } = seriesBookCoverProgress(b.readProgress, pgCount);
+    return `<div class="poster-card book-poster-card${isSelected ? ' is-selected' : ''}" data-book-card="${esc(b.id)}">
+      <div class="poster-thumb"><a href="/book/${encodeURIComponent(b.id)}" data-nav class="book-poster-link"><img class="book-cover-lazy" data-src="${coverThumbURL('books', b.id)}" loading="lazy" alt="${esc(bookTitle)}"></a>
+        ${batchSelectMode ? `<label class="book-poster-select" title="${esc(_t('选择此卷'))}"><input type="checkbox" data-book-select="${esc(b.id)}" ${isSelected ? 'checked' : ''}></label>` : ''}
+        ${volNum ? `<span class="poster-badge-top-left book-vol-badge${batchSelectMode ? ' has-batch-check' : ''}">#${esc(volNum)}</span>` : ''}${statusBadge}
+        ${pct > 0 ? `<div class="poster-progress-bar"><span style="width:${pct}%"></span></div>` : ''}</div>
+      <div class="poster-body"><a href="/book/${encodeURIComponent(b.id)}" data-nav class="poster-title" title="${esc(bookTitle)}">${esc(bookTitle)}</a>
+        <div class="poster-sub" title="${esc(b.name)}">${esc(b.size)}${esc(pageSubText)}${ex.comicInfoStatus === 'parsed' ? ' · ComicInfo' : ''}</div>
+        ${posterBadges ? `<div class="book-poster-badges">${posterBadges}</div>` : ''}<div class="book-poster-actions">${actionsHTML}</div></div>
+    </div>`;
+  }
+
   async function openBatchAppendReadlistsModal(bookIds, userId, isCurrent, opts = {}) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     if (bookIds.length > 500) {
       toast(_t('每次最多加入 500 卷，请减少选择。'), 'error');
       return;
@@ -276,7 +310,6 @@
   }
 
   function bookCoverSourceLabel(src) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     switch (String(src || 'auto').toLowerCase()) {
       case 'custom': return _t('自定义');
       case 'ext': return _t('离线源');
@@ -344,7 +377,6 @@
   }
 
   function openBatchMaintModal({ operation, targetType, targetId, targetName, library = null, unionSources = null, libByID = null, onStarted }) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const isCovers = operation === 'batch_book_covers';
     const isRemoteCoverTarget = isCovers && Boolean(library) && hasCloudArchiveCoverSource(library, { unionSources, libByID });
     const resolveEffectiveCoverPolicy = () => {
@@ -438,7 +470,6 @@
   }
 
   function pickStartBook(books, target = null, readCount = 0) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const serverBook = target?.bookId ? {
       id: target.bookId, name: target.bookName, metadata: { title: target.bookTitle },
       readProgress: { page: target.page, completed: target.completed },
@@ -518,7 +549,6 @@
   }
 
   async function renderSeriesDetail(seriesID, { boundNSFW = false, nsfwHiddenNotice = '', silent = false, throwOnAccessError = false, throwOnError = false, booksLimit = undefined, signal = null } = {}) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     const seq = (typeof state === 'object' && state ? state.routeSeq : 0);
     const reqSeq = (state.seriesDetailReqSeq = (state.seriesDetailReqSeq || 0) + 1);
     const uid = currentUserId();
@@ -584,7 +614,6 @@
   }
 
   function paintSeriesDetail(seriesID, detail, maintJobs) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     closeActionMenu();
     disconnectBookCoverObserver();
     const s = detail.series;
@@ -614,7 +643,7 @@
     const fileBackedOneShot = Boolean(detail.fileBackedOneShot ?? (effectiveOneShot && !detail.oneShotOverride));
     const oneShotOverride = Boolean(detail.oneShotOverride);
     const canToggleOneShot = Boolean(detail.canToggleOneShot);
-    const isOneShotView = effectiveOneShot && books.length === 1;
+    const isOneShotView = effectiveOneShot && books.length === 1 && !books[0]?.isVirtualPack;
     const oneShotBook = isOneShotView ? books[0] : null;
     const oneShotBookDetail = isOneShotView ? (detail.oneShotBookDetail || null) : null;
     const rawOneShotBookObj = isOneShotView ? ((oneShotBookDetail && oneShotBookDetail.book) || oneShotBook) : null;
@@ -806,8 +835,7 @@
             ? `<a href="${esc(oneShotFileDownloadUrl)}" download class="btn btn-primary" id="btn-oneshot-download-epub">${esc(_t('下载 EPUB'))}</a>`
             : '')
           : `<a href="/reader/series/${encodeURIComponent(seriesID)}/book/${encodeURIComponent(oneShotBookObj.id)}?page=${osStartPg}" class="btn btn-primary btn-cta-read" data-oneshot-read-link title="${esc(osReadLabel)}"><span class="btn-part-fixed">▶\u00a0${esc(osReadLabel)}</span></a>${oneShotFileDownloadUrl ? `<a href="${esc(oneShotFileDownloadUrl)}" download class="btn" id="btn-oneshot-download-epub">${esc(_t('下载 EPUB'))}</a>` : ''}`;
-        return `
-          ${osPrimaryActionHTML}
+        return `${osPrimaryActionHTML}${_vc('virtualParseActionButtonHTML')?.(oneShotBookObj, 'id="btn-oneshot-parse-vc"', '') || ''}
           <button type="button" class="btn" id="btn-series-collections">${esc(_t('+ 收藏夹'))}</button>
           <button type="button" class="btn" id="btn-oneshot-readlist">${esc(_t('+ 阅读列表'))}</button>
           ${oneShotEncrypted ? `<button type="button" class="btn" id="btn-oneshot-unlock-archive">${esc(oneShotUnlocked ? _t('重新解锁归档') : _t('解锁加密归档'))}</button>` : ''}
@@ -838,11 +866,12 @@
       const actionTargetLayout = actionTargetBook ? resolveBookEPUBLayout(actionTargetBook) : '';
       const actionTargetDownloadUrl = actionTargetBook ? resolveBookDownloadURL(actionTargetBook) : '';
       const actionTargetNonComicEPUB = actionTargetLayout === 'reflow' || actionTargetLayout === 'drm';
-      const seriesPrimaryActionHTML = actionTarget
+      const rawPrimaryActionHTML = actionTarget
         ? (actionTargetNonComicEPUB && actionTargetDownloadUrl
           ? `<a href="${esc(actionTargetDownloadUrl)}" download class="btn btn-primary" id="btn-series-download-epub">${esc(_t('下载 EPUB'))}</a>`
           : `<a href="/reader/series/${encodeURIComponent(seriesID)}/book/${encodeURIComponent(actionTarget.book.id)}?page=${actionTarget.page}" class="btn btn-primary btn-cta-read" title="${esc(actionTarget.fullLabel)}"><span class="btn-part-fixed">▶\u00a0${esc(actionTarget.prefix)}</span>${actionTarget.middle ? `<span class="btn-part-ellipsis">${esc(actionTarget.middle)}</span>` : ''}${actionTarget.suffix ? `<span class="btn-part-fixed">${esc(actionTarget.suffix)}</span>` : ''}</a>`)
         : '';
+      const seriesPrimaryActionHTML = (_vc('virtualPrimaryActionHTML') || ((_a, _s, _id, fb) => fb))(actionTarget, startTarget, seriesID, rawPrimaryActionHTML);
       return `
         ${seriesPrimaryActionHTML}
         <button type="button" class="btn" id="btn-series-collections">${esc(_t('+ 收藏夹'))}</button>
@@ -1111,8 +1140,7 @@
           ? `<a href="${esc(fileDownloadUrl)}" download class="btn btn-primary btn-sm" data-book-download-epub="${id}">${esc(_t('下载 EPUB'))}</a>`
           : '')
         : `<a href="/reader/series/${encodeURIComponent(seriesID)}/book/${encodeURIComponent(book.id)}?page=${resume ? progress.page : 1}" class="btn btn-primary btn-sm">${esc(resume ? _t('继续读') : _t('阅读'))}</a>${fileDownloadUrl ? `<a href="${esc(fileDownloadUrl)}" download class="btn btn-sm" data-book-download-epub="${id}">${esc(_t('下载 EPUB'))}</a>` : ''}`;
-      return `
-        ${primaryAction}
+      return `${primaryAction}${_vc('virtualParseActionButtonHTML')?.(book, `data-book-parse-vc="${id}"`) || ''}
         ${progress?.completed
           ? `<button type="button" class="btn btn-sm" data-book-unread="${id}">${esc(_t('标未读'))}</button>`
           : `<button type="button" class="btn btn-sm" data-book-read="${id}">${esc(_t('标已读'))}</button>`}`;
@@ -1148,6 +1176,7 @@
         return;
       }
       const mode = resolveSeriesBooksViewMode(seriesID);
+      if (_vc('tryRenderSingleVirtualPackSeries')?.({ seriesID, books, booksTotal, booksBody, headingEl: content.querySelector('#series-books-section h2'), batchToggleBtn: document.getElementById('btn-books-batch-toggle'), viewMode: mode, isCurrent: onCurrentSeries, bindCovers: bindSeriesBookCovers, onSeriesMutated: () => renderSeriesDetail(seriesID, { silent: true }) })) return;
       const visibleCount = visibleBooks.length;
       const available = hasMoreBooks ? booksTotal : books.length;
       const remaining = Math.max(0, available - visibleCount);
@@ -1215,65 +1244,18 @@
           <div class="volume-actions">${volumeActions(b)}</div>`;
       };
 
+      const renderCardOrPack = _vc('renderBookCardOrPackHTML') || ((b, _o, fb) => fb(b));
+      const renderRowOrPack = _vc('renderBookRowOrPackHTML') || ((b, o, fb) => `<div class="volume-row${o.isSelected ? ' is-selected' : ''}" data-book-row="${esc(b.id)}">${fb(b)}</div>`);
       const itemsHTML = mode === 'cover'
-        ? `<div class="poster-grid series-books-cover-grid">
-            ${visibleBooks.map((b) => {
-              const ex = extras[b.id] || {};
-              const rp = b.readProgress;
-              const pgCount = (b.media && b.media.pagesCount) || 0;
-              const epubLayout = resolveBookEPUBLayout(b);
-              const epubModeOverride = resolveBookEPUBModeOverride(b);
-              const bookTitle = (b.metadata && b.metadata.title) ? b.metadata.title : b.name;
-              const volNum = (b.metadata && b.metadata.number) ? String(b.metadata.number) : (b.number != null ? String(b.number) : '');
-              const isSelected = selectedBookIds.has(b.id);
-              const pageSubText = epubLayout === 'reflow'
-                ? ` · ${_t('文本排版')}`
-                : epubLayout === 'drm'
-                  ? ` · ${_t('DRM 受保护')}`
-                  : (pgCount > 0 ? ` · ${_t('{n} 页', { n: pgCount })}` : '');
-              const posterBadges = [
-                epubLayoutBadgeHTML(epubLayout),
-                epubModeOverride === 'force_images' ? `<span class="badge badge-accent" data-epub-mode-badge="force_images">${esc(_t('强制按图片页提取'))}</span>` : '',
-                b._pendingSync ? `<span class="badge badge-warn" data-pending-sync-book="${esc(b.id)}">${esc(_t('待同步'))}</span>` : '',
-              ].filter(Boolean).join('');
-              let pct = 0;
-              let statusBadge = '';
-              if (rp && rp.completed) {
-                pct = 100;
-                statusBadge = `<span class="poster-badge-top-right is-read">${esc(_t('已读'))}</span>`;
-              } else if (rp && rp.page > 0) {
-                pct = pgCount > 0 ? Math.min(100, Math.round((rp.page / pgCount) * 100)) : 15;
-                statusBadge = `<span class="poster-badge-top-right">${esc(pgCount > 0 ? `${rp.page}/${pgCount}` : _t('{page}页', { page: rp.page }))}</span>`;
-              }
-              return `
-                <div class="poster-card book-poster-card${isSelected ? ' is-selected' : ''}" data-book-card="${esc(b.id)}">
-                  <div class="poster-thumb">
-                    <a href="/book/${encodeURIComponent(b.id)}" data-nav class="book-poster-link">
-                      <img class="book-cover-lazy" data-src="${coverThumbURL('books', b.id)}" loading="lazy" alt="${esc(bookTitle)}">
-                    </a>
-                    ${batchSelectMode ? `<label class="book-poster-select" title="${esc(_t('选择此卷'))}"><input type="checkbox" data-book-select="${esc(b.id)}" ${isSelected ? 'checked' : ''}></label>` : ''}
-                    ${volNum ? `<span class="poster-badge-top-left book-vol-badge${batchSelectMode ? ' has-batch-check' : ''}">#${esc(volNum)}</span>` : ''}
-                    ${statusBadge}
-                    ${pct > 0 ? `<div class="poster-progress-bar"><span style="width:${pct}%"></span></div>` : ''}
-                  </div>
-                  <div class="poster-body">
-                    <a href="/book/${encodeURIComponent(b.id)}" data-nav class="poster-title" title="${esc(bookTitle)}">${esc(bookTitle)}</a>
-                    <div class="poster-sub" title="${esc(b.name)}">${esc(b.size)}${esc(pageSubText)}${ex.comicInfoStatus === 'parsed' ? ' · ComicInfo' : ''}</div>
-                    ${posterBadges ? `<div class="book-poster-badges">${posterBadges}</div>` : ''}
-                    <div class="book-poster-actions">${volumeActions(b)}</div>
-                  </div>
-                </div>`;
-            }).join('')}
-          </div>`
-        : `<div class="volume-list">
-            ${visibleBooks.map((b) => {
-              const isSelected = selectedBookIds.has(b.id);
-              return `
-                <div class="volume-row${isSelected ? ' is-selected' : ''}" data-book-row="${esc(b.id)}">
-                  ${renderVolumeRowInnerHTML(b)}
-                </div>`;
-            }).join('')}
-          </div>`;
+        ? `<div class="poster-grid series-books-cover-grid">${visibleBooks.map((b) => {
+            const isSelected = selectedBookIds.has(b.id);
+            return renderCardOrPack(b, { batchSelectMode, isSelected }, () => seriesBookCoverCardHTML(b, {
+              ex: extras[b.id] || {}, batchSelectMode, isSelected,
+              epubLayout: resolveBookEPUBLayout(b), epubModeOverride: resolveBookEPUBModeOverride(b),
+              epubLayoutBadgeHTML, actionsHTML: volumeActions(b),
+            }));
+          }).join('')}</div>`
+        : `<div class="volume-list">${visibleBooks.map((b) => renderRowOrPack(b, { batchSelectMode, isSelected: selectedBookIds.has(b.id) }, renderVolumeRowInnerHTML)).join('')}</div>`;
 
       const shownPartialHTML = esc(_t('已显示 {shown} / {total} 卷', { shown: '__SHOWN__', total: available })).replace('__SHOWN__', `<strong>${visibleCount}</strong>`);
       const shownAllHTML = esc(_t('已显示全部 {total} 卷', { total: '__TOTAL__' })).replace('__TOTAL__', `<strong>${books.length}</strong>`);
@@ -1358,6 +1340,7 @@
         root.querySelectorAll('button[data-book-unread]').forEach((btn) => {
           btn.onclick = () => setBookRead(btn.getAttribute('data-book-unread'), false);
         });
+        _vc('bindSeriesVirtualChapterControls')?.(root, { seriesID, books, isCurrent: onCurrentSeries, onMutated: () => renderSeriesDetail(seriesID, { silent: true, booksLimit: Math.max(SERIES_BOOKS_BATCH_SIZE, books.length) }), onSingle: () => renderSeriesBooksBody() });
       };
 
       const setBookRead = async (bid, completed) => {
@@ -1633,6 +1616,8 @@
       if (btnEditMeta) btnEditMeta.onclick = () => openMetadataEditModal(seriesID, detail);
 
       if (isOneShotView && oneShotBook) {
+        const parseOsBtn = document.getElementById('btn-oneshot-parse-vc');
+        if (parseOsBtn) parseOsBtn.onclick = () => { void _vc('parseSingleBookVirtualChapters')?.(oneShotBook, { triggerBtn: parseOsBtn, isCurrent: onCurrentSeries, onParsed: () => renderSeriesDetail(seriesID, { silent: true }), onSingle: () => renderSeriesDetail(seriesID, { silent: true }) }); };
         const readlistBtn = document.getElementById('btn-oneshot-readlist');
         if (readlistBtn) {
           readlistBtn.onclick = () => {
@@ -1937,7 +1922,6 @@
   }
 
   function loadSeriesVersions(seriesID, bgmID) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     if (!bgmID || Number(bgmID) <= 0) return;
     const qs = new URLSearchParams(location.search);
     const keepVersionsFlag = qs.get('versions') === '1';
@@ -2033,7 +2017,6 @@
   }
 
   function renderMaintJobRows(jobs) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     if (!jobs || jobs.length === 0) return '';
     const statusBadges = {
       queued: [_t('排队中'), 'badge-accent'],
@@ -2072,7 +2055,6 @@
   // --- Feedback Telemetry Helpers ---
 
   function openFeedbackTelemetryPreviewModal(data) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     if (typeof openModal !== 'function') return;
     const summaryObj = (data && data.summary) || {};
     let summaryText = '{}';
@@ -2117,7 +2099,6 @@
   }
 
   function bindFeedbackTelemetryControls(card, currentStatus, isActive, onStatusUpdated) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (k == null ? '' : String(k)).replace(/\{(\w+)\}/g, (m, n) => (v && Object.prototype.hasOwnProperty.call(v, n) && v[n] != null ? String(v[n]) : m)));
     if (!card) return;
     const toggle = typeof card.querySelector === 'function' ? card.querySelector('#fb-telemetry-toggle') : null;
     if (toggle) {

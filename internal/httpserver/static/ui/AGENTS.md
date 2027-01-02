@@ -4,8 +4,8 @@
 
 ## 关键文件
 
-- `src/*.js`：19 分片自包含 IIFE 模块（含 `03-android-download-bridge.js`、`30c-library-cover-reextract.js`、`40b-admin-extmeta-bilingual.js`、`45b-admin-cover-and-cache.js`；经 `window.__MA_INTERNAL__` 装配，`90-cover-loader-and-init.js` 初始化前清除并 `Object.freeze(MA.*)`），由 `scripts/ui-bundle.cjs` 校验语法与类型棘轮。
-- `app.css` / `app.html`：双主题 CSS 变量样式表、窄屏底部 5-Tab 偏移（`--mobile-tabbar-offset` / `html.kb-typing`）与 SPA 宿主骨架。
+- `src/*.js`：21 分片自包含 IIFE 模块（含 `01b-i18n-dict-virtual-chapters-en.js`、`03-android-download-bridge.js`、`26-virtual-chapters.js`、`30c-library-cover-reextract.js`、`40b-admin-extmeta-bilingual.js`、`45b-admin-cover-and-cache.js`；经 `window.__MA_INTERNAL__` 装配，`90-cover-loader-and-init.js` 初始化前清除并 `Object.freeze(MA.*)`），由 `scripts/ui-bundle.cjs` 校验语法与类型棘轮。
+- `app.css` / `css/*.css` / `app.html`：双主题 CSS 变量主样式表与模块化分片（由 `static_ui_assets.go` 拼接输出 `/ui/app.css`）、窄屏底部 5-Tab 偏移（`--mobile-tabbar-offset` / `html.kb-typing`）与 SPA 宿主骨架。
 
 ## 硬边界（5 条）
 

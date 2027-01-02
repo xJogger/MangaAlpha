@@ -14,6 +14,7 @@ const {
   MAX_MODULE_LINES,
   listAppJSModules,
   readAppJSSource,
+  readAppCSSSource,
   checkAppJSBundle,
   loadTypeScriptAPI,
 } = require('./ui-bundle.cjs');
@@ -331,8 +332,7 @@ test('invariant: §6.1 Android reader-return.js stays strictly ES5 syntax', () =
 });
 
 test('invariant: §6.1 app.css protects :where/:has/color-mix, splits :hover/:focus-visible, and has zero hardcoded colors after .cover-warming-frame,', () => {
-  const cssPath = path.join(REPO_ROOT, 'internal/httpserver/static/ui/app.css');
-  const css = fs.readFileSync(cssPath, 'utf8');
+  const css = readAppCSSSource();
   const stripped = stripCLikeComments(css);
 
   // 1. No :where( anywhere outside @supports

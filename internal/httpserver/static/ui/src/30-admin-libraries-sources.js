@@ -62,8 +62,9 @@
 
   // --- Admin Console (/admin) ---
 
+  const _t = (k, v = undefined) => (typeof MA === 'object' && MA?.i18n?.t ? MA.i18n.t(k, v) : (v ? String(k).replace(/^[^\u0004]*\u0004/, '').replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] ?? m)) : String(k).replace(/^[^\u0004]*\u0004/, '')));
+
   async function renderAdmin() {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/^[^\u0004]*\u0004/, '').replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k).replace(/^[^\u0004]*\u0004/, '')));
     if (!isAdminUser()) {
       navigate('/account', true);
       return;
@@ -151,7 +152,6 @@
   }
 
   async function runAdminSubRender(tab, body, fn) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     if (!body || body.isConnected === false || typeof fn !== 'function') return;
     const renderSeq = (typeof state === 'object' && state ? (state.routeSeq || 0) : 0);
     const uid = typeof currentUserId === 'function' ? currentUserId() : (state?.auth?.userId || '');
@@ -168,7 +168,6 @@
   }
 
   function paintAdminUpdateBanner(st) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     const slot = document.getElementById('admin-update-banner');
     if (!slot) return;
     if (!st) {
@@ -277,7 +276,6 @@
   }
 
   async function renderAdminOverview(body) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
     const seq = (typeof state === 'object' && state ? (state.routeSeq || 0) : 0);
     const reqSeq = (state.adminOverviewReqSeq = (state.adminOverviewReqSeq || 0) + 1);
     const uid = state.auth?.userId || '';
@@ -356,7 +354,7 @@
   let sourcesRenderSeq = 0;
 
   async function renderAdminSources(body) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA?.i18n?.t ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] ?? m)) : String(k)));
     if (!body || !body.isConnected) return;
     const reqSeq = ++sourcesRenderSeq;
     const renderRouteSeq = (typeof state === 'object' && state ? state.routeSeq : 0);
@@ -592,7 +590,7 @@
   // --- Admin Libraries Tab ---
 
   async function renderAdminLibraries(body) {
-    const _t = (k, v = undefined) => (typeof MA === 'object' && MA && MA.i18n && typeof MA.i18n.t === 'function' ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] == null ? m : String(v[n]))) : String(k)));
+    const _t = (k, v = undefined) => (typeof MA === 'object' && MA?.i18n?.t ? MA.i18n.t(k, v) : (v ? String(k).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, n) => (v[n] ?? m)) : String(k)));
     const refreshLibraries = () => (typeof runAdminSubRender === 'function'
       ? runAdminSubRender('libraries', body, () => renderAdminLibraries(body))
       : renderAdminLibraries(body).catch((err) => {
@@ -787,6 +785,7 @@
                 ${actionMenuItem(_t('提取首卷作为系列封面…'), `data-lib-cover="${id}" data-provider="${esc(l.providerType)}" title="${esc(_t('提取首卷作为系列封面（供书架与第 1 卷展示）'))}"`)}
                 ${actionMenuItem(_t('提取归档卷封面'), `data-lib-batch-covers="${id}" data-lib-name="${name}" title="${esc(_t('提取归档卷封面（逐卷补提未匹配分卷）'))}"`)}
                 ${actionMenuItem(_t('批量读取 ComicInfo'), `data-lib-batch-comicinfo="${id}" data-lib-name="${name}"`)}
+                ${actionMenuItem(_t('批量解析合集包章节'), `data-lib-parse-vc="${id}" data-lib-name="${name}"`)}
                 <div class="action-menu-divider"></div>` : ''}
                 <div class="action-menu-group-label">${esc(_t('书库管理'))}</div>
                 ${actionMenuItem(editLabel, editAttrs)}
@@ -1417,6 +1416,7 @@
         onStarted: () => navigate('/admin?tab=jobs&section=maint'),
       });
     });
+    if (typeof MA === 'object') MA?.admin?.bindAdminLibraryParseVCButtons?.(body, libByID);
     body.querySelectorAll('button[data-lib-edit]').forEach((btn) => {
       btn.onclick = () => ctl.openEditLibraryModal(JSON.parse(btn.getAttribute('data-lib-edit')));
     });

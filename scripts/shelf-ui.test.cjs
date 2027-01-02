@@ -3138,13 +3138,13 @@ test('shelf library pill context menu enforces admin-only desktop right-click/Sh
   await h.settle();
   h.assertNodeAbsent('#shelf-lib-context-menu');
 
-  // 3. Desktop right-click on union pill opens menu with 6 items, union rebuild label, and ZERO delete item (1A).
+  // 3. Desktop right-click on union pill opens menu with 7 items (incl. #25 parse-vc), union rebuild label, and ZERO delete item (1A).
   unionPill.dispatchEvent(new DomEvent('pointerdown', { bubbles: true, pointerType: 'mouse' }));
   unionPill.dispatchEvent(new DomEvent('contextmenu', { bubbles: true, cancelable: true, pointerType: 'mouse', clientX: 120, clientY: 120 }));
   await h.settle();
   const unionMenu = h.assertNodePresent('#shelf-lib-context-menu');
   const unionActs = unionMenu.querySelectorAll('button[data-shelf-ctx-act]').map((b) => b.getAttribute('data-shelf-ctx-act'));
-  assert.deepEqual(unionActs, ['sweep', 'scan', 'scrape', 'cover', 'edit', 'hide']);
+  assert.deepEqual(unionActs, ['sweep', 'scan', 'scrape', 'cover', 'parse-vc', 'edit', 'hide']);
   assert.equal(h.assertNodePresent('#shelf-lib-context-menu button[data-shelf-ctx-act="scan"]').textContent, '重建联合书库');
   assert.equal(/删除/.test(unionMenu.innerHTML), false, '1A forbids destructive Delete option in shelf context menu');
 

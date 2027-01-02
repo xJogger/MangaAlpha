@@ -1827,7 +1827,7 @@ test('library cards group batch actions, offer metadata scraping, and run from t
   );
   assert.deepEqual(
     unionMenus[1].findAll((el) => el.hasClass('action-menu-item')).map((el) => normText(el.textContent)),
-    ['提取首卷作为系列封面…', '提取归档卷封面', '批量读取 ComicInfo', '编辑层级', '隐藏', '删除'],
+    ['提取首卷作为系列封面…', '提取归档卷封面', '批量读取 ComicInfo', '批量解析合集包章节', '编辑层级', '隐藏', '删除'],
   );
 
   // Union expanded physical member keeps 独立扫描 and omits top-level scrape/chain/more controls

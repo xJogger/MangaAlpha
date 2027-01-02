@@ -10,6 +10,7 @@ const { execFileSync, spawnSync } = require('node:child_process');
 const ROOT_DIR = path.resolve(__dirname, '..');
 const UI_DIR = path.join(ROOT_DIR, 'internal/httpserver/static/ui');
 const UI_SRC_DIR = path.join(UI_DIR, 'src');
+const UI_CSS_DIR = path.join(UI_DIR, 'css');
 const LEGACY_APP_JS = path.join(UI_DIR, 'app.js');
 const TSCONFIG_UI_PATH = path.join(ROOT_DIR, 'tsconfig.ui.json');
 const UI_GLOBALS_DTS_PATH = path.join(ROOT_DIR, 'scripts/types/ui-globals.d.ts');
@@ -48,8 +49,10 @@ const STRICT_TYPED_SHARDS = new Set([
   '00-core.js',
   '01-i18n-dict-admin-en.js',
   '01-i18n-dict-en.js',
+  '01b-i18n-dict-virtual-chapters-en.js',
   '02-i18n-runtime.js',
   '03-android-download-bridge.js',
+  '26-virtual-chapters.js',
   '30c-library-cover-reextract.js',
   '31-admin-remote-mounts.js',
   '40b-admin-extmeta-bilingual.js',
@@ -115,6 +118,23 @@ function readAppJSSource({ srcDir = UI_SRC_DIR, legacyPath = LEGACY_APP_JS } = {
       .join('\n');
   }
   return fs.readFileSync(legacyPath, 'utf8');
+}
+
+function listAppCSSModules(cssDir = UI_CSS_DIR) {
+  if (!fs.existsSync(cssDir)) return [];
+  return fs
+    .readdirSync(cssDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith('.css'))
+    .map((entry) => entry.name)
+    .sort(compareLex);
+}
+
+function readAppCSSSource({ basePath = path.join(UI_DIR, 'app.css'), cssDir = UI_CSS_DIR } = {}) {
+  const parts = [fs.readFileSync(basePath, 'utf8')];
+  for (const name of listAppCSSModules(cssDir)) {
+    parts.push(fs.readFileSync(path.join(cssDir, name), 'utf8'));
+  }
+  return parts.join('\n');
 }
 
 function createHtmlHelpers(escFn) {
@@ -1047,6 +1067,7 @@ module.exports = {
   ROOT_DIR,
   UI_DIR,
   UI_SRC_DIR,
+  UI_CSS_DIR,
   LEGACY_APP_JS,
   TSCONFIG_UI_PATH,
   UI_GLOBALS_DTS_PATH,
@@ -1060,6 +1081,8 @@ module.exports = {
   isBlockedTscCodeForModule,
   listAppJSModules,
   readAppJSSource,
+  listAppCSSModules,
+  readAppCSSSource,
   createHtmlHelpers,
   stripShardSeamsForSlice,
   extractAppJSSlice,
