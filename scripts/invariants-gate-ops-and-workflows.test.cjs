@@ -1158,7 +1158,7 @@ function isInvariantAnchorProdFileNode(relSlash) {
 
 function isInvariantAnchorOpsScriptFileNode(relSlash) {
   const norm = relSlash.replace(/\\/g, '/').replace(/^\.\//, '');
-  if (!norm.startsWith('scripts/')) return false;
+  if (!norm.startsWith('scripts/') || norm.startsWith('scripts/helpers/')) return false;
   const wrapped = `/${norm}/`;
   if (['/testdata/', '/node_modules/', '/__pycache__/', '/build/'].some((seg) => wrapped.includes(seg))) return false;
   const base = path.posix.basename(norm).toLowerCase();
@@ -1201,7 +1201,8 @@ function collectRepoInvariantRefCountsNode(repoRoot) {
       for (const entry of fs.readdirSync(dirAbs, { withFileTypes: true })) {
         const full = path.join(dirAbs, entry.name);
         if (entry.isDirectory()) {
-          if (['testdata', 'node_modules', '__pycache__', 'build'].includes(entry.name)) continue;
+          const dirRel = path.relative(repoRoot, full).replace(/\\/g, '/');
+          if (dirRel === 'scripts/helpers' || ['testdata', 'node_modules', '__pycache__', 'build'].includes(entry.name)) continue;
           walkScripts(full);
         } else if (entry.isFile()) {
           const relSlash = path.relative(repoRoot, full).replace(/\\/g, '/');

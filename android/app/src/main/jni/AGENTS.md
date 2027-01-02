@@ -26,6 +26,6 @@
 
 ```bash
 bash scripts/build-bubble-wasm.sh && bash scripts/build-bubble-wasm.sh --check
-node --test scripts/bubble-detector.test.cjs scripts/invariants-gate.test.cjs
+node --test scripts/bubble-detector*.test.cjs scripts/invariants-gate*.test.cjs
 bash scripts/heavy-verify/run-all.sh --only-cpp-fuzz --fuzz-seconds 60
 ```

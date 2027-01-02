@@ -81,18 +81,29 @@ function parseRenderedHTML(html) {
   const root = makeNode('#root');
   const stack = [root];
   const src = String(html || '');
-  const tokenRe = /<!--[\s\S]*?-->|<\/?([a-zA-Z0-9-]+)((?:[^>"']|"[^"]*"|'[^']*')*)>/g;
+  const tokenRe = /<!--|<\/?([a-zA-Z0-9-]+)((?:[^>"']|"[^"]*"|'[^']*')*)>/g;
   let lastIndex = 0;
   let m;
   while ((m = tokenRe.exec(src)) !== null) {
+    const full = m[0];
+    if (full === '<!--') {
+      const closeIdx = src.indexOf('-->', tokenRe.lastIndex);
+      if (closeIdx < 0) continue;
+      if (m.index > lastIndex) {
+        const textNode = makeNode('#text');
+        textNode.text = decodeHTML(src.slice(lastIndex, m.index));
+        stack[stack.length - 1].children.push(textNode);
+      }
+      lastIndex = closeIdx + 3;
+      tokenRe.lastIndex = lastIndex;
+      continue;
+    }
     if (m.index > lastIndex) {
       const textNode = makeNode('#text');
       textNode.text = decodeHTML(src.slice(lastIndex, m.index));
       stack[stack.length - 1].children.push(textNode);
     }
     lastIndex = tokenRe.lastIndex;
-    const full = m[0];
-    if (full.startsWith('<!--')) continue;
     const tag = m[1].toLowerCase();
     if (full.startsWith('</')) {
       for (let i = stack.length - 1; i > 0; i--) {

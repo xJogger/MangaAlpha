@@ -188,6 +188,9 @@ func passSealHasExcludedDirSegment(relPosix string) bool {
 		if i > 0 && parts[i-1] == "src" && (strings.HasPrefix(seg, "test") || strings.HasPrefix(seg, "androidTest")) {
 			return true
 		}
+		if i > 0 && parts[i-1] == "scripts" && seg == "helpers" {
+			return true
+		}
 	}
 	return false
 }
@@ -812,6 +815,10 @@ func TestInvariantPassSealsGateSelfTest(t *testing.T) {
 	writeTmp(goldenTmp, "pkg/sub/b.ts", []byte("export const x = 1\n"))
 	writeTmp(goldenTmp, "pkg/sub/b.spec.tsx", []byte("ignored"))
 	writeTmp(goldenTmp, "pkg/src/testEink/Foo.kt", []byte("ignored"))
+	writeTmp(goldenTmp, "pkg/scripts/helpers/harness.cjs", []byte("ignored"))
+	if passSealIsProdFileRel("scripts/helpers/gate_test_fixtures.py") || passSealIsProdFileRel("scripts/helpers/invariants-gate-harness.cjs") {
+		t.Fatal("scripts/helpers/* must be classified as excluded test helpers, not production files")
+	}
 
 	gotFileSHA, gotFileCnt, _, err := computePassSealTargetFingerprint(goldenTmp, "a.go", "file")
 	if err != nil {

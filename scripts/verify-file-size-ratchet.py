@@ -110,7 +110,9 @@ def classify_file(rel_path: str, abs_path: Path) -> str | None:
             return None
         return "prod"
 
-    # Scripts test suites
+    # Scripts test suites & shared test helpers
+    if rel_path.startswith("scripts/helpers/") and ext in (".cjs", ".js", ".mjs", ".py"):
+        return "test"
     if rel_path.startswith("scripts/") and (
         name.endswith(".test.cjs") or (name.startswith("test_") and ext == ".py")
     ):

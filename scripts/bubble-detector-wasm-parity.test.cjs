@@ -3,6 +3,8 @@
 // WASM/JS cross-platform numerical parity, single-source C++17 WASM, SIMD128 admission gate, and deterministic resampler.
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const test = require('node:test');
 const {
   wasmPromise,
@@ -12,7 +14,6 @@ const {
   stickerPromise,
   readWasmBytes,
   readMabmBytes,
-  readHostSource,
   readGoldenFixtureJson,
   getWasm,
   wasmDetectBubbles,
@@ -24,6 +25,8 @@ const {
   bubbleImage,
   cropImage,
 } = require('./helpers/bubble-detector-test-harness.cjs');
+
+const REPO_ROOT = path.resolve(__dirname, '..');
 
 test('findBubbleAt prefers smallest enclosing bubble regardless of array order (1:1 Android parity)', async () => {
   const { findBubbleAt } = await geometryPromise;
@@ -336,7 +339,7 @@ test('Rev44-P2-5: WASM rejects NaN/Infinity weights & biases, pre-composites alp
   );
 
   // 4. BT.709 coefficients in NaturalBubbleStickerEngine foreground color pipeline.
-  const engineSrc = readHostSource('NaturalBubbleStickerEngine.ts');
+  const engineSrc = fs.readFileSync(path.join(REPO_ROOT, 'web/reader/host/NaturalBubbleStickerEngine.ts'), 'utf8');
   assert.match(engineSrc, /0\.2126\s*\*\s*r\s*\+\s*0\.7152\s*\*\s*g\s*\+\s*0\.0722\s*\*\s*b/);
 });
 

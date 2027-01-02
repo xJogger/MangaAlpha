@@ -242,6 +242,79 @@ class NoNewCementTests(unittest.TestCase):
             self.assertIn("SNEAKY_FS_READ_WRAPPER", codes)
             self.assertIn("REDACTED_SECRET_GATE_BACKDOOR", codes)
 
+    def test_scripts_helpers_scanned_by_cement_sneaky_and_backdoor_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            helpers_dir = repo / "scripts" / "helpers"
+            helpers_dir.mkdir(parents=True)
+            ratchet = repo / "scripts" / "cement_ratchet.json"
+
+            legacy_helper = helpers_dir / "legacy-helper.cjs"
+            legacy_helper.write_text(
+                "const fs = require('node:fs');\n"
+                "exports.read = (p) => fs.readFileSync(p, 'utf8');\n",
+                encoding="utf-8",
+            )
+            clean_helper = helpers_dir / "clean-helper.js"
+            clean_helper.write_text("exports.ok = () => true;\n", encoding="utf-8")
+
+            # 1. Baseline captures ratcheted helper and ignores clean helper.
+            res_init = _run_cli("--repo", str(repo), "--ratchet", str(ratchet), "--write-baseline", "--json")
+            self.assertEqual(res_init.returncode, 0, res_init.stderr)
+            r_json = json.loads(ratchet.read_text(encoding="utf-8"))
+            self.assertEqual(
+                r_json["files"],
+                {"scripts/helpers/legacy-helper.cjs": {"extract_slice": 0, "read_file_sync": 1}},
+            )
+
+            # 2. Brand-new helper introducing readFileSync or extractSlice must HARD FAIL.
+            new_bad_helper = helpers_dir / "new-cement.mjs"
+            new_bad_helper.write_text(
+                "import fs from 'node:fs';\n"
+                "export const read = () => fs.readFileSync('a.js', 'utf8');\n",
+                encoding="utf-8",
+            )
+            res_new = _run_cli("--repo", str(repo), "--ratchet", str(ratchet), "--json")
+            self.assertEqual(res_new.returncode, 1)
+            new_data = json.loads(res_new.stdout)
+            _assert_ch12_schema(self, new_data)
+            self.assertEqual(new_data["findings"][0]["code"], "NEW_CEMENT_TEST_FILE")
+            self.assertEqual(new_data["findings"][0]["file"], "scripts/helpers/new-cement.mjs")
+            new_bad_helper.unlink()
+
+            # 3. Sneaky fs wrapper and <REDACTED_SECRET> inside scripts/helpers/ must HARD FAIL.
+            sneaky_helper = helpers_dir / "sneaky-helper.cjs"
+            sneaky_helper.write_text(
+                "const fs = require('node:fs');\n"
+                "exports.leak = (p) => fs.openSync(p, 'r');\n"
+                "exports.bypass = () => '<REDACTED_SECRET>';\n",
+                encoding="utf-8",
+            )
+            res_sneaky = _run_cli("--repo", str(repo), "--ratchet", str(ratchet), "--json")
+            self.assertEqual(res_sneaky.returncode, 1)
+            sneaky_data = json.loads(res_sneaky.stdout)
+            _assert_ch12_schema(self, sneaky_data)
+            codes = {f["code"] for f in sneaky_data["findings"]}
+            self.assertIn("SNEAKY_FS_READ_WRAPPER", codes)
+            self.assertIn("REDACTED_SECRET_GATE_BACKDOOR", codes)
+            sneaky_helper.unlink()
+
+            # 4. Growing ratcheted helper fails; shrinking and --tighten removes key.
+            legacy_helper.write_text(
+                "const fs = require('node:fs');\n"
+                "exports.a = () => fs.readFileSync('a', 'utf8');\n"
+                "exports.b = () => fs.readFileSync('b', 'utf8');\n",
+                encoding="utf-8",
+            )
+            res_grow = _run_cli("--repo", str(repo), "--ratchet", str(ratchet), "--json")
+            self.assertEqual(res_grow.returncode, 1)
+            self.assertEqual(json.loads(res_grow.stdout)["findings"][0]["code"], "CEMENT_COUNT_INCREASED")
+
+            legacy_helper.write_text("exports.clean = () => 1;\n", encoding="utf-8")
+            res_tight = _run_cli("--repo", str(repo), "--ratchet", str(ratchet), "--tighten", "--json")
+            self.assertEqual(res_tight.returncode, 0, res_tight.stdout + res_tight.stderr)
+            self.assertEqual(json.loads(ratchet.read_text(encoding="utf-8"))["files"], {})
+
     def test_real_repository_passes(self) -> None:
         res = _run_cli("--json")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -251,7 +324,7 @@ class NoNewCementTests(unittest.TestCase):
         self.assertTrue(data["ok"])
         self.assertTrue(data["stop_condition_met"])
         self.assertEqual(data["summary"]["fixable"], 0)
-        self.assertGreaterEqual(data["metadata"]["scanned_test_files"], 25)
+        self.assertGreaterEqual(data["metadata"]["scanned_test_files"], 45)
 
 
 if __name__ == "__main__":

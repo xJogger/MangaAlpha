@@ -16,8 +16,10 @@ import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LIB_DIR = REPO_ROOT / "scripts" / "lib"
-if str(LIB_DIR) not in sys.path:
-    sys.path.insert(0, str(LIB_DIR))
+HELPERS_DIR = REPO_ROOT / "scripts" / "helpers"
+for _p in (LIB_DIR, HELPERS_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 import gate_attestation  # noqa: E402
 from gate_test_fixtures import (  # noqa: E402

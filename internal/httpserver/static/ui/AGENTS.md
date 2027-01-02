@@ -31,5 +31,5 @@
 
 ```bash
 node scripts/ui-bundle.cjs --check
-node --test scripts/invariants-gate.test.cjs scripts/ui-series-and-covers.test.cjs
+node --test scripts/invariants-gate*.test.cjs scripts/ui-series-detail-view.test.cjs scripts/ui-cover-loader-and-policy.test.cjs
 ```

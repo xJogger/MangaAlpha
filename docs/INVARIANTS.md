@@ -75,4 +75,4 @@
 1. 将条目原地演进到对应 `docs/invariants/*.md` 活页分册（严禁堆积回本总纲；保持单册 `<= 40,000 B`、单节 `<= 8,500 B`，超限裂变为 `XXa`/`XXb` 并同步更新本总纲与 `worker_dispatch` 路由表；标题严禁版本号与临时波次/评审代号）；
 2. 生产源码高危避坑注释同步挂载 `// INVARIANT(§X.Y)` 锚点；
 3. 在 Go 门禁 [internal/httpserver/invariants_gate_test.go](../internal/httpserver/invariants_gate_test.go) 或前端门禁 [scripts/invariants-gate.test.cjs](../scripts/invariants-gate.test.cjs) 补齐可执行守卫单测；
-4. 运行 `go test -race -count=1 ./internal/httpserver -run 'TestInvariant|TestInvariants'` 与 `node --test scripts/invariants-gate.test.cjs` 验证体积、单节与单条子弹项上限、双向防孤儿与路由表双向注册、活代码引用计数 GC 与退役墓碑、`// INVARIANT(§X.Y)` 锚点与 diff 防滞后同步及跨层契约全绿。
+4. 运行 `go test -race -count=1 ./internal/httpserver -run 'TestInvariant|TestInvariants'` 与 `node --test scripts/invariants-gate*.test.cjs` 验证体积、单节与单条子弹项上限、双向防孤儿与路由表双向注册、活代码引用计数 GC 与退役墓碑、`// INVARIANT(§X.Y)` 锚点与 diff 防滞后同步及跨层契约全绿。

@@ -180,9 +180,14 @@ function findUnboundedCrossLineRegexViolations(source, relPath) {
   return violations;
 }
 
-test('invariant: WP3 tests forbid wide-span cross-line source regexes (>= 300 chars) across scripts/*.test.cjs and Android Kotlin/Java tests', () => {
+function listScriptHelperFiles() {
+  return listSourceFilesRecursive(path.join(REPO_ROOT, 'scripts/helpers'), ['.cjs', '.js', '.mjs']);
+}
+
+test('invariant: WP3 tests forbid wide-span cross-line source regexes (>= 300 chars) across scripts/*.test.cjs, scripts/helpers/*.cjs and Android Kotlin/Java tests', () => {
   // Strict non-increasing ratchet ceiling for legacy split suites (sum remains 4);
-  // all other scripts/*.test.cjs (including all invariants-gate*.test.cjs) and ALL Android Kotlin/Java tests must stay at 0.
+  // all other scripts/*.test.cjs (including all invariants-gate*.test.cjs), ALL scripts/helpers/*.cjs,
+  // and ALL Android Kotlin/Java tests must stay at 0.
   const LEGACY_WIDE_SPAN_CEILING = {
     'scripts/bubble-detector-magnifier-ui.test.cjs': 3,
     'scripts/bubble-detector-unet-v4.test.cjs': 1,
@@ -193,6 +198,8 @@ test('invariant: WP3 tests forbid wide-span cross-line source regexes (>= 300 ch
     .filter((f) => f.endsWith('.test.cjs'))
     .sort()
     .map((f) => path.join(REPO_ROOT, 'scripts', f));
+  const scriptHelpers = listScriptHelperFiles();
+  assert.ok(scriptHelpers.length > 0, 'expected scripts/helpers/*.cjs files to scan');
 
   const androidTestDirs = [
     path.join(REPO_ROOT, 'android/app/src/test'),
@@ -204,7 +211,7 @@ test('invariant: WP3 tests forbid wide-span cross-line source regexes (>= 300 ch
   assert.ok(androidTests.some((f) => f.endsWith('.java')), 'expected Android Java unit tests to scan');
 
   const violations = [];
-  for (const absPath of [...scriptTests, ...androidTests]) {
+  for (const absPath of [...scriptTests, ...scriptHelpers, ...androidTests]) {
     const rel = path.relative(REPO_ROOT, absPath).replace(/\\/g, '/');
     const hits = findWideSpanCrossLineRegexViolations(readAbsText(absPath));
     const ceiling = Object.prototype.hasOwnProperty.call(LEGACY_WIDE_SPAN_CEILING, rel)
@@ -220,15 +227,16 @@ test('invariant: WP3 tests forbid wide-span cross-line source regexes (>= 300 ch
     `Brittle wide-span cross-line source regexes (>= 300 chars) are forbidden; use behavioral tests or balanced-block checks:\n${violations.join('\n')}`
   );
 
-  // Also ensure all scripts/invariants-gate*.test.cjs shards and AndroidInvariantsGateTest.kt never introduce
-  // unbounded multi-line source regexes (scanned on comment-stripped code; exempts ONLY the exact C-block-comment strip idiom).
+  // Also ensure all scripts/invariants-gate*.test.cjs shards, scripts/helpers/*.cjs, and AndroidInvariantsGateTest.kt
+  // never introduce unbounded multi-line source regexes (scanned on comment-stripped code; exempts ONLY the exact C-block-comment strip idiom).
   const gateFiles = [
     ...listInvariantsGateFiles(),
+    ...scriptHelpers,
     path.join(REPO_ROOT, 'android/app/src/test/java/io/github/xjogger/fakekomga115/reader/AndroidInvariantsGateTest.kt'),
   ];
   assert.ok(
-    gateFiles.length >= 5,
-    `expected all invariants-gate*.test.cjs shards plus AndroidInvariantsGateTest.kt, got ${gateFiles.length}`
+    gateFiles.length >= 16,
+    `expected all invariants-gate*.test.cjs shards, scripts/helpers/*.cjs, and AndroidInvariantsGateTest.kt, got ${gateFiles.length}`
   );
   const unboundedViolations = [];
   for (const absPath of gateFiles) {
@@ -304,7 +312,7 @@ function findHardcodedVersionLiterals(source, version) {
   return hits;
 }
 
-test('invariant: scripts/*.test.cjs forbids hardcoding current internal/buildinfo.Version literal', () => {
+test('invariant: scripts/*.test.cjs and scripts/helpers/*.cjs forbid hardcoding current internal/buildinfo.Version literal', () => {
   const buildinfoSrc = readRepoText('internal/buildinfo/buildinfo.go');
   const versionMatch = buildinfoSrc.match(/var\s+Version\s*=\s*"(v\d+\.\d+\.\d+)"/);
   assert.ok(versionMatch, 'internal/buildinfo/buildinfo.go must define var Version = "vX.Y.Z"');
@@ -356,22 +364,25 @@ test('invariant: scripts/*.test.cjs forbids hardcoding current internal/buildinf
   const testFiles = fs
     .readdirSync(scriptsDir)
     .filter((name) => name.endsWith('.test.cjs'))
-    .sort();
+    .sort()
+    .map((name) => path.join(scriptsDir, name));
+  const helperFiles = listScriptHelperFiles();
   assert.ok(testFiles.length > 0, 'scripts/ must contain .test.cjs files');
+  assert.ok(helperFiles.length > 0, 'scripts/helpers/ must contain .cjs helper files');
 
   const violations = [];
-  for (const name of testFiles) {
-    const abs = path.join(scriptsDir, name);
+  for (const abs of [...testFiles, ...helperFiles]) {
+    const rel = path.relative(REPO_ROOT, abs).replace(/\\/g, '/');
     const src = readAbsText(abs);
     const hits = findHardcodedVersionLiterals(src, currentVersion);
     for (const hit of hits) {
-      violations.push(`scripts/${name}:${hit.line}: ${hit.text}`);
+      violations.push(`${rel}:${hit.line}: ${hit.text}`);
     }
   }
   assert.deepEqual(
     violations,
     [],
-    `scripts/*.test.cjs must not hardcode current buildinfo.Version (${currentVersion}); read internal/buildinfo/buildinfo.go dynamically or use an obvious historical fixture (e.g. v1.0.0):\n${violations.join('\n')}`
+    `scripts/*.test.cjs and scripts/helpers/*.cjs must not hardcode current buildinfo.Version (${currentVersion}); read internal/buildinfo/buildinfo.go dynamically or use an obvious historical fixture (e.g. v1.0.0):\n${violations.join('\n')}`
   );
 });
 
@@ -490,6 +501,9 @@ function passSealHasExcludedDirSegment(relPosix) {
     if (seg.startsWith('.')) return true;
     if (PASS_SEAL_EXCLUDED_DIRS.has(seg)) return true;
     if (i > 0 && parts[i - 1] === 'src' && (seg.startsWith('test') || seg.startsWith('androidTest'))) {
+      return true;
+    }
+    if (i > 0 && parts[i - 1] === 'scripts' && seg === 'helpers') {
       return true;
     }
   }
@@ -924,6 +938,9 @@ test('invariant: pass fingerprint seals under docs/invariants/seals/*.json verif
       writeGolden('pkg/sub/b.ts', Buffer.from('export const x = 1\n'));
       writeGolden('pkg/sub/b.spec.tsx', Buffer.from('ignored'));
       writeGolden('pkg/src/testEink/Foo.kt', Buffer.from('ignored'));
+      writeGolden('pkg/scripts/helpers/harness.cjs', Buffer.from('ignored'));
+      assert.equal(passSealIsProdFileRel('scripts/helpers/gate_test_fixtures.py'), false);
+      assert.equal(passSealIsProdFileRel('scripts/helpers/invariants-gate-harness.cjs'), false);
 
       const fileVec = computePassSealTargetFingerprint(goldenRoot, 'a.go', 'file');
       assert.equal(fileVec.fileCount, 1);
@@ -1218,13 +1235,14 @@ test('invariant: pure frontend UI tests on spa-test-harness.cjs forbid fs/slice 
     'ui-series-detail-view.test.cjs',
   ];
 
-  // All 19/19 pure frontend UI tests are permanently locked on spa-test-harness.cjs
-  // against reintroducing fs/slice source-cement in any form.
+  // All 19/19 pure frontend UI tests (and every helper they transitively import under scripts/helpers/)
+  // are permanently locked on spa-test-harness.cjs against reintroducing fs/slice source-cement in any form.
   const forbiddenCementChecks = [
     { label: 'extractSlice', re: /\bextractSlice\b/ },
     { label: 'extractAppJSSlice', re: /\bextractAppJSSlice\b/ },
     { label: 'readAppJSSource', re: /\breadAppJSSource\b/ },
     { label: 'stripShardSeamsForSlice', re: /\bstripShardSeamsForSlice\b/ },
+    { label: 'ui-bundle.cjs require', re: /\bui-bundle\.cjs\b/ },
     { label: 'node:fs / fs require', re: /['"]node:fs['"]|require\(\s*['"]fs['"]\s*\)/ },
     { label: 'child_process require', re: /['"]node:child_process['"]|require\(\s*['"]child_process['"]\s*\)/ },
     { label: 'readFileSync', re: /\breadFileSync\b/ },
@@ -1235,6 +1253,64 @@ test('invariant: pure frontend UI tests on spa-test-harness.cjs forbid fs/slice 
 
   const migrated = [];
   const violations = [];
+
+  // Lock 1: Import allowlist — ONLY scripts/invariants-gate*.test.cjs may import helpers/invariants-gate-harness.cjs.
+  const harnessNeedle = 'invariants-gate-harness';
+  const allScriptTestsAndHelpers = [
+    ...fs
+      .readdirSync(path.join(REPO_ROOT, 'scripts'))
+      .filter((f) => f.endsWith('.test.cjs') || f.endsWith('.test.js') || f.endsWith('.test.mjs'))
+      .sort()
+      .map((f) => path.join(REPO_ROOT, 'scripts', f)),
+    ...listScriptHelperFiles(),
+  ];
+  assert.ok(
+    allScriptTestsAndHelpers.length >= 40,
+    `expected scripts test files and scripts/helpers files for import allowlist lock, got ${allScriptTestsAndHelpers.length}`,
+  );
+  for (const absPath of allScriptTestsAndHelpers) {
+    const rel = path.relative(REPO_ROOT, absPath).replace(/\\/g, '/');
+    const isAllowedGateShard = /^scripts\/invariants-gate(?:-[a-z0-9-]+)?\.test\.cjs$/.test(rel);
+    if (isAllowedGateShard || rel === 'scripts/helpers/invariants-gate-harness.cjs') continue;
+    const codeOnly = stripJSCommentsPreserveLines(readAbsText(absPath));
+    if (codeOnly.includes(harnessNeedle)) {
+      violations.push(`${rel}: only scripts/invariants-gate*.test.cjs may import helpers/invariants-gate-harness.cjs`);
+    }
+  }
+
+  // Lock 2: Transitive zero-cement lock for every helper imported by PURE_FRONTEND_UI_TEST_FILES.
+  const helpersRootAbs = path.join(REPO_ROOT, 'scripts', 'helpers');
+  const helperQueue = [];
+  const visitedHelperAbs = new Set();
+  const enqueueHelperRequires = (fromAbsPath, codeOnly) => {
+    const dir = path.dirname(fromAbsPath);
+    const reqRe = /(?:require\s*\(\s*|import\s+[^'"\n]*\s+from\s+|import\s*\(\s*)['"](\.\.?\/[^'"]+)['"]/g;
+    let m;
+    while ((m = reqRe.exec(codeOnly)) !== null) {
+      let resolved = path.resolve(dir, m[1]);
+      if (!fs.existsSync(resolved)) {
+        for (const ext of ['.cjs', '.js', '.mjs']) {
+          if (fs.existsSync(resolved + ext)) {
+            resolved += ext;
+            break;
+          }
+        }
+      }
+      const relToHelpers = path.relative(helpersRootAbs, resolved);
+      if (
+        relToHelpers &&
+        !relToHelpers.startsWith('..') &&
+        !path.isAbsolute(relToHelpers) &&
+        fs.existsSync(resolved) &&
+        fs.statSync(resolved).isFile() &&
+        !visitedHelperAbs.has(resolved)
+      ) {
+        visitedHelperAbs.add(resolved);
+        helperQueue.push(resolved);
+      }
+    }
+  };
+
   for (const name of PURE_FRONTEND_UI_TEST_FILES) {
     const absPath = path.join(REPO_ROOT, 'scripts', name);
     assert.equal(fs.existsSync(absPath), true, `expected pure frontend UI test file: scripts/${name}`);
@@ -1250,7 +1326,24 @@ test('invariant: pure frontend UI tests on spa-test-harness.cjs forbid fs/slice 
         violations.push(`scripts/${name}: forbidden ${label} in pure frontend UI runtime test`);
       }
     }
+    enqueueHelperRequires(absPath, codeOnly);
   }
+
+  while (helperQueue.length > 0) {
+    const helperAbs = helperQueue.shift();
+    const helperRel = path.relative(REPO_ROOT, helperAbs).replace(/\\/g, '/');
+    const helperCodeOnly = stripJSCommentsPreserveLines(readAbsText(helperAbs));
+    enqueueHelperRequires(helperAbs, helperCodeOnly);
+    for (const { label, re } of forbiddenCementChecks) {
+      if (re.test(helperCodeOnly)) {
+        violations.push(`${helperRel}: forbidden ${label} in helper imported by pure frontend UI runtime test`);
+      }
+    }
+  }
+  assert.ok(
+    visitedHelperAbs.size >= 6,
+    `expected transitive pure UI helper lock to inspect >= 6 helpers, got ${visitedHelperAbs.size}`,
+  );
 
   assert.equal(
     migrated.length,
@@ -1260,6 +1353,6 @@ test('invariant: pure frontend UI tests on spa-test-harness.cjs forbid fs/slice 
   assert.deepEqual(
     violations,
     [],
-    `Pure frontend UI tests must remain 100% free of fs/slice source-cement:\n${violations.join('\n')}`,
+    `Pure frontend UI tests and their helpers must remain 100% free of fs/slice source-cement and unauthorized harness imports:\n${violations.join('\n')}`,
   );
 });

@@ -29,6 +29,7 @@ GATE_PATH_EXCLUDE_RULES: dict[str, tuple[str, ...]] = {
 PURE_UNIT_TEST_ONLY_PATTERNS: tuple[str, ...] = (
     "**/*_test.go",
     "scripts/*.test.cjs",
+    "scripts/helpers/**",
     "scripts/test_*.py",
     "android/app/src/test/**",
     "android/app/src/testStandard/**",

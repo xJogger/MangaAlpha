@@ -155,9 +155,13 @@ class FileSizeRatchetTests(unittest.TestCase):
                 ["internal/legacy/fat.go", "scripts/legacy.test.cjs"],
             )
 
-            # 2) New prod > 1500L and new test > 2000L MUST fail with actionable prescriptions
+            # 2) New prod > 1500L and new test / scripts/helpers > 2000L MUST fail with actionable prescriptions
             self._write_lines(repo / "internal/newmod/too_big.go", 1501)
             self._write_lines(repo / "scripts/new_big.test.cjs", 2001)
+            self._write_lines(repo / "scripts/helpers/new_big_helper.cjs", 2001)
+            self._write_lines(repo / "scripts/helpers/new_big_fixture.py", 2001, prefix="# line")
+            self._write_lines(repo / "scripts/helpers/ok_helper.mjs", 2000)
+            self._write_lines(repo / "scripts/helpers/ok_helper.js", 500)
             r_new = subprocess.run(
                 [sys.executable, str(FILESIZE_SCRIPT), "--repo", str(repo), "--json"],
                 stdout=subprocess.PIPE,
@@ -169,17 +173,21 @@ class FileSizeRatchetTests(unittest.TestCase):
             d_new = json.loads(r_new.stdout)
             self.assertEqual(d_new["status"], "failed")
             self.assertFalse(d_new["stop_condition_met"])
-            self.assertEqual(d_new["summary"]["fixable"], 2)
-            codes = {f["file"]: f["code"] for f in d_new["findings"]}
+            self.assertEqual(d_new["summary"]["fixable"], 4)
+            codes = {f["file"]: (f["code"], f["category"], f["limit"]) for f in d_new["findings"]}
             self.assertEqual(
                 codes,
                 {
-                    "internal/newmod/too_big.go": "NEW_FILE_OVER_LIMIT",
-                    "scripts/new_big.test.cjs": "NEW_FILE_OVER_LIMIT",
+                    "internal/newmod/too_big.go": ("NEW_FILE_OVER_LIMIT", "prod", 1500),
+                    "scripts/new_big.test.cjs": ("NEW_FILE_OVER_LIMIT", "test", 2000),
+                    "scripts/helpers/new_big_helper.cjs": ("NEW_FILE_OVER_LIMIT", "test", 2000),
+                    "scripts/helpers/new_big_fixture.py": ("NEW_FILE_OVER_LIMIT", "test", 2000),
                 },
             )
             (repo / "internal/newmod/too_big.go").unlink()
             (repo / "scripts/new_big.test.cjs").unlink()
+            (repo / "scripts/helpers/new_big_helper.cjs").unlink()
+            (repo / "scripts/helpers/new_big_fixture.py").unlink()
 
             # 3) Growing existing ratcheted file by +1 line MUST fail (even with --init-if-missing!)
             self._write_lines(repo / "internal/legacy/fat.go", 1801)

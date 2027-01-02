@@ -3,6 +3,8 @@
 // OOD blank/panel/clothing/artwork/hair/woods rejection, anti-sieve, NaN fallback, and bloated-box/undecoded guards.
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const test = require('node:test');
 const {
   geometryPromise,
@@ -11,7 +13,6 @@ const {
   stickerPromise,
   readWasmBytes,
   readMabmBytes,
-  readHostSource,
   getWasm,
   getWasmWithModel,
   wasmDetectBubbles,
@@ -26,6 +27,8 @@ const {
   iou,
   bubbleImage,
 } = require('./helpers/bubble-detector-test-harness.cjs');
+
+const REPO_ROOT = path.resolve(__dirname, '..');
 
 test('a panel containing a bubble is rejected while the inner bubble survives', async () => {
   const wasm = await getWasm();
@@ -459,7 +462,7 @@ test('4A long-press / right-click blank pass-through: evaluateLongPressLocalCand
   assert.equal(wasm.heapUsedBytes(), heapBefore, '4A probeLocalBubbleCandidateSync must leak 0 WASM heap bytes');
 
   // Part 3: Source-level verification of ReaderBubbleMagnifier.tsx 4A contract.
-  const magnifierSrc = readHostSource('ReaderBubbleMagnifier.tsx');
+  const magnifierSrc = fs.readFileSync(path.join(REPO_ROOT, 'web/reader/host/ReaderBubbleMagnifier.tsx'), 'utf8');
   const extractBlock = (src, startIdx) => {
     const arrowIdx = src.indexOf('=>', startIdx);
     const braceStart = src.indexOf('{', arrowIdx >= 0 ? arrowIdx : startIdx);

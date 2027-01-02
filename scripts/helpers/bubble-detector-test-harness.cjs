@@ -17,6 +17,9 @@ const stickerPromise = import(pathToFileURL(path.join(hostDir, 'NaturalBubbleSti
 
 const WASM_PATH = path.join(repo, 'web/reader/public/models/bubble_core.wasm');
 const MABM_PATH = path.join(repo, 'web/reader/public/models/bubble_micro_unet_v2.mabm');
+const ANDROID_MABM_PATH = path.join(repo, 'android/app/src/standard/assets/bubble_micro_unet_v2.mabm');
+const WEB_GOLDEN_FIXTURE_PATH = path.join(repo, 'tests/fixtures/manga-bubble-mask-golden-web.json');
+const FALLBACK_GOLDEN_FIXTURE_PATH = path.join(repo, 'tests/fixtures/manga-bubble-mask-golden.json');
 
 function readWasmBytes() {
   return fs.readFileSync(WASM_PATH);
@@ -26,26 +29,19 @@ function readMabmBytes() {
   return fs.readFileSync(MABM_PATH);
 }
 
-function readRepoBytes(relPath) {
-  return fs.readFileSync(path.join(repo, relPath));
+function readAndroidMabmBytes() {
+  return fs.readFileSync(ANDROID_MABM_PATH);
 }
 
-function readRepoText(relPath) {
-  return fs.readFileSync(path.join(repo, relPath), 'utf8');
-}
-
-function readHostSource(filename) {
-  return readRepoText(path.join('web/reader/host', filename));
-}
-
-function repoFileExists(relPath) {
-  return fs.existsSync(path.join(repo, relPath));
+function hasMabmAsset() {
+  return fs.existsSync(MABM_PATH);
 }
 
 function readGoldenFixtureJson() {
-  const webRel = 'tests/fixtures/manga-bubble-mask-golden-web.json';
-  const rel = repoFileExists(webRel) ? webRel : 'tests/fixtures/manga-bubble-mask-golden.json';
-  return JSON.parse(readRepoText(rel));
+  const fixturePath = fs.existsSync(WEB_GOLDEN_FIXTURE_PATH)
+    ? WEB_GOLDEN_FIXTURE_PATH
+    : FALLBACK_GOLDEN_FIXTURE_PATH;
+  return JSON.parse(fs.readFileSync(fixturePath, 'utf8'));
 }
 
 let cachedWasmNoModel = null;
@@ -494,12 +490,11 @@ module.exports = {
   stickerPromise,
   WASM_PATH,
   MABM_PATH,
+  ANDROID_MABM_PATH,
   readWasmBytes,
   readMabmBytes,
-  readRepoBytes,
-  readRepoText,
-  readHostSource,
-  repoFileExists,
+  readAndroidMabmBytes,
+  hasMabmAsset,
   readGoldenFixtureJson,
   createFreshWasm,
   getWasm,

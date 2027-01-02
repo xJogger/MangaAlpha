@@ -23,7 +23,7 @@
   - **默认 1 MiB 限体、能力协商与脱敏 `pprof`**：`defaultRequestBodyLimitMiddleware` 强锁 `defaultMaxRequestBodyBytes = 1 MiB`（`413`，仅 7 条大上传白名单），`route_security_exhaustion_gate_test.go` 穷举验全路由；`GET /api/v1/server/info` 鉴权返 `features`；`GET /admin/api/diagnostics/pprof` 仅管理员且脱敏 `debug=1` 与 `.pprof` `string_table` 路径（`UD-08`，`/debug/pprof/*` 恒 `404`）。
   - **Komga 首字母与隐藏库对齐**：`Store.SeriesAlphabeticalGroups`（`internal/database/series_alpha_groups.go`）单 SQL `GROUP BY` 下推复原 `SeriesQuery` 权限/NSFW；`buildParityScope`（`internal/httpserver/komga_v2_refs.go`）显式 `?library_id=` 走 `AuthorizedVisibleLibrariesBasic`、缺省走 `LibrariesBasic(true)` 过滤个人隐藏库。
 - **易踩坑与破坏面**：漏 `VisibilityCacheKey`、DB fail-closed 或混入联合库源会致缓存震荡、跨账号串读或双倍计数。
-- **守卫单测**：`internal/database/shelf_cache_test.go`、`internal/database/bookshelf_filter_test.go`、`internal/database/series_alpha_groups_test.go`、`internal/httpserver/bookshelf_filter_test.go`、`internal/httpserver/komga_v2_parity_test.go`、`internal/httpserver/mount_export_test.go`、`internal/httpserver/third_party_client_contract_test.go`。
+- **守卫单测**：`internal/database/shelf_cache_test.go`、`internal/database/bookshelf_filter_test.go`、`internal/database/series_alpha_groups_test.go`、`internal/httpserver/bookshelf_filter_test.go`、`internal/httpserver/komga_v2_parity_test.go`、`internal/httpserver/mount_export_test.go`、`internal/httpserver/third_party_komga_client_contract_test.go`、`internal/httpserver/third_party_opds_and_byte_trap_test.go`。
 
 ### 1.4 触发器演进须全句比对 `sqlite_master` 自动修复
 - **契约红线**：
@@ -44,7 +44,7 @@
   - 真实封面默认 `24h` 私有强缓存 + `ETag`（占位图恒 `private, no-store`，见 05 §5.14）；**响应携带 `Set-Cookie` 必须强制降级 `Cache-Control: private, no-store`**，故 `authMiddleware` Basic 复用会话必检 `!isKomgaMediaPath(p)` 禁对媒体路径下发 `Set-Cookie`；**`showNSFW == true` 封面严禁下发 24h `max-age`**，须维持 `private, no-cache` + `ETag` 每次重验证。
   - **`eink=1` `MAEINK01` 页缓存信封、`pipeline_rev=2` 缓存隔离、`HEAD` 零拆包与降级禁缓存**：`/api/v1/books/{id}/pages/{n}?eink=1` 及 OPDS 对应端点经 `einkOffloadPage`/`writeEinkOffloadPageResponse`（`internal/httpserver/eink_offload.go`）广播 `version=1`+`pipeline_rev=2`、倍率自适应抗摩尔纹、`spline36`/`bilinear`/`atkinson16` 并以 `einkv2`/`einkimg-v2` 缓存键隔离旧版 `MAEINK01` 信封（总开关关闭优先于热缓存，显式 `fmt=jpeg` 未指定 `dither` 自动去抖动）；`serveKomgaEinkPageHead` 仅读现有页与信封缓存，未命中禁拆包与伪造 `ETag`/`Content-Length`；降级响应必返 `X-MA-Applied-Ops: none` + `X-MA-Offload-Fallback: 1` + `Cache-Control: private, no-store`，禁输出 `-eink-` `ETag` 或写缓存。
 - **易踩坑与破坏面**：绕过唯一入口或加 `_r=` 会致 `503` 不重试裂图与缓存击穿；`Set-Cookie` 配 `max-age` 或 NSFW 封面 24h 强缓存会在撤权/关闭 NSFW 后残留敏感图；`eink=1` 降级写缓存或伪造 `ETag` 会将未处理原图污染给客户端。
-- **守卫单测**：`scripts/invariants-gate.test.cjs`、`scripts/ui-series-and-covers.test.cjs`、`internal/einkimg/sharpness_gate_test.go`、`internal/httpserver/v40_w2a_test.go`、`internal/httpserver/third_party_client_contract_test.go`、`internal/httpserver/eink_offload_test.go`、`internal/httpserver/eink_offload_contract_test.go`。
+- **守卫单测**：`scripts/invariants-gate*.test.cjs`、`scripts/ui-cover-loader-and-policy.test.cjs`、`scripts/ui-series-detail-view.test.cjs`、`internal/einkimg/sharpness_gate_test.go`、`internal/httpserver/v40_w2a_test.go`、`internal/httpserver/third_party_komga_client_contract_test.go`、`internal/httpserver/third_party_opds_and_byte_trap_test.go`、`internal/httpserver/eink_offload_test.go`、`internal/httpserver/eink_offload_contract_test.go`。
 
 ### 3.2 阅读器页图省流必须显式携带 `low_bw=1` 隔离缓存键
 - **契约红线**：正文页图在 `?u=<uid>` 匹配时启用 `max-age=3600` 私有缓存，省流请求（含移动端自动裁白边，统一经 `ReaderPageUrlPolicy.ts` 与 `useReaderPageURL` 构造）必显式带 `low_bw=1` 隔离原图与压缩图缓存键；关闭省流须立刻清会话临时省流并切回无 `low_bw=1` URL。
@@ -56,7 +56,7 @@
   - `bgmSlotPool` 满载/超时对 `defer=1` 快返 `503`（`Retry-After: 1` + `X-FK115-Cover-Status: warming`）；SPA（`90-cover-loader-and-init.js`）按协议限并发（`HTTP/1.1`/未知 `<= 4`、`HTTP/2+` `<= 8`），以干净 URL 退避重试（`600ms` 首探）并切页取消。
   - **非 `defer=1` 客户端（Mihon/OPDS/裸 `<img>`）不会退避重试 `503 warming`**，`deferSet && !deferEnabled` 时必禁用 60ms 快退、改走前台等待预算直接出图。
 - **易踩坑与破坏面**：`defer=1` 改为长阻塞或无界 `new Image()` 会占满 HTTP/1.1 同源 6 连接引发队头阻塞；对非 `defer=1` 套用 60ms 快退会令 Mihon/OPDS 书架大面积裂图。
-- **守卫单测**：`internal/thumbnail/pillar1_test.go`、`scripts/ui-series-and-covers.test.cjs`。
+- **守卫单测**：`internal/thumbnail/pillar1_test.go`、`scripts/ui-cover-loader-and-policy.test.cjs`。
 
 ### 3.4 出站高频 Transport 复用、Happy Eyeballs、父子超时预算防倒挂、单飞冷却与 Bangumi 追番锁外验权/单向晋升
 - **契约红线**：
@@ -91,4 +91,4 @@
   - **跨设备进度冲突非阻塞横条与基线推进**：Web（`ReaderProgressConflict.ts` 独立 MRU-256 `localBookSnapshots` + `isCurrentChapterReady` 门控防开卷自污染）与 Android（`ReaderProgressConflictController.kt` `shouldDeferInitialOverwrite`、`ProgressClock.kt` 单调纳秒时钟）在探测到更晚远端进度时以非阻塞横条提示；无论用户点击跳转、忽略、本地翻页或迟到探测被翻页抢占，双端必同步推进 `serverBaselines` 与单调时钟，防后续本地上报撞 `X-FK115-Progress-Stale: 1` 静默丢弃。
   - **Readium R2Progression `modified` 防回滚**：`PUT /api/v1/books/{bookID}/progression`（`internal/httpserver/komga_v2_parity.go`）将非零 `modified` 经 `WithBookProgressClientUpdatedAt` 注入 CAS 写入上下文，命中 `ErrStaleBookProgressWrite` 返 `409 Conflict` + `X-FK115-Progress-Stale: 1`。
 - **易踩坑与破坏面**：放开 CSRF/`?u`/必填 `writerId`+`sequence` 会致跨站伪造、切号串写或乱序覆写；在 `Progress-Stale: 1` 推进基线、移除同设备直通或秒级截断会绕过 CAS 或在时钟偏移时丢草稿；发 Beacon 即刻删草稿会在失败时丢末页。
-- **守卫单测**：`internal/httpserver/beacon_progress_test.go`、`internal/httpserver/komga_v2_parity_test.go`、`internal/database/progress_client_ts_test.go`、`scripts/invariants-gate.test.cjs`、`scripts/ui-mobile-shell-and-bridge.test.cjs`、`scripts/reader-settings.test.cjs`、`android/app/src/test/java/io/github/xjogger/fakekomga115/eink/EinkBookshelfApiTest.kt`。
+- **守卫单测**：`internal/httpserver/beacon_progress_test.go`、`internal/httpserver/komga_v2_parity_test.go`、`internal/database/progress_client_ts_test.go`、`scripts/invariants-gate*.test.cjs`、`scripts/ui-mobile-android-bridge.test.cjs`、`scripts/reader-settings-scope-sync.test.cjs`、`android/app/src/test/java/io/github/xjogger/fakekomga115/eink/EinkBookshelfApiTest.kt`。

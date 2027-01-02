@@ -3,21 +3,24 @@
 // ReaderBubbleMagnifier popup layout, hoverToZoom, refineWithFullPage, stepping, and click/right-click interaction.
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const moduleApi = require('node:module');
+const path = require('node:path');
 const test = require('node:test');
 const {
   geometryPromise,
   servicePromise,
   stickerPromise,
-  readHostSource,
   getWasm,
   installMockHardwareGlobals,
   extractExportedTsFunction,
 } = require('./helpers/bubble-detector-test-harness.cjs');
 
+const REPO_ROOT = path.resolve(__dirname, '..');
+
 async function loadResolveRefinedPopupState() {
   const { findBubbleAt } = await geometryPromise;
-  const magnifierSrc = readHostSource('ReaderBubbleMagnifier.tsx');
+  const magnifierSrc = fs.readFileSync(path.join(REPO_ROOT, 'web/reader/host/ReaderBubbleMagnifier.tsx'), 'utf8');
 
   assert.match(
     magnifierSrc,
@@ -53,7 +56,7 @@ async function loadResolveRefinedPopupState() {
 }
 
 function loadCreateHoverToZoomController() {
-  const magnifierSrc = readHostSource('ReaderBubbleMagnifier.tsx');
+  const magnifierSrc = fs.readFileSync(path.join(REPO_ROOT, 'web/reader/host/ReaderBubbleMagnifier.tsx'), 'utf8');
   assert.match(
     magnifierSrc,
     /if\s*\(\s*settings\.hoverToZoom\s*\)\s*\{[\s\S]{0,200}?createHoverToZoomController\s*\(/,
@@ -681,7 +684,7 @@ test('hoverToZoom: visualViewport.scale > 1.01 suppresses both handleHoverMove a
 });
 
 test('1A deterministic single-click close removes trySwitchToBubbleAt and disables default full-page scan on sticker open', () => {
-  const magnifierSrc = readHostSource('ReaderBubbleMagnifier.tsx');
+  const magnifierSrc = fs.readFileSync(path.join(REPO_ROOT, 'web/reader/host/ReaderBubbleMagnifier.tsx'), 'utf8');
   assert.equal(
     magnifierSrc.includes('trySwitchToBubbleAt'),
     false,
@@ -706,7 +709,7 @@ test('1A deterministic single-click close removes trySwitchToBubbleAt and disabl
 
 test('3B-P2-1: stepBubble lazy scan never clears 1A single-click close timer or commits after close/session mismatch', async () => {
   const { findBubbleAt, moveBubbleSelection } = await geometryPromise;
-  const magnifierSrc = readHostSource('ReaderBubbleMagnifier.tsx');
+  const magnifierSrc = fs.readFileSync(path.join(REPO_ROOT, 'web/reader/host/ReaderBubbleMagnifier.tsx'), 'utf8');
 
   const extractExportedFn = (name) => {
     const fnStart = magnifierSrc.indexOf(`export function ${name}`);
@@ -833,7 +836,7 @@ test('3B-P2-1: stepBubble lazy scan never clears 1A single-click close timer or 
 });
 
 test('v4.4.1 ReaderBubbleMagnifier committedToken zero-flash gating & Stage-3 stepping auto-skip / lastValidIndex hold', () => {
-  const magnifierSrc = readHostSource('ReaderBubbleMagnifier.tsx');
+  const magnifierSrc = fs.readFileSync(path.join(REPO_ROOT, 'web/reader/host/ReaderBubbleMagnifier.tsx'), 'utf8');
 
   const extractFn = (name) => {
     const fnStart = magnifierSrc.indexOf(`export function ${name}`);
@@ -947,7 +950,7 @@ test('v4.4.1 ReaderBubbleMagnifier committedToken zero-flash gating & Stage-3 st
 
 test('v4.4.1 refineWithFullPage remaps lastValidIndexRef via lastValidBubbleRef so post-refine Stage-3 null stays on original valid bubble without closing', async () => {
   const { findBubbleAt } = await geometryPromise;
-  const magnifierSrc = readHostSource('ReaderBubbleMagnifier.tsx');
+  const magnifierSrc = fs.readFileSync(path.join(REPO_ROOT, 'web/reader/host/ReaderBubbleMagnifier.tsx'), 'utf8');
 
   const extractFn = (name) => {
     const fnStart = magnifierSrc.indexOf(`export function ${name}`);
@@ -1096,7 +1099,7 @@ test('v4.4.1 refineWithFullPage remaps lastValidIndexRef via lastValidBubbleRef 
 
 test('v4.4.3 Wave 2B Rev441-P1-3: stale tapPoint guard on giant box, stepBubble center reset, and committedToken stepping anti-stretch hold', async () => {
   const { computeNaturalStickerRoi } = await stickerPromise;
-  const magnifierSrc = readHostSource('ReaderBubbleMagnifier.tsx');
+  const magnifierSrc = fs.readFileSync(path.join(REPO_ROOT, 'web/reader/host/ReaderBubbleMagnifier.tsx'), 'utf8');
 
   // 1. Stale tapPoint far outside a GIANT bubble candidate must NOT pull giant ROI center or seed!
   const giantRect = { x: 200, y: 200, w: 680, h: 640 }; // center = (540, 520), margin = max(16, 128) = 128
@@ -1189,7 +1192,7 @@ test('v4.4.3 Wave 2B Rev441-P1-3: stale tapPoint guard on giant box, stepBubble 
 
 test('v4.4.3 Wave 2BF P2-2: resolveDisplayedNaturalStickerState rejects ${token}:0 index collision after lazy [B2] -> [B1, B2, B3] list swap', async () => {
   const { findBubbleAt } = await geometryPromise;
-  const magnifierSrc = readHostSource('ReaderBubbleMagnifier.tsx');
+  const magnifierSrc = fs.readFileSync(path.join(REPO_ROOT, 'web/reader/host/ReaderBubbleMagnifier.tsx'), 'utf8');
   const remapJs = extractExportedTsFunction(magnifierSrc, 'remapLastValidBubbleIndex');
   const jsFn = extractExportedTsFunction(magnifierSrc, 'resolveDisplayedNaturalStickerState');
   const resolveDisplayedNaturalStickerState = new Function(
@@ -1257,7 +1260,7 @@ test('v4.4.3 Wave 2BF P2-2: resolveDisplayedNaturalStickerState rejects ${token}
 });
 
 test('PC right-click overlay piercing, cold-WASM warmup handoff, and blank-area native menu pass-through', async () => {
-  const magnifierSrc = readHostSource('ReaderBubbleMagnifier.tsx');
+  const magnifierSrc = fs.readFileSync(path.join(REPO_ROOT, 'web/reader/host/ReaderBubbleMagnifier.tsx'), 'utf8');
 
   // 1. Source contract: handleContextMenu and handleMove pierce overlays via findPageImageAt (zero nearestPageImageFromTarget).
   assert.equal(
@@ -1414,8 +1417,8 @@ test('PC right-click overlay piercing, cold-WASM warmup handoff, and blank-area 
 });
 
 test('Wave A2 C4: maybeReplaySwallowedReaderTapOnStage3Veto guards 420ms, scroll<=6px, generation, wasPopupOpenAtTap & re-entrancy', async () => {
-  const interactionSrc = readHostSource('BubbleInteraction.ts');
-  const magnifierSrc = readHostSource('ReaderBubbleMagnifier.tsx');
+  const interactionSrc = fs.readFileSync(path.join(REPO_ROOT, 'web/reader/host/BubbleInteraction.ts'), 'utf8');
+  const magnifierSrc = fs.readFileSync(path.join(REPO_ROOT, 'web/reader/host/ReaderBubbleMagnifier.tsx'), 'utf8');
 
   const markJs = extractExportedTsFunction(interactionSrc, 'markSyntheticBlankTapEvent');
   const isMarkJs = extractExportedTsFunction(interactionSrc, 'isSyntheticBlankTapEvent');

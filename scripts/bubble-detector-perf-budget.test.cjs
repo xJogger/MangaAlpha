@@ -3,7 +3,9 @@
 // Performance budget, priority-queue concurrency, cancel/supersede, LRU caches, Worker OOM/circuit breaker, and prewarm TTL.
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const moduleApi = require('node:module');
+const path = require('node:path');
 const test = require('node:test');
 const {
   wasmPromise,
@@ -11,7 +13,6 @@ const {
   stickerPromise,
   readWasmBytes,
   readMabmBytes,
-  readHostSource,
   getWasm,
   getWasmWithModel,
   wasmDetectBubbles,
@@ -20,6 +21,8 @@ const {
   fillRect,
   bubbleImage,
 } = require('./helpers/bubble-detector-test-harness.cjs');
+
+const REPO_ROOT = path.resolve(__dirname, '..');
 
 test('very long strips stay bounded to 64 bands that cover the full height', async () => {
   const { planBubbleBands } = await servicePromise;
@@ -290,7 +293,7 @@ test('concurrent multi-image detectForImage serializes via priority queue and ne
 });
 
 test('Rev-P2-5: openLocalAt stale sequence and state changes reject ghost popups unconditionally', async () => {
-  const magnifierSrc = readHostSource('ReaderBubbleMagnifier.tsx');
+  const magnifierSrc = fs.readFileSync(path.join(REPO_ROOT, 'web/reader/host/ReaderBubbleMagnifier.tsx'), 'utf8');
 
   // Static structure verification: localReqSeqRef must exist and increment unconditionally
   // in close(), openFromClick(), and the navigation/filter/overlay effect BEFORE `if (!openRef.current)`.
@@ -844,7 +847,7 @@ test('v4.4.3 Wave 2BF P2-3: tripBubbleSessionCircuitBreaker releases mainThreadW
 test('v4.5.2 4-P2-5: BubbleDetectorWorker decouples wasmInitPromise from model loading and attributes model OOM to oom:true', async () => {
   const vm = require('node:vm');
   const { WasmOomError, isWasmOomError } = await wasmPromise;
-  const workerRawTs = readHostSource('BubbleDetectorWorker.ts');
+  const workerRawTs = fs.readFileSync(path.join(REPO_ROOT, 'web/reader/host/BubbleDetectorWorker.ts'), 'utf8');
   const workerStripped =
     typeof moduleApi.stripTypeScriptTypes === 'function'
       ? moduleApi.stripTypeScriptTypes(workerRawTs)
@@ -1106,7 +1109,7 @@ test('Wave A2 C6: 180ms prewarm verdict cache TTL/bucketing, AbortController can
     setMainThreadWasmForTests,
   } = await servicePromise;
   const { computeNaturalStickerRoi, renderNaturalBubbleSticker } = await stickerPromise;
-  const magnifierSrc = readHostSource('ReaderBubbleMagnifier.tsx');
+  const magnifierSrc = fs.readFileSync(path.join(REPO_ROOT, 'web/reader/host/ReaderBubbleMagnifier.tsx'), 'utf8');
 
   assert.equal(STAGE3_PREWARM_DELAY_MS, 180);
   assert.equal(STAGE3_PREWARM_MOVE_TOLERANCE_PX, 8);
@@ -1442,14 +1445,14 @@ test('P1-1: dedicated Worker postMessage reports wasmMemoryBytes without Broadca
 
   // 1. Source hygiene: zero BroadcastChannel across bubble WASM / Worker / Service modules.
   for (const fname of ['BubbleCoreWasm.ts', 'BubbleDetectorWorker.ts', 'BubbleDetectionService.ts']) {
-    const src = readHostSource(fname);
+    const src = fs.readFileSync(path.join(REPO_ROOT, 'web/reader/host', fname), 'utf8');
     assert.equal(
       /\bBroadcastChannel\b/.test(src),
       false,
       `${fname} must not use BroadcastChannel for WASM diagnostics`,
     );
   }
-  const workerSrc = readHostSource('BubbleDetectorWorker.ts');
+  const workerSrc = fs.readFileSync(path.join(REPO_ROOT, 'web/reader/host/BubbleDetectorWorker.ts'), 'utf8');
   assert.match(
     workerSrc,
     /wasmMemoryBytes:\s*currentWorkerWasmMemoryBytes\(\)/,

@@ -3,6 +3,8 @@
 // Micro-UNet v4 (.mabm) header parsing, arch=2/3/4/5 quantization, inference, and 256/320/384 grid fallback.
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const test = require('node:test');
 const {
   wasmPromise,
@@ -12,9 +14,8 @@ const {
   stickerPromise,
   readWasmBytes,
   readMabmBytes,
-  readRepoBytes,
-  readHostSource,
-  repoFileExists,
+  readAndroidMabmBytes,
+  hasMabmAsset,
   installMockHardwareGlobals,
   buildModelRgbaFromPage,
   createImage,
@@ -25,6 +26,8 @@ const {
   bubbleImage,
   cropImage,
 } = require('./helpers/bubble-detector-test-harness.cjs');
+
+const REPO_ROOT = path.resolve(__dirname, '..');
 
 test('malformed .mabm payloads safely reject without throwing and fall back cleanly to classic kernel', async () => {
   const { MABM_V2_EXPECTED_BYTES, parseMabmHeader } = await typesPromise;
@@ -112,7 +115,7 @@ test('v4.4.3 Wave 2B dynamic .mabm header parser & WASM loader support both arch
   assert.equal(realInfo.expectedBytes, 1089294);
   assert.equal(realInfo.crc32.toString(16).padStart(8, '0'), '409bf368');
 
-  const androidModel = readRepoBytes('android/app/src/standard/assets/bubble_micro_unet_v2.mabm');
+  const androidModel = readAndroidMabmBytes();
   const androidU8 = new Uint8Array(androidModel.buffer, androidModel.byteOffset, androidModel.byteLength);
   const androidInfo = parseMabmHeader(androidU8);
   assert.ok(androidInfo);
@@ -321,7 +324,7 @@ test('v4.4.3 Wave 2BF P1-3: 320x320 input falling back to classic 256x256 downsa
   assert.equal(wasmNoModel.heapUsedBytes(), 0, 'WASM heap must return to 0 bytes after arch=3 NaN fallback cleanup');
 
   // Static check on BubbleDetectionService.ts for modelBytes guard and fallback tap scaling.
-  const serviceSrc = readHostSource('BubbleDetectionService.ts');
+  const serviceSrc = fs.readFileSync(path.join(REPO_ROOT, 'web/reader/host/BubbleDetectionService.ts'), 'utf8');
   assert.match(
     serviceSrc,
     /const\s+activeModelSize\s*=\s*modelBytes\s*\?\s*\(getLoadedBubbleModelHeader\(\)\?\.inputSize\s*\?\?\s*MABM_INPUT_SIZE\)\s*:\s*MABM_INPUT_SIZE/,
@@ -1383,7 +1386,7 @@ test('v5-1: BubbleCoreWasm arch=5 W8A8 zero-bloat loader, -128 rejection, >=70% 
   };
 
   const rows = [];
-  if (repoFileExists('web/reader/public/models/bubble_micro_unet_v2.mabm')) {
+  if (hasMabmAsset()) {
     const { parseMabmHeader: parseProdHdr } = await typesPromise;
     const prodBytes = readMabmBytes();
     const prodHdr = parseProdHdr(new Uint8Array(prodBytes.buffer, prodBytes.byteOffset, prodBytes.byteLength));

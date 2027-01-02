@@ -341,6 +341,8 @@ class TestPureUnitTestGateInheritance(unittest.TestCase):
             "internal/httpserver/foo_test.go",
             "cmd/server/main_test.go",
             "scripts/invariants-gate.test.cjs",
+            "scripts/helpers/bubble-detector-test-harness.cjs",
+            "scripts/helpers/gate_test_fixtures.py",
             "scripts/test_release_workflow_self_healing.py",
             "android/app/src/test/java/FooTest.kt",
             "android/app/src/testStandard/java/StdTest.kt",
@@ -351,6 +353,7 @@ class TestPureUnitTestGateInheritance(unittest.TestCase):
         for bad_delta in (
             None, [""], ["README.md"], ["docs/release-notes/v4.11.1.md"], ["internal/httpserver/sse.go"],
             ["scripts/verify-fast-ci.sh"], ["scripts/lib/gate_attestation.py"], ["scripts/lib/test_nested.py"],
+            ["scripts/helpers/../lib/gate_attestation.py"],
             ["web/reader/progress.e2e.py"], ["android/app/src/main/java/App.kt"],
             ["android/app/src/test/../main/java/App.kt"], ["internal/httpserver/foo_test.go", "README.md"],
         ):

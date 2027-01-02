@@ -251,6 +251,9 @@ func isInvariantAnchorOpsScriptFile(relSlash string) bool {
 	if !strings.HasPrefix(relSlash, "scripts/") {
 		return false
 	}
+	if strings.HasPrefix(relSlash, "scripts/helpers/") {
+		return false
+	}
 	wrapped := "/" + relSlash + "/"
 	for _, seg := range []string{"/testdata/", "/node_modules/", "/__pycache__/", "/build/"} {
 		if strings.Contains(wrapped, seg) {
@@ -503,6 +506,9 @@ func collectRepoInvariantRefCounts(repoRoot string) (map[string]int, []string, e
 			}
 			relSlash := filepath.ToSlash(rel)
 			if d.IsDir() {
+				if relSlash == "scripts/helpers" {
+					return filepath.SkipDir
+				}
 				switch d.Name() {
 				case "testdata", "node_modules", "__pycache__", "build":
 					return filepath.SkipDir

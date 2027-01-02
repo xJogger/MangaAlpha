@@ -290,6 +290,8 @@ class TestManageInvariantSeals(unittest.TestCase):
         write_bytes(self.root, "pkg/updatertest/extra.go", b"ignored")
         write_bytes(self.root, "pkg/reader_dist/index.js", b"ignored")
         write_bytes(self.root, "pkg/src/testStandard/Bar.kt", b"ignored")
+        write_bytes(self.root, "pkg/scripts/helpers/harness.cjs", b"ignored")
+        write_bytes(self.root, "pkg/scripts/helpers/fixtures.py", b"ignored")
         write_bytes(self.root, "pkg/.hidden/secret.go", b"ignored")
         v3 = json.loads(run_cli(self.root, "verify", "--json").stdout)
         self.assertTrue(v3["ok"], v3)
@@ -297,6 +299,21 @@ class TestManageInvariantSeals(unittest.TestCase):
             v3["seals"]["pkg"]["prod_sha256"],
             "9b37783cdcd15fd2302bc89dd9c96db2a8e8b5b7ae981d5a2653250b080ae886",
         )
+
+        # scripts/helpers/* is test helper code and must be rejected as NON_PROD_TARGET.
+        write_bytes(self.root, "scripts/helpers/gate_test_fixtures.py", b"x = 1\n")
+        r_helper_dir = run_cli(self.root, "seal", "scripts/helpers", "--reason", "测试辅助目录不得被当成生产代码签发铅封")
+        self.assertEqual(r_helper_dir.returncode, 1)
+        self.assertIn("NON_PROD_TARGET", r_helper_dir.stderr)
+        r_helper_file = run_cli(
+            self.root,
+            "seal",
+            "scripts/helpers/gate_test_fixtures.py",
+            "--reason",
+            "测试辅助夹具文件不得被当成生产代码签发铅封",
+        )
+        self.assertEqual(r_helper_file.returncode, 1)
+        self.assertIn("NON_PROD_TARGET", r_helper_file.stderr)
 
     def test_rejects_traversal_absolute_paths_and_symlinks(self) -> None:
         outside_tmp = tempfile.TemporaryDirectory()

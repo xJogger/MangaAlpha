@@ -14,10 +14,30 @@ const bridgeFiles = [
   'KomgaHostBridge.ts',
 ];
 function stripBridgeModuleSyntax(ts) {
-  return ts
-    .replace(/^import[\s\S]*?from\s+['"][^'"]+['"];?\s*$/gm, '')
-    .replace(/^export\s+(?:type\s+)?\{[\s\S]*?\}(?:\s+from\s+['"][^'"]+['"])?;?\s*$/gm, '')
-    .replace(/^export\s+(?=(?:const|let|var|function|class|interface|type|enum|async)\b)/gm, '');
+  const lines = ts.split(/\r?\n/);
+  const out = [];
+  let inImport = false;
+  let inExportBlock = false;
+  for (const line of lines) {
+    if (inImport) {
+      if (/\bfrom\s+['"][^'"]+['"];?\s*$/.test(line)) inImport = false;
+      continue;
+    }
+    if (inExportBlock) {
+      if (/\}(?:\s+from\s+['"][^'"]+['"])?;?\s*$/.test(line)) inExportBlock = false;
+      continue;
+    }
+    if (/^import\b/.test(line)) {
+      if (!/\bfrom\s+['"][^'"]+['"];?\s*$/.test(line)) inImport = true;
+      continue;
+    }
+    if (/^export\s+(?:type\s+)?\{/.test(line)) {
+      if (!/\}(?:\s+from\s+['"][^'"]+['"])?;?\s*$/.test(line)) inExportBlock = true;
+      continue;
+    }
+    out.push(line.replace(/^export\s+(?=(?:const|let|var|function|class|interface|type|enum|async)\b)/, ''));
+  }
+  return out.join('\n');
 }
 const source = bridgeFiles
   .map((name) => stripBridgeModuleSyntax(fs.readFileSync(path.join(repo, 'web/reader/host', name), 'utf8')))

@@ -154,6 +154,8 @@ def has_excluded_dir_segment(rel_posix: str) -> bool:
             seg.startswith("test") or seg.startswith("androidTest")
         ):
             return True
+        if i > 0 and parts[i - 1] == "scripts" and seg == "helpers":
+            return True
     return False
 
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # INVARIANT(§6.13)
-"""CH-23: Unidirectional no-new-cement test ratchet for scripts/*.test.{cjs,js,mjs}.
+"""CH-23: Unidirectional no-new-cement test ratchet for scripts/*.test.{cjs,js,mjs} and scripts/helpers/*.{cjs,js,mjs}.
 
 Prevents introducing new brittle source-slicing / source-literal-regex ("cement") tests while
 allowing legacy test files to shrink monotonically toward zero as they are migrated to runtime
@@ -32,6 +32,7 @@ SCHEMA_VERSION = 1
 DEFAULT_RATCHET_REL = "scripts/cement_ratchet.json"
 
 TEST_SUFFIXES = (".test.cjs", ".test.js", ".test.mjs")
+HELPER_SUFFIXES = (".cjs", ".js", ".mjs")
 EXCLUDED_DIRS = {".git", "node_modules", "__pycache__", "dist", "build"}
 
 RE_EXTRACT_SLICE = re.compile(r"\bextractSlice\b")
@@ -442,14 +443,19 @@ def discover_and_scan_tests(repo_root: Path) -> list[CementFileScan]:
     if not scripts_dir.is_dir():
         return []
 
+    helpers_dir = scripts_dir / "helpers"
     scans: list[CementFileScan] = []
     for dirpath, dirnames, filenames in os.walk(scripts_dir):
         dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDED_DIRS)
+        cur_dir = Path(dirpath)
+        in_helpers = cur_dir == helpers_dir or helpers_dir in cur_dir.parents
         for fn in sorted(filenames):
             low = fn.lower()
-            if not any(low.endswith(sfx) for sfx in TEST_SUFFIXES):
+            is_test = any(low.endswith(sfx) for sfx in TEST_SUFFIXES)
+            is_helper = in_helpers and any(low.endswith(sfx) for sfx in HELPER_SUFFIXES)
+            if not (is_test or is_helper):
                 continue
-            abs_p = Path(dirpath) / fn
+            abs_p = cur_dir / fn
             rel_p = abs_p.relative_to(repo_root).as_posix()
             try:
                 src = abs_p.read_text(encoding="utf-8", errors="replace")
@@ -751,7 +757,10 @@ def render_text(report: dict[str, Any]) -> str:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     default_repo = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(
-        description="Verify unidirectional no-new-cement test ratchet for scripts/*.test.{cjs,js,mjs}."
+        description=(
+            "Verify unidirectional no-new-cement test ratchet for "
+            "scripts/*.test.{cjs,js,mjs} and scripts/helpers/*.{cjs,js,mjs}."
+        )
     )
     parser.add_argument("--repo", type=Path, default=default_repo, help="Repository root directory")
     parser.add_argument(
