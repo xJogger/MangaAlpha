@@ -37,9 +37,9 @@ public final class ReaderService extends Service {
     static final String STOP = "io.github.xjogger.fakekomga115.STOP";
     public static final String PREFS = "embedded";
     public static final String KEY_PORT = "port";
-    static final String KEY_LAN_ENABLED = "lan_enabled";
-    static final String KEY_LAN_PORT = "lan_port";
-    static final int DEFAULT_LAN_PORT = 25600;
+    public static final String KEY_LAN_ENABLED = "lan_enabled";
+    public static final String KEY_LAN_PORT = "lan_port";
+    public static final int DEFAULT_LAN_PORT = 25600;
 
     private static final String CHANNEL = "embedded-reader";
     private static final ExecutorService ENGINE = Executors.newSingleThreadExecutor();
@@ -94,26 +94,26 @@ public final class ReaderService extends Service {
         public boolean isRunning() { return !stopping && server != null; }
         public boolean isStarting() { return starting; }
 
-        boolean isLanEnabledPref() {
+        public boolean isLanEnabledPref() {
             return prefs().getBoolean(KEY_LAN_ENABLED, false);
         }
 
-        int getLanPortPref() {
+        public int getLanPortPref() {
             int p = prefs().getInt(KEY_LAN_PORT, DEFAULT_LAN_PORT);
             return (p >= 1024 && p <= 65535) ? p : DEFAULT_LAN_PORT;
         }
 
-        boolean isLanActive() {
+        public boolean isLanActive() {
             Instance s = server;
             return !stopping && s != null && s.lanActive();
         }
 
-        int getLanActivePort() {
+        public int getLanActivePort() {
             Instance s = server;
             return (!stopping && s != null) ? s.lanPort() : 0;
         }
 
-        String getLanError() {
+        public String getLanError() {
             Instance s = server;
             if (!stopping && s != null) {
                 String err = s.lanError();
@@ -122,7 +122,7 @@ public final class ReaderService extends Service {
             return lanError;
         }
 
-        void applyLanConfig(boolean enabled, int port, Runnable onComplete) {
+        public void applyLanConfig(boolean enabled, int port, Runnable onComplete) {
             int validPort = (port >= 1024 && port <= 65535) ? port : DEFAULT_LAN_PORT;
             prefs().edit().putBoolean(KEY_LAN_ENABLED, enabled).putInt(KEY_LAN_PORT, validPort).apply();
             ENGINE.execute(() -> {
@@ -175,11 +175,11 @@ public final class ReaderService extends Service {
             }
         }
 
-        void stopNow() {
+        public void stopNow() {
             stopEngine(AppStrings.tr("本机书库已停止"));
         }
 
-        void refreshNotificationLanguage() {
+        public void refreshNotificationLanguage() {
             AppStrings.init(ReaderService.this);
             main.post(ReaderService.this::refreshNotification);
         }
