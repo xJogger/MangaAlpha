@@ -461,6 +461,9 @@ SELECT writer_id, updated_at FROM virtual_chapter_progress_write_order WHERE use
 			ambiguous = true
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return false
+	}
 	return !ambiguous && latestWriter == order.writer && !serverUpdatedAt.After(latestTime)
 }
 

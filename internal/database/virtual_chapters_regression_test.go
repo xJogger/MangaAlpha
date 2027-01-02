@@ -450,6 +450,9 @@ WHERE library_id='lib-1'
 		}
 		details = append(details, detail)
 	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
 	joined := strings.Join(details, "\n")
 	if !strings.Contains(joined, "idx_books_seen_scan") || !strings.Contains(joined, "idx_book_virtual_chapters_library") {
 		t.Fatalf("unexpected prune query plan (want idx_books_seen_scan + idx_book_virtual_chapters_library):\n%s", joined)
