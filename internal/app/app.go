@@ -94,6 +94,7 @@ type App struct {
 	thumbs        *thumbnail.Service
 	covers        *thumbnail.BatchManager
 	tasks         *maintenance.Manager
+	vcBatch       *VirtualChaptersBatchManager
 	cache         *cache.Manager
 	archive       *archive.Service
 	webdavMgr     *webdav.Manager
@@ -391,6 +392,9 @@ func New(ctx context.Context, options Options) (*App, error) {
 	maintenanceManager := maintenance.New(
 		store, archiveService, thumbnailService, options.Logger,
 	)
+	vcBatchManager := newVirtualChaptersBatchManagerForServer(
+		store, archiveService, options.Logger, &httpSrvRef,
+	)
 	pipelineManager := pipeline.NewDeferred(
 		store, scanManager, bangumiService, coverManager, options.Logger,
 	)
@@ -463,7 +467,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 			PortManagedBy:  portManagedBy,
 			TrustedProxies: options.TrustedProxies,
 		}, options.Logger,
-	).WithServices(webdavManager, bangumiService).WithGDrive(gdriveManager).WithRemoteMount(remoteMountMgr).WithPipeline(pipelineManager).WithIngest(ingestCoordinator).WithFSWatch(fsWatchManager).WithCD2Watch(cd2WatchSubscriber).WithDiagnostics(diagRecorder).WithTelemetryMetrics(diagRecorder.Metrics()).WithUpdater(updaterService).WithMetadata(metadataManager).WithKobo(koboService).WithFeedback(feedbackService).WithUpgradeGate(upgradeGate)
+	).WithServices(webdavManager, bangumiService).WithGDrive(gdriveManager).WithRemoteMount(remoteMountMgr).WithPipeline(pipelineManager).WithIngest(ingestCoordinator).WithFSWatch(fsWatchManager).WithCD2Watch(cd2WatchSubscriber).WithDiagnostics(diagRecorder).WithTelemetryMetrics(diagRecorder.Metrics()).WithUpdater(updaterService).WithMetadata(metadataManager).WithKobo(koboService).WithFeedback(feedbackService).WithUpgradeGate(upgradeGate).WithVirtualChaptersBatch(vcBatchManager)
 	httpSrvRef.Store(handler)
 	scanManager.AddCompletionListener(func(libraryID, _, _, status string) {
 		if status != "success" {
@@ -496,6 +500,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 	}
 	needMainUpgrade, err := store.NeedsStartupUpgrade(context.Background())
 	if err != nil {
+		vcBatchManager.Close()
 		pipelineManager.Close()
 		koboService.Close()
 		metadataManager.Close()
@@ -515,7 +520,7 @@ func New(ctx context.Context, options Options) (*App, error) {
 	bgGateCtx, bgGateCancel := context.WithCancel(context.Background())
 	a := &App{
 		server: server, httpSrv: handler, rawHandler: rawHandler, routes: routes, store: store, scanner: scanManager, ingest: ingestCoordinator, fsWatch: fsWatchManager, cd2Watch: cd2WatchSubscriber, pipelines: pipelineManager,
-		thumbs: thumbnailService, covers: coverManager, tasks: maintenanceManager, cache: cacheManager, archive: archiveService, webdavMgr: webdavManager, gdriveMgr: gdriveManager, remoteMount: remoteMountMgr, bangumi: bangumiService,
+		thumbs: thumbnailService, covers: coverManager, tasks: maintenanceManager, vcBatch: vcBatchManager, cache: cacheManager, archive: archiveService, webdavMgr: webdavManager, gdriveMgr: gdriveManager, remoteMount: remoteMountMgr, bangumi: bangumiService,
 		updater: updaterService, feedback: feedbackService, metadata: metadataManager, diag: diagRecorder, logger: options.Logger,
 		upgradeGate: upgradeGate, upgradeCtx: upgradeCtx, upgradeCancel: upgradeCancel,
 		bgGateCtx: bgGateCtx, bgGateCancel: bgGateCancel,
@@ -1092,6 +1097,7 @@ func (a *App) cancelWork() {
 		a.ingest.Stop()
 	}
 	a.tasks.Stop()
+	a.vcBatch.Stop()
 	a.covers.Stop()
 	a.scanner.Stop()
 	if a.bangumi != nil {
@@ -1162,6 +1168,7 @@ func (a *App) closeResources() error {
 		a.metadata.Close()
 	}
 	a.tasks.Close()
+	a.vcBatch.Close()
 	a.covers.Close()
 	if a.thumbs != nil {
 		a.thumbs.Close()

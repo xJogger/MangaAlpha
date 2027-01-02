@@ -109,9 +109,13 @@ func (s *Server) komgaBookPageFavorites(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusServiceUnavailable, "DB_UNAVAILABLE", "Page favorites service unavailable.")
 		return
 	}
-	book, items, err := s.pageFavorites.ListBookFavorites(r.Context(), chi.URLParam(r, "bookID"))
+	rawID := chi.URLParam(r, "bookID")
+	book, items, err := s.pageFavorites.ListBookFavorites(r.Context(), rawID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
+			if s.tryServeVirtualChapterPageFavorites(w, r, rawID) {
+				return
+			}
 			writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")
 			return
 		}
@@ -153,6 +157,9 @@ func (s *Server) komgaCreateBookPageFavorite(w http.ResponseWriter, r *http.Requ
 	bookID := chi.URLParam(r, "bookID")
 	saved, created, err := s.pageFavorites.Create(r.Context(), bookID, req.PageNumber, req.Crop)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) && s.tryCreateVirtualChapterPageFavorite(w, r, bookID, req.PageNumber, req.Crop) {
+			return
+		}
 		s.writePageFavoriteCreateError(w, r, bookID, err)
 		return
 	}
@@ -195,9 +202,13 @@ func (s *Server) komgaDeleteBookPageFavorite(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "INVALID_PAGE", "Page numbers start at 1.")
 		return
 	}
-	deleted, err := s.pageFavorites.DeleteByBookPage(r.Context(), chi.URLParam(r, "bookID"), pageNumber)
+	rawID := chi.URLParam(r, "bookID")
+	deleted, err := s.pageFavorites.DeleteByBookPage(r.Context(), rawID, pageNumber)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
+			if s.tryDeleteVirtualChapterPageFavorite(w, r, rawID, pageNumber) {
+				return
+			}
 			writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")
 			return
 		}

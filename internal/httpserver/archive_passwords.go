@@ -28,7 +28,7 @@ func (s *Server) unlockBookArchiveHandler(w http.ResponseWriter, r *http.Request
 		}
 	}
 	bookID := chi.URLParam(r, "bookID")
-	book, err := s.store.BookByID(r.Context(), bookID)
+	book, err := s.resolvePhysicalBookForUnlock(r.Context(), bookID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")

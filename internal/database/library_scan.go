@@ -268,6 +268,8 @@ ON CONFLICT(library_id,file_id) DO UPDATE SET
  content_updated_at=`+nextBookContent+`,
  sort_created_at=(`+bookExistingCreated+`) || '|' || COALESCE(NULLIF(excluded.file_created_at,''), NULLIF(excluded.file_modified_at,''), `+bookExistingCreated+`),
  sort_modified_at=(`+nextBookContent+`) || '|' || COALESCE(NULLIF(excluded.file_modified_at,''), `+nextBookContent+`),
+ virtual_chapters_state=CASE WHEN `+contentChangedPred+` THEN 'unparsed' ELSE books.virtual_chapters_state END,
+ virtual_chapters_count=CASE WHEN `+contentChangedPred+` THEN 0 ELSE books.virtual_chapters_count END,
  updated_at=excluded.updated_at,
  seen_scan_id=excluded.seen_scan_id
 WHERE (books.series_id,books.parent_cid,books.name,books.size,books.pick_code,books.sha1,
@@ -284,7 +286,7 @@ WHERE (books.series_id,books.parent_cid,books.name,books.size,books.pick_code,bo
 		batchStr, batchStr, batchStr); err != nil {
 		return err
 	}
-	if err := backfillMissingScanShortIDsTx(ctx, tx, "books", libraryID, runID); err != nil {
+	if err := finishScanBooksUpsertTx(ctx, tx, libraryID, runID); err != nil {
 		return err
 	}
 	cleanup := s.importedCoverCleanup()
@@ -570,6 +572,11 @@ WHERE p.book_id=m.book_id`); err != nil {
 	if _, err := tx.ExecContext(ctx, `
 UPDATE maintenance_runs AS run SET series_id=m.new_series_id
 FROM scan_reassigned_books m WHERE run.book_id=m.book_id`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+UPDATE book_virtual_chapters AS vc SET series_id=m.new_series_id
+FROM scan_reassigned_books m WHERE vc.parent_book_id=m.book_id`); err != nil {
 		return err
 	}
 	// Even ambiguous splits or merges must carry the old NSFW classification and R18 volume flags.

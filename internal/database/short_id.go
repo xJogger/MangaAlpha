@@ -27,6 +27,22 @@ func (s *Store) tableExistsContext(ctx context.Context, name string) (bool, erro
 	return exists != 0, err
 }
 
+func (s *Store) maxRawTSIDInTable(ctx context.Context, table string) (string, error) {
+	ok, err := s.tableExistsContext(ctx, table)
+	if err != nil || !ok {
+		return "", err
+	}
+	var maxID string
+	//nolint:gosec // G202: table is an internal static allowlist literal ("kobo_uploads"|"book_virtual_chapters")
+	err = s.db.QueryRowContext(ctx,
+		`SELECT id FROM `+table+` WHERE id >= '0' AND id <= 'FZZZZZZZZZZZZ' AND length(id) = 13 ORDER BY id DESC LIMIT 1`,
+	).Scan(&maxID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	return maxID, nil
+}
+
 // SeedTSIDFloor advances the process-global TSID generator floor above the
 // highest persisted 13-character TSID across all TSID-bearing tables so a
 // backwards wall-clock jump after restart can never collide with existing IDs.
@@ -67,18 +83,13 @@ func (s *Store) SeedTSIDFloor(ctx context.Context) error {
 			maxIDs = append(maxIDs, maxShortID)
 		}
 	}
-	if ok, err := s.tableExistsContext(ctx, "kobo_uploads"); err != nil {
-		return err
-	} else if ok {
-		var maxUploadID string
-		err := s.db.QueryRowContext(ctx,
-			`SELECT id FROM kobo_uploads WHERE id >= '0' AND id <= 'FZZZZZZZZZZZZ' AND length(id) = 13 ORDER BY id DESC LIMIT 1`,
-		).Scan(&maxUploadID)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	for _, rawTable := range []string{"kobo_uploads", "book_virtual_chapters"} {
+		maxID, err := s.maxRawTSIDInTable(ctx, rawTable)
+		if err != nil {
 			return err
 		}
-		if maxUploadID != "" {
-			maxIDs = append(maxIDs, maxUploadID)
+		if maxID != "" {
+			maxIDs = append(maxIDs, maxID)
 		}
 	}
 	prefixedTables := []struct {

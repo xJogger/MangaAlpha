@@ -275,6 +275,8 @@ CREATE TABLE IF NOT EXISTS books (
   raw_size INTEGER NOT NULL DEFAULT 0,
   need_size_calibration INTEGER NOT NULL DEFAULT 0,
   resource_key TEXT NOT NULL DEFAULT '',
+  virtual_chapters_state TEXT NOT NULL DEFAULT 'unparsed',
+  virtual_chapters_count INTEGER NOT NULL DEFAULT 0,
   UNIQUE(library_id, file_id),
   FOREIGN KEY(series_id) REFERENCES series(id) ON DELETE CASCADE,
   FOREIGN KEY(library_id) REFERENCES libraries(id) ON DELETE CASCADE
@@ -1030,7 +1032,7 @@ CREATE TABLE IF NOT EXISTS library_metadata_chain_state (
   applied_chain_version TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL
 );
-`
+` + virtualChaptersSchema
 
 const externalIngestLogsSchema = `
 CREATE TABLE IF NOT EXISTS external_ingest_logs (

@@ -187,6 +187,9 @@ func (s *Server) komgaBookThumbnail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if errors.Is(rErr, sql.ErrNoRows) {
+		if s.tryServeVirtualChapterThumbnail(w, r, rawID, false) {
+			return
+		}
 		writeKomgaThumbnailErrorOrHead(w, r, http.StatusNotFound, "NOT_FOUND", "Book not found.")
 		return
 	}
@@ -240,9 +243,13 @@ func (s *Server) komgaBookThumbnail(w http.ResponseWriter, r *http.Request) {
 //   - resizes through lowBandwidthWorkers + 40M pixel bomb guard
 //   - cache miss always returns 404 private, no-store without opening any archive.
 func (s *Server) komgaBookPageThumbnail(w http.ResponseWriter, r *http.Request) {
-	book, err := s.store.BookByID(r.Context(), chi.URLParam(r, "bookID"))
+	rawID := chi.URLParam(r, "bookID")
+	book, err := s.store.BookByID(r.Context(), rawID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
+			if s.tryServeVirtualChapterPageThumbnail(w, r, rawID) {
+				return
+			}
 			writeKomgaThumbnailErrorOrHead(w, r, http.StatusNotFound, "NOT_FOUND", "Book not found.")
 			return
 		}
@@ -291,13 +298,8 @@ func (s *Server) komgaBookPageThumbnail(w http.ResponseWriter, r *http.Request) 
 // komgaPageImageHead serves HEAD /api/v1/books/{bookID}/pages/{pageNumber} without
 // opening unindexed cold archives or triggering read progress, prefetch, or thumbnail generation.
 func (s *Server) komgaPageImageHead(w http.ResponseWriter, r *http.Request) {
-	book, err := s.store.BookByID(r.Context(), chi.URLParam(r, "bookID"))
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		s.writeDBError(w, r, err)
+	book, ok := s.loadBookOrServeVirtualChapterPageHead(w, r)
+	if !ok {
 		return
 	}
 	pageNumber, err := strconv.Atoi(chi.URLParam(r, "pageNumber"))

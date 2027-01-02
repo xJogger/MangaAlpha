@@ -221,8 +221,13 @@ func (s *Server) komgaSeriesThumbnails(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) komgaBookThumbnails(w http.ResponseWriter, r *http.Request) {
-	if _, err := s.store.BookByID(r.Context(), chi.URLParam(r, "bookID")); err != nil {
+	rawID := chi.URLParam(r, "bookID")
+	if _, err := s.store.BookByID(r.Context(), rawID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
+			if _, vErr := s.store.VirtualChapterByID(r.Context(), rawID); vErr == nil {
+				writeJSON(w, http.StatusOK, []any{})
+				return
+			}
 			writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")
 			return
 		}

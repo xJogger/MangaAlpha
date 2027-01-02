@@ -74,6 +74,7 @@ type Server struct {
 	thumbs                *thumbnail.Service
 	covers                *thumbnail.BatchManager
 	tasks                 *maintenance.Manager
+	vcBatch               VirtualChaptersBatchRunner
 	diag                  *diagnostics.Recorder
 	telemetryMetrics      *diagnostics.TelemetryMetrics
 	updater               *updater.Service
@@ -642,28 +643,6 @@ func (s *Server) serveSeriesPageOrSPA(w http.ResponseWriter, r *http.Request) {
 	s.serveSPA(w, r)
 }
 
-func (s *Server) serveBookPageOrSPA(w http.ResponseWriter, r *http.Request) {
-	bookID := chi.URLParam(r, "bookID")
-	book, err := s.store.BookByID(r.Context(), bookID)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			s.renderNotFound(w)
-			return
-		}
-		s.renderWebError(w, err)
-		return
-	}
-	if pub := book.PublicID(); pub != "" && pub != bookID {
-		target := "/books/" + pub
-		if r.URL.RawQuery != "" {
-			target += "?" + r.URL.RawQuery
-		}
-		http.Redirect(w, r, target, http.StatusTemporaryRedirect)
-		return
-	}
-	s.serveSPA(w, r)
-}
-
 func (s *Server) serveUIAsset(w http.ResponseWriter, r *http.Request) {
 	rel := strings.TrimPrefix(path.Clean(r.URL.Path), "/ui/")
 	if rel == "" || rel == "." || strings.Contains(rel, "..") {
@@ -944,7 +923,7 @@ func (s *Server) serveReader(w http.ResponseWriter, r *http.Request) {
 		if cut := strings.IndexByte(bookID, '/'); cut >= 0 {
 			bookID = bookID[:cut]
 		}
-		book, err := s.store.BookByID(r.Context(), bookID)
+		bookSeriesID, bookPub, err := s.resolveReaderBookOrVC(r.Context(), bookID)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				s.renderNotFound(w)
@@ -953,8 +932,8 @@ func (s *Server) serveReader(w http.ResponseWriter, r *http.Request) {
 			s.renderWebError(w, err)
 			return
 		}
-		seriesPub := s.publicSeriesID(r.Context(), book.SeriesID)
-		target := "/reader/series/" + seriesPub + "/book/" + book.PublicID()
+		seriesPub := s.publicSeriesID(r.Context(), bookSeriesID)
+		target := "/reader/series/" + seriesPub + "/book/" + bookPub
 		if r.URL.RawQuery != "" {
 			target += "?" + r.URL.RawQuery
 		}
@@ -981,7 +960,7 @@ func (s *Server) serveReader(w http.ResponseWriter, r *http.Request) {
 		}
 		seriesPub := series.PublicID()
 		if len(parts) >= 3 && parts[1] == "book" && parts[2] != "" {
-			book, err := s.store.BookByID(r.Context(), parts[2])
+			bookSeriesID, bookPub, err := s.resolveReaderBookOrVC(r.Context(), parts[2])
 			if err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					s.renderNotFound(w)
@@ -990,11 +969,10 @@ func (s *Server) serveReader(w http.ResponseWriter, r *http.Request) {
 				s.renderWebError(w, err)
 				return
 			}
-			if book.SeriesID != series.ID {
+			if bookSeriesID != series.ID {
 				s.renderNotFound(w)
 				return
 			}
-			bookPub := book.PublicID()
 			if seriesPub != seriesID || bookPub != parts[2] {
 				target := "/reader/series/" + seriesPub + "/book/" + bookPub
 				if r.URL.RawQuery != "" {

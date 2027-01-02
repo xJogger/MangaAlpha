@@ -79,25 +79,26 @@ type scopedDesiredSeries struct {
 }
 
 type scopedDesiredBook struct {
-	ID                  string
-	ShortID             string
-	SeriesCID           string
-	SeriesID            string
-	FileID              string
-	ParentCID           string
-	Name                string
-	Size                int64
-	RawSize             int64
-	NeedSizeCalibration bool
-	ResourceKey         string
-	PickCode            string
-	SHA1                string
-	FileCreatedAt       string
-	FileModifiedAt      string
-	NumberSort          float64
-	ContentUpdatedAt    string
-	SortCreatedAt       string
-	SortModifiedAt      string
+	ID                   string
+	ShortID              string
+	SeriesCID            string
+	SeriesID             string
+	FileID               string
+	ParentCID            string
+	Name                 string
+	Size                 int64
+	RawSize              int64
+	NeedSizeCalibration  bool
+	ResourceKey          string
+	PickCode             string
+	SHA1                 string
+	FileCreatedAt        string
+	FileModifiedAt       string
+	NumberSort           float64
+	ContentUpdatedAt     string
+	SortCreatedAt        string
+	SortModifiedAt       string
+	ResetVirtualChapters bool
 }
 
 type scopedExistingSeries struct {
@@ -603,6 +604,7 @@ FROM series WHERE id IN (?...)`, len(chunk)), args...)
 				existingContent := NormalizeStoredBatchMillis(firstNonEmpty(eb.ContentUpdatedAt, eb.CreatedAt), batchTime)
 				if sizeChanged || sha1Changed || modChanged {
 					db.ContentUpdatedAt = now
+					db.ResetVirtualChapters = true
 				} else {
 					db.ContentUpdatedAt = existingContent
 				}
@@ -719,21 +721,8 @@ INSERT INTO books(
 					return err
 				}
 			}
-			for _, db := range booksToUpdate {
-				if _, err := tx.ExecContext(ctx, `
-UPDATE books SET
- series_id=?,parent_cid=?,name=?,size=?,raw_size=?,need_size_calibration=?,resource_key=?,pick_code=?,sha1=?,
- file_created_at=?,file_modified_at=?,number_sort=?,
- content_updated_at=?,sort_created_at=?,sort_modified_at=?,
- updated_at=?,seen_scan_id=?
-WHERE library_id=? AND file_id=?`,
-					db.SeriesID, db.ParentCID, db.Name, db.Size, db.RawSize, db.NeedSizeCalibration, db.ResourceKey, db.PickCode, db.SHA1,
-					nullableString(db.FileCreatedAt), nullableString(db.FileModifiedAt), db.NumberSort,
-					db.ContentUpdatedAt, db.SortCreatedAt, db.SortModifiedAt,
-					now, seenScanID,
-					libraryID, db.FileID); err != nil {
-					return err
-				}
+			if err := updateScopedBooksWithVirtualResetTx(ctx, tx, libraryID, now, seenScanID, booksToUpdate); err != nil {
+				return err
 			}
 
 			// 7. Collect imported cover refs and delete removed books.

@@ -2242,40 +2242,6 @@ func (s *Server) opdsKomgaReadListBooks(w http.ResponseWriter, r *http.Request) 
 	s.renderKomgaBookEntries(w, r, rlPubID, rl.Name, opdsKomgaBase+"/readlists/"+url.PathEscape(rlPubID), books, total, page, size, true)
 }
 
-func (s *Server) opdsKomgaSeriesBooks(w http.ResponseWriter, r *http.Request) {
-	series, err := s.store.SeriesByID(r.Context(), chi.URLParam(r, "seriesID"))
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			writeError(w, http.StatusNotFound, "NOT_FOUND", "Series not found.")
-			return
-		}
-		s.writeDBError(w, r, err)
-		return
-	}
-	if !s.store.IsLibraryVisible(r.Context(), series.LibraryID) {
-		writeError(w, http.StatusNotFound, "NOT_FOUND", "Series not found.")
-		return
-	}
-	meta, _ := s.store.SeriesMetadataByID(r.Context(), series)
-	page, size := opdsKomgaPageParams(r, opdsDefaultChapterPageSize)
-	books, total, err := s.store.BooksPage(r.Context(), database.BookQuery{
-		SeriesID: series.ID,
-		Page:     page,
-		Size:     size,
-		Sort:     "numberSort,asc",
-	})
-	if err != nil {
-		s.writeDBError(w, r, err)
-		return
-	}
-	serPubID := series.PublicID()
-	s.renderKomgaBookEntries(
-		w, r,
-		serPubID, opdsSeriesDisplayTitle(series, meta), opdsKomgaBase+"/series/"+url.PathEscape(serPubID),
-		books, total, page, size, false,
-	)
-}
-
 func (s *Server) opdsKomgaBookDetail(w http.ResponseWriter, r *http.Request) {
 	s.opdsKomgaBookFeed(w, r, false)
 }
@@ -2311,13 +2277,8 @@ func (s *Server) isRemoteBook(ctx context.Context, book database.Book) (bool, er
 }
 
 func (s *Server) opdsKomgaBookFeed(w http.ResponseWriter, r *http.Request, read bool) {
-	book, err := s.store.BookByID(r.Context(), chi.URLParam(r, "bookID"))
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")
-			return
-		}
-		s.writeDBError(w, r, err)
+	book, ok := s.loadBookOrServeOPDSVirtualChapterFeed(w, r, read)
+	if !ok {
 		return
 	}
 	series, err := s.store.SeriesByID(r.Context(), book.SeriesID)
@@ -2394,19 +2355,6 @@ func (s *Server) opdsKomgaBookFeed(w http.ResponseWriter, r *http.Request, read 
 	})
 }
 
-func (s *Server) opdsKomgaBookPage(w http.ResponseWriter, r *http.Request) {
-	book, err := s.store.BookByID(r.Context(), chi.URLParam(r, "bookID"))
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")
-			return
-		}
-		s.writeDBError(w, r, err)
-		return
-	}
-	s.serveOPDSPageImage(w, r, book, chi.URLParam(r, "pageNumber"), true, false)
-}
-
 func (s *Server) opdsKomgaSeriesThumbnail(w http.ResponseWriter, r *http.Request) {
 	series, err := s.store.SeriesByID(r.Context(), chi.URLParam(r, "seriesID"))
 	if err != nil {
@@ -2418,34 +2366,4 @@ func (s *Server) opdsKomgaSeriesThumbnail(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.serveSeriesThumbOrPlaceholder(w, r, series.ID)
-}
-
-// opdsKomgaBookThumbnail serves strictly book-own covers without series fallback.
-func (s *Server) opdsKomgaBookThumbnail(w http.ResponseWriter, r *http.Request) {
-	book, err := s.store.BookByID(r.Context(), chi.URLParam(r, "bookID"))
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")
-			return
-		}
-		s.writeDBError(w, r, err)
-		return
-	}
-	var thumbErr error
-	if s.thumbs != nil {
-		data, found, tErr := s.thumbs.GetBookCover(r.Context(), book.ID)
-		if writeThumbnailCanceled(w, r, tErr) {
-			return
-		}
-		if errors.Is(tErr, sql.ErrNoRows) {
-			writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")
-			return
-		}
-		if tErr == nil && found {
-			s.writeKomgaCover(w, r, data)
-			return
-		}
-		thumbErr = tErr
-	}
-	s.writeOPDSThumbnailFallback(w, r, thumbErr)
 }

@@ -216,6 +216,9 @@ WHERE user_id=? AND (series_id=? OR book_id IN (
 	if _, err := tx.ExecContext(ctx, `DELETE FROM book_read_progress_tombstones WHERE deleted_at<?`, tombstoneCutoffText()); err != nil {
 		return err
 	}
+	if err := deleteVirtualChaptersProgressForSeriesTx(ctx, tx, userID, seriesID); err != nil {
+		return err
+	}
 	return mtx.Commit()
 }
 
@@ -247,6 +250,9 @@ WHERE user_id=? AND (series_id=? OR book_id IN (
   SELECT ubs.source_book_id FROM union_book_sources ubs
   JOIN books ub ON ub.id=ubs.union_book_id WHERE ub.series_id=?
 ))`, userID, seriesID, seriesID); err != nil {
+		return err
+	}
+	if err := markVirtualChaptersCompletedForSeriesTx(ctx, tx, userID, seriesID, now); err != nil {
 		return err
 	}
 	return mtx.Commit()
@@ -329,6 +335,9 @@ WHERE user_id=? AND book_id IN (
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM book_read_progress_tombstones WHERE deleted_at<?`, tombstoneCutoffText()); err != nil {
+		return err
+	}
+	if err := syncVirtualChaptersForSeriesProgressTx(ctx, tx, userID, seriesID, lastBookNumberSortRead, now); err != nil {
 		return err
 	}
 	return mtx.Commit()
@@ -571,10 +580,7 @@ ON CONFLICT(user_id,book_id) DO UPDATE SET
 			userID, completedInt, pageValue, now, completedAt, now, book.ID); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `
-DELETE FROM book_read_progress_tombstones
-WHERE user_id=? AND (book_id=? OR book_id IN (SELECT source_book_id FROM union_book_sources WHERE union_book_id=?))`,
-			userID, book.ID, book.ID); err != nil {
+		if err := finishBookProgressWriteTx(ctx, tx, userID, book.ID, completedValue, now); err != nil {
 			return err
 		}
 		result = BookReadProgressWriteResult{
@@ -615,7 +621,7 @@ WHERE user_id=? AND (book_id=? OR book_id IN (SELECT source_book_id FROM union_b
 		if _, err := tx.ExecContext(ctx, `DELETE FROM book_read_progress_tombstones WHERE deleted_at<?`, tombstoneCutoffText()); err != nil {
 			return err
 		}
-		return nil
+		return deleteVirtualChaptersProgressForBookTx(ctx, tx, userID, bookID)
 	})
 }
 

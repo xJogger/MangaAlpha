@@ -114,6 +114,7 @@ func (s *Server) komgaRoutes(r chi.Router) {
 	r.Get("/readlists/{id}/thumbnails", s.emptyList)
 
 	s.registerPageFavoriteRoutes(r)
+	s.registerVirtualChapterRoutes(r)
 
 	r.Get("/genres", s.komgaGenres)
 	r.Get("/tags", s.komgaTags)
@@ -599,7 +600,7 @@ func (s *Server) komgaSeriesBooks(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
-	s.komgaBookPage(w, r, series.ID)
+	s.komgaSeriesBooksWithVirtualChapters(w, r, series)
 }
 
 func (s *Server) komgaBooks(w http.ResponseWriter, r *http.Request) {
@@ -651,9 +652,13 @@ func (s *Server) komgaBookPage(w http.ResponseWriter, r *http.Request, seriesID 
 }
 
 func (s *Server) komgaBookByID(w http.ResponseWriter, r *http.Request) {
-	book, err := s.store.BookByID(r.Context(), chi.URLParam(r, "bookID"))
+	rawID := chi.URLParam(r, "bookID")
+	book, err := s.store.BookByID(r.Context(), rawID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
+			if s.tryServeVirtualChapterByID(w, r, rawID) {
+				return
+			}
 			writeError(w, 404, "NOT_FOUND", "Book not found.")
 			return
 		}
@@ -791,48 +796,16 @@ func (s *Server) komgaBookPrevious(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) komgaBookSibling(w http.ResponseWriter, r *http.Request, next bool) {
-	book, err := s.store.BookByID(r.Context(), chi.URLParam(r, "bookID"))
-	if err != nil {
-		writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")
-		return
-	}
-	var sibling database.Book
-	if next {
-		sibling, err = s.store.NextBookInSeries(r.Context(), book)
-	} else {
-		sibling, err = s.store.PreviousBookInSeries(r.Context(), book)
-	}
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			writeError(w, http.StatusNotFound, "NOT_FOUND", "Sibling book not found.")
-			return
-		}
-		s.writeDBError(w, r, err)
-		return
-	}
-	series, err := s.store.SeriesByID(r.Context(), sibling.SeriesID)
-	if err != nil {
-		s.writeDBError(w, r, err)
-		return
-	}
-	seriesMeta, _ := s.store.SeriesMetadataByID(r.Context(), series)
-	progress, ok, err := s.store.BookReadProgress(r.Context(), sibling.ID)
-	if err != nil {
-		s.writeDBError(w, r, err)
-		return
-	}
-	bookMeta, _, err := s.store.BookMetadataByID(r.Context(), sibling.ID)
-	if err != nil {
-		s.writeDBError(w, r, err)
-		return
-	}
-	dto := bookDTOWithLibraryPublicID(sibling, series, s.publicLibraryID(r.Context(), sibling.LibraryID), seriesMeta, progress, ok, bookMeta)
-	writeJSON(w, http.StatusOK, dto)
+	s.komgaBookOrVirtualChapterSibling(w, r, next)
 }
 
 func (s *Server) komgaBookReadProgress(w http.ResponseWriter, r *http.Request) {
-	book, err := s.store.BookByID(r.Context(), chi.URLParam(r, "bookID"))
+	rawID := chi.URLParam(r, "bookID")
+	book, err := s.store.BookByID(r.Context(), rawID)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) && s.tryServeVirtualChapterReadProgress(w, r, rawID) {
+			return
+		}
 		writeError(w, 404, "NOT_FOUND", "Book not found.")
 		return
 	}
@@ -853,8 +826,12 @@ func (s *Server) deleteKomgaBookReadProgress(w http.ResponseWriter, r *http.Requ
 	if !ok {
 		return
 	}
-	book, err := s.store.BookByID(ctx, chi.URLParam(r, "bookID"))
+	rawID := chi.URLParam(r, "bookID")
+	book, err := s.store.BookByID(ctx, rawID)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) && s.tryDeleteVirtualChapterReadProgress(ctx, w, r, rawID) {
+			return
+		}
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")
 		return
 	}
@@ -952,6 +929,9 @@ func (s *Server) applyKomgaBookReadProgress(ctx context.Context, w http.Response
 	book, err := s.store.BookByID(ctx, bookID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
+			if s.tryApplyVirtualChapterReadProgress(ctx, w, r, bookID, completed, page) {
+				return
+			}
 			writeError(w, 404, "NOT_FOUND", "Book not found.")
 			return
 		}
@@ -1055,13 +1035,8 @@ func attachBookProgressTimestamps(ctx context.Context, w http.ResponseWriter, ra
 }
 
 func (s *Server) komgaBookFile(w http.ResponseWriter, r *http.Request) {
-	book, err := s.store.BookByID(r.Context(), chi.URLParam(r, "bookID"))
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")
-			return
-		}
-		s.writeDBError(w, r, err)
+	book, handled := s.requirePhysicalBookForFile(w, r, chi.URLParam(r, "bookID"))
+	if handled {
 		return
 	}
 	if lib, lErr := s.store.LibraryBasic(r.Context(), book.LibraryID); lErr == nil && lib.Caps().IsVirtualRemoteMount {
@@ -1147,8 +1122,12 @@ func (s *Server) komgaBookFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) komgaPages(w http.ResponseWriter, r *http.Request) {
-	book, err := s.store.BookByID(r.Context(), chi.URLParam(r, "bookID"))
+	rawID := chi.URLParam(r, "bookID")
+	book, err := s.store.BookByID(r.Context(), rawID)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) && s.tryServeVirtualChapterPages(w, r, rawID) {
+			return
+		}
 		writeError(w, 404, "NOT_FOUND", "Book not found.")
 		return
 	}
@@ -1158,6 +1137,7 @@ func (s *Server) komgaPages(w http.ResponseWriter, r *http.Request) {
 		s.archiveErrorForBookModel(r.Context(), w, book, err)
 		return
 	}
+	s.maybeLazyDetectVirtualChaptersOnFirstRead(r.Context(), book, pages)
 	if wasCold && len(pages) > 0 {
 		// Emit lightweight BookChanged SSE only after explicit /pages lazy indexing succeeds
 		// (never on browse/list/HEAD paths, preserving zero-implicit-unpack).
@@ -1186,8 +1166,12 @@ func (s *Server) komgaPages(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) komgaBookLoadStatus(w http.ResponseWriter, r *http.Request) {
-	book, err := s.store.BookByID(r.Context(), chi.URLParam(r, "bookID"))
+	rawID := chi.URLParam(r, "bookID")
+	book, err := s.store.BookByID(r.Context(), rawID)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) && s.tryServeVirtualChapterLoadStatus(w, r, rawID) {
+			return
+		}
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")
 		return
 	}
@@ -1214,9 +1198,8 @@ func (s *Server) komgaRawPageImage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveKomgaPageImage(w http.ResponseWriter, r *http.Request, raw bool) {
-	book, err := s.store.BookByID(r.Context(), chi.URLParam(r, "bookID"))
-	if err != nil {
-		writeError(w, 404, "NOT_FOUND", "Book not found.")
+	book, ok := s.loadBookOrServeVirtualChapterPageImage(w, r, raw)
+	if !ok {
 		return
 	}
 	pageNumber, err := strconv.Atoi(chi.URLParam(r, "pageNumber"))
@@ -1809,41 +1792,4 @@ func bookDTOWithLibraryPublicID(
 		"readingDirectionHint": readingDirHint, "fileDownloadUrl": fileDownloadURL,
 	}
 	return dto
-}
-
-func bookReadProgressDTO(progress database.BookReadProgress) map[string]any {
-	page := 1
-	if progress.Page != nil && *progress.Page > 0 {
-		page = *progress.Page
-	}
-	ts := progress.UpdatedAt.UTC()
-	if progress.ReadDate != nil {
-		ts = progress.ReadDate.UTC()
-	}
-	readDateStr := ts.Format(time.RFC3339Nano)
-	lastModStr := progress.UpdatedAt.UTC().Format(time.RFC3339Nano)
-	return map[string]any{
-		"completed":    progress.Completed,
-		"page":         page,
-		"readDate":     readDateStr,
-		"created":      readDateStr,
-		"lastModified": lastModStr,
-		"deviceId":     "",
-		"deviceName":   "",
-	}
-}
-
-func formatBytes(value int64) string {
-	if value < 1024 {
-		return fmt.Sprintf("%d B", value)
-	}
-	units := []string{"KB", "MB", "GB", "TB"}
-	size := float64(value)
-	for _, unit := range units {
-		size /= 1024
-		if size < 1024 || unit == "TB" {
-			return fmt.Sprintf("%.1f %s", math.Round(size*10)/10, unit)
-		}
-	}
-	return fmt.Sprintf("%d B", value)
 }

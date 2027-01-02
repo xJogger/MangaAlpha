@@ -524,29 +524,31 @@ type BangumiScrapeRun struct {
 }
 
 type Book struct {
-	ID                  string
-	ShortID             string
-	SeriesID            string
-	LibraryID           string
-	FileID              string
-	ParentCID           string
-	Name                string
-	Size                int64
-	PickCode            string
-	SHA1                string
-	FileCreatedAt       *time.Time
-	FileModifiedAt      *time.Time
-	NumberSort          float64
-	CreatedAt           time.Time
-	UpdatedAt           time.Time
-	PageCount           int
-	EPUBModeOverride    string
-	EPUBLayout          string
-	EPUBLayoutVersion   string
-	ReadingDirHint      string
-	RawSize             int64
-	NeedSizeCalibration bool
-	ResourceKey         string
+	ID                   string
+	ShortID              string
+	SeriesID             string
+	LibraryID            string
+	FileID               string
+	ParentCID            string
+	Name                 string
+	Size                 int64
+	PickCode             string
+	SHA1                 string
+	FileCreatedAt        *time.Time
+	FileModifiedAt       *time.Time
+	NumberSort           float64
+	CreatedAt            time.Time
+	UpdatedAt            time.Time
+	PageCount            int
+	EPUBModeOverride     string
+	EPUBLayout           string
+	EPUBLayoutVersion    string
+	ReadingDirHint       string
+	RawSize              int64
+	NeedSizeCalibration  bool
+	ResourceKey          string
+	VirtualChaptersState string
+	VirtualChaptersCount int
 }
 
 func (b Book) PublicID() string {

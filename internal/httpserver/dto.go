@@ -1,9 +1,11 @@
 package httpserver
 
 import (
+	"fmt"
 	"math"
 	"net/http"
 	"net/url"
+	"time"
 
 	"github.com/xJogger/fake-komga-115/internal/database"
 )
@@ -102,4 +104,41 @@ func makePage[T any](content []T, page, size int, total int64, unpaged bool) pag
 		Last: totalPages == 0 || page >= totalPages-1, Size: size, Number: page, Sort: sortInfo,
 		NumberOfElements: len(content), First: page == 0, Empty: len(content) == 0,
 	}
+}
+
+func bookReadProgressDTO(progress database.BookReadProgress) map[string]any {
+	page := 1
+	if progress.Page != nil && *progress.Page > 0 {
+		page = *progress.Page
+	}
+	ts := progress.UpdatedAt.UTC()
+	if progress.ReadDate != nil {
+		ts = progress.ReadDate.UTC()
+	}
+	readDateStr := ts.Format(time.RFC3339Nano)
+	lastModStr := progress.UpdatedAt.UTC().Format(time.RFC3339Nano)
+	return map[string]any{
+		"completed":    progress.Completed,
+		"page":         page,
+		"readDate":     readDateStr,
+		"created":      readDateStr,
+		"lastModified": lastModStr,
+		"deviceId":     "",
+		"deviceName":   "",
+	}
+}
+
+func formatBytes(value int64) string {
+	if value < 1024 {
+		return fmt.Sprintf("%d B", value)
+	}
+	units := []string{"KB", "MB", "GB", "TB"}
+	size := float64(value)
+	for _, unit := range units {
+		size /= 1024
+		if size < 1024 || unit == "TB" {
+			return fmt.Sprintf("%.1f %s", math.Round(size*10)/10, unit)
+		}
+	}
+	return fmt.Sprintf("%d B", value)
 }

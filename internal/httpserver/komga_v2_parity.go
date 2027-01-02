@@ -263,8 +263,12 @@ type r2ProgressionPayload struct {
 
 func (s *Server) getKomgaBookProgression(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	book, err := s.store.BookByID(ctx, chi.URLParam(r, "bookID"))
+	rawID := chi.URLParam(r, "bookID")
+	book, err := s.store.BookByID(ctx, rawID)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) && s.tryServeVirtualChapterR2Progression(w, r, rawID) {
+			return
+		}
 		s.writeNotFoundOrDB(w, r, err, "Book not found.")
 		return
 	}
@@ -325,8 +329,12 @@ func (s *Server) putKomgaBookProgression(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	book, err := s.store.BookByID(ctx, chi.URLParam(r, "bookID"))
+	rawID := chi.URLParam(r, "bookID")
+	book, err := s.store.BookByID(ctx, rawID)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) && s.tryPutVirtualChapterR2Progression(ctx, w, r, rawID) {
+			return
+		}
 		s.writeNotFoundOrDB(w, r, err, "Book not found.")
 		return
 	}

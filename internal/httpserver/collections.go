@@ -670,7 +670,7 @@ func (s *Server) komgaReadListThumbnail(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) komgaBookReadLists(w http.ResponseWriter, r *http.Request) {
-	book, err := s.store.BookByID(r.Context(), chi.URLParam(r, "bookID"))
+	book, err := s.resolveBookOrVirtualChapterParent(r.Context(), chi.URLParam(r, "bookID"))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")

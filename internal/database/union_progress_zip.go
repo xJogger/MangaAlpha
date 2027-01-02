@@ -233,21 +233,8 @@ WHERE id=?`)
 		}); err != nil {
 		return false, err
 	}
-	if err := execChunkedDelete(ctx, tx, `DELETE FROM zip_indexes WHERE book_id IN `, epubStateResets); err != nil {
+	if err := resetUnionBookDerivedStateTx(ctx, tx, epubStateResets, archiveChanges); err != nil {
 		return false, err
-	}
-	if len(epubStateResets) > 0 {
-		for _, chunk := range chunkStrings(epubStateResets, sqlInChunkSize) {
-			args := make([]any, len(chunk))
-			for i, id := range chunk {
-				args[i] = id
-			}
-			if _, err := tx.ExecContext(ctx, ExpandInPlaceholders(`
-UPDATE books SET epub_layout='',epub_layout_version='',reading_dir_hint=''
-WHERE id IN (?...) AND (epub_layout<>'' OR epub_layout_version<>'' OR reading_dir_hint<>'')`, len(chunk)), args...); err != nil {
-				return false, err
-			}
-		}
 	}
 	if len(syncForceSources) > 0 {
 		for _, chunk := range chunkStrings(syncForceSources, sqlInChunkSize) {
@@ -823,7 +810,7 @@ func (s *Store) UnionBookSourceBooks(ctx context.Context, unionBookID string) ([
 	rows, err := s.db.QueryContext(ctx, `
 SELECT b.id,b.short_id,b.series_id,b.library_id,b.file_id,b.parent_cid,b.name,b.size,b.pick_code,b.sha1,
  b.file_created_at,b.file_modified_at,b.effective_number_sort,b.created_at,b.updated_at,coalesce(z.page_count,0),
- b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint,b.raw_size,b.need_size_calibration,b.resource_key,
+ b.epub_mode_override,b.epub_layout,b.epub_layout_version,b.reading_dir_hint,b.raw_size,b.need_size_calibration,b.resource_key,b.virtual_chapters_state,b.virtual_chapters_count,
  ubs.priority,l.short_id,l.name,l.provider_type,
  CASE WHEN l.webdav_account_id<>'' THEN coalesce((SELECT w.name FROM webdav_accounts w WHERE w.id=l.webdav_account_id),'') ELSE '' END,
  CASE WHEN l.gdrive_account_id<>'' THEN coalesce((SELECT g.name FROM gdrive_accounts g WHERE g.id=l.gdrive_account_id),'') ELSE '' END,
@@ -854,7 +841,7 @@ ORDER BY ubs.priority ASC`, unionBookID)
 			&b.ID, &b.ShortID, &b.SeriesID, &b.LibraryID, &b.FileID, &b.ParentCID,
 			&b.Name, &b.Size, &b.PickCode, &b.SHA1, &fileCreated, &fileModified,
 			&b.NumberSort, &created, &updated, &b.PageCount,
-			&b.EPUBModeOverride, &b.EPUBLayout, &b.EPUBLayoutVersion, &b.ReadingDirHint, &b.RawSize, &b.NeedSizeCalibration, &b.ResourceKey,
+			&b.EPUBModeOverride, &b.EPUBLayout, &b.EPUBLayoutVersion, &b.ReadingDirHint, &b.RawSize, &b.NeedSizeCalibration, &b.ResourceKey, &b.VirtualChaptersState, &b.VirtualChaptersCount,
 			&src.Priority, &src.SourceLibraryShortID, &src.SourceLibraryName, &src.ProviderType, &src.WebDAVAccountName, &src.GDriveAccountName, &src.RemoteAccountName, &src.SourceSize,
 		); err != nil {
 			return nil, nil, err

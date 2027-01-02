@@ -422,17 +422,7 @@ func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
 		bm := bookMetas[b.ID]
 		bookProgress, hasProgress := bookProgresses[b.ID]
 		dto := bookDTOWithLibraryPublicID(b, series, libPubID, meta, bookProgress, hasProgress, bm)
-		if hasProgress {
-			progressDTO := dto["readProgress"].(map[string]any)
-			// Match julianday's millisecond rounding, which caps the fraction at .999.
-			updated := bookProgress.UpdatedAt.UTC()
-			second := updated.Truncate(time.Second)
-			fraction := min(updated.Sub(second).Round(time.Millisecond), 999*time.Millisecond)
-			progressDTO["lastModified"] = second.Add(fraction).Format(time.RFC3339Nano)
-			if !bookProgress.Completed && (bookProgress.Page == nil || *bookProgress.Page <= 0) {
-				progressDTO["page"] = 0
-			}
-		}
+		normalizeSeriesDetailBookProgressDTO(dto, bookProgress, hasProgress)
 		bookDTOList = append(bookDTOList, dto)
 		extra := bookMetadataSummary(bm, coverCandidates[b.ID], showNSFW)
 		bookPubID := b.PublicID()
@@ -450,6 +440,10 @@ func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		bookExtras[bookPubID] = extra
+	}
+	if err := s.attachSeriesDetailVirtualPackFields(ctx, books, bookDTOList, library.IsRemoteMount()); err != nil {
+		s.writeDBError(w, r, err)
+		return
 	}
 	payload := map[string]any{
 		"books": bookDTOList, "bookExtras": bookExtras,
@@ -504,6 +498,7 @@ func (s *Server) seriesRichDetail(w http.ResponseWriter, r *http.Request) {
 			"inProgress": summary.InProgress, "completed": summary.Completed,
 			"allRead": progress.BooksReadCount == progress.BooksCount,
 		}
+		s.enrichStartTargetVirtualPack(ctx, target, startTarget)
 	}
 	libPayload := map[string]any{
 		"id":                libPubID,
@@ -655,7 +650,7 @@ func (s *Server) seriesMaintenanceStats(ctx context.Context, seriesID string, bo
 
 func (s *Server) bookRichDetail(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
-	book, err := s.store.BookByID(r.Context(), chi.URLParam(r, "bookID"))
+	book, err := s.resolveBookOrVirtualChapterParent(r.Context(), chi.URLParam(r, "bookID"))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "NOT_FOUND", "Book not found.")
@@ -863,6 +858,7 @@ func (s *Server) buildBookRichDetail(
 
 	libPubID := library.PublicID()
 	bookDTO := bookDTOWithLibraryPublicID(book, series, libPubID, seriesMeta, progress, hasProgress, bookMeta)
+	s.attachSingleCollapsedVirtualPackFields(ctx, book, bookDTO, library.IsRemoteMount())
 	fileDownloadURL := bookEPUBFileDownloadURL(book)
 	return map[string]any{
 		"book":                 bookDTO,

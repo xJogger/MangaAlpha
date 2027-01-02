@@ -245,16 +245,13 @@ func applyMigrations(db *sql.DB) error {
 		ensureExternalIngestLogsTable,
 		ensureV42ClearStaleChainReminders,
 		ensurePageFavoritesSchema,
+		ensureV410StorageSchema,
+		ensureV410RemoteMountSchema,
+		ensureV413VirtualChaptersSchema,
 	} {
 		if err := postFn(db); err != nil {
 			return err
 		}
-	}
-	if err := ensureV410StorageSchema(db); err != nil {
-		return err
-	}
-	if err := ensureV410RemoteMountSchema(db); err != nil {
-		return err
 	}
 	return ensureStatsRollupTables(db)
 }

@@ -907,6 +907,9 @@ func (s *Server) cancelLibraryJobs(ctx context.Context, libraryID string) {
 	if s.tasks != nil {
 		s.tasks.CancelLibrary(ctx, libraryID)
 	}
+	if s.vcBatch != nil {
+		s.vcBatch.CancelLibrary(libraryID)
+	}
 }
 
 func (s *Server) deleteLibrary(w http.ResponseWriter, r *http.Request) {
