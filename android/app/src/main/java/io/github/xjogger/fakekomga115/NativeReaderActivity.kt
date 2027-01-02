@@ -12,7 +12,6 @@ import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
@@ -70,6 +69,7 @@ import io.github.xjogger.fakekomga115.reader.bubble.BubbleBudgetTier
 import io.github.xjogger.fakekomga115.reader.bubble.BubbleDetectionCoordinator
 import io.github.xjogger.fakekomga115.reader.bubble.BubbleDetectorNative
 import io.github.xjogger.fakekomga115.reader.bubble.BubbleTapHit
+import io.github.xjogger.fakekomga115.reader.controller.ReaderBookLoader
 import io.github.xjogger.fakekomga115.reader.controller.ReaderEpubFallbackController
 import io.github.xjogger.fakekomga115.reader.controller.ReaderEpubFallbackHost
 import io.github.xjogger.fakekomga115.reader.controller.ReaderMagnifierHost
@@ -92,8 +92,6 @@ import io.github.xjogger.fakekomga115.reader.data.ReaderPageStore
 import io.github.xjogger.fakekomga115.reader.data.ReaderProgress
 import io.github.xjogger.fakekomga115.reader.data.RemoteProgressConflictState
 import io.github.xjogger.fakekomga115.reader.data.selectSlidingPrefetchPages
-import io.github.xjogger.fakekomga115.reader.data.loadProgressDisplay
-import io.github.xjogger.fakekomga115.reader.data.pollLoadStatus
 import io.github.xjogger.fakekomga115.reader.data.shouldOfferOneShotLowBandwidth
 import io.github.xjogger.fakekomga115.reader.model.BubbleDisplayStyle
 import io.github.xjogger.fakekomga115.reader.model.BubbleTriggerMode
@@ -104,7 +102,6 @@ import io.github.xjogger.fakekomga115.reader.model.EinkOffloadRequest
 import io.github.xjogger.fakekomga115.reader.model.FlashColor
 import io.github.xjogger.fakekomga115.reader.model.MagnifierMode
 import io.github.xjogger.fakekomga115.reader.model.NavBarMode
-import io.github.xjogger.fakekomga115.reader.model.PageActionsHelper
 import io.github.xjogger.fakekomga115.reader.model.ReaderBackground
 import io.github.xjogger.fakekomga115.reader.model.ReaderBubbleConfig
 import io.github.xjogger.fakekomga115.reader.model.ReaderConfigSnapshot
@@ -172,11 +169,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import java.io.IOException
@@ -187,8 +184,11 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private val readerScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var api: ReaderApi
     private lateinit var store: ReaderPageStore
+    private lateinit var bookLoader: ReaderBookLoader
     private lateinit var root: FrameLayout
     private lateinit var viewport: FrameLayout
+    private var offlineMode = false
+    private var activeOfflineBook = false
     private var progress: ReaderProgress? = null
     private var activeAgslActive by mutableStateOf(false)
     private var activeViewportMatrix by mutableStateOf(false to false)
@@ -488,14 +488,17 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         }
         einkMode = BuildConfig.IS_EINK_EDITION || intent.getBooleanExtra("einkMode", false)
         einkDarkMode = if (einkMode) runCatching { readEinkDarkModePref(this) }.getOrDefault(false) else false
+        offlineMode = intent.getBooleanExtra("offlineMode", false)
         api = ReaderApi(session, AppBootstrapPrefs(this).deviceId())
         ReaderPreferences.cachedIdentity(session)?.let { cached ->
             api.seedIdentity(cached.userId, cached.isAdmin, cached.rolesKnown)
         }
+        intent.getStringExtra("offlineUserId")?.takeIf { it.isNotBlank() }?.let(api::seedUserId)
         savedInstanceState?.getString("userId")?.let(api::seedUserId)
         incognito = intent.getBooleanExtra("incognito", false)
         refreshDetail = savedInstanceState?.getBoolean("refreshDetail", false) ?: false
-        progress = ReaderProgress(this, api, incognito).apply {
+        bookLoader = ReaderBookLoader(this, api, offlineMode, settingsController) { progress }
+        progress = ReaderProgress(this, api, incognito, onLocalRecorded = bookLoader::mirrorProgressToOfflineStore).apply {
             savedInstanceState?.getString("changedProgress")?.let { raw ->
                 restoreSaved(parseSavedProgress(raw))
             }
@@ -511,12 +514,12 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         })
         createContent()
         try {
-            store = ReaderPageStore(cacheDir, api)
+            store = ReaderPageStore(cacheDir, api, offlinePageProvider = bookLoader::resolveOfflinePageFile)
         } catch (_: IOException) {
             showError(AppStrings.tr("无法创建临时图片缓存。"))
             return
         }
-        if (einkMode) {
+        if (einkMode && !offlineMode) {
             settingsController.fetchEinkOffloadCapabilitiesAsync()
         }
         magnifierController.initialize(this)
@@ -948,6 +951,11 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
 
     private fun openBook(id: String, requestedPage: Int, requestedHalf: PageHalf = PageHalf.FULL) {
         if (closing) return
+        val departingBook = book
+        val departingCompleted = pageFinished && pages.isNotEmpty() && page >= pages.size
+        if (departingBook != null && departingBook.id != id && departingCompleted) {
+            readerScope.launch(Dispatchers.IO) { bookLoader.handleVolumeClosed(departingBook.id, true) }
+        }
         dismissUnlock()
         dismissSheet()
         magnifierController.dismissFreeLoupe(releaseCache = true)
@@ -977,77 +985,23 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         opening = readerScope.launch {
             var fetchedBook: ReaderBook? = null
             try {
-                val (loadedBook, pagesResponse) = coroutineScope {
-                    val started = SystemClock.elapsedRealtime()
-                    val polling = launch {
-                        pollLoadStatus({ if (api.userId != null || api.identified) api.loadStatus(id) else null }) { result ->
-                            val loading = status?.takeIf { it.loading } ?: return@pollLoadStatus
-                            val elapsed = SystemClock.elapsedRealtime() - started
-                            val active = result?.takeIf { it.active }
-                            status = loading.copy(
-                                progress = loadProgressDisplay(loading.message, result, elapsed),
-                                offerLowBandwidth = offerLowBandwidth(
-                                    maxOf(active?.bytesTotal ?: 0, active?.bytesLoaded ?: 0),
-                                    maxOf(elapsed, active?.elapsedMs ?: 0),
-                                ),
-                            )
-                        }
-                    }
-                    try {
-                        val identifyDeferred = async {
-                            if (!api.identified) api.identify()
-                        }
-                        val seriesDeferred = async {
-                            if (settingsController.settings == null) api.series(seriesId) else null
-                        }
-                        val rawSettingsDeferred = async {
-                            if (settingsController.settings == null) settingsController.fetchRawSettings() else null
-                        }
-                        val accountDeferred = async {
-                            if (lowBandwidthState == null) {
-                                try {
-                                    lowBandwidthState = withTimeoutOrNull(2_500) { api.fetchLowBandwidthState() }
-                                    store.lowBandwidth = sessionLowBandwidth || lowBandwidthState?.effective == true
-                                    if (store.lowBandwidth) status = status?.copy(offerLowBandwidth = false)
-                                } catch (cancel: CancellationException) {
-                                    throw cancel
-                                } catch (_: Exception) {
-                                    // Older or temporarily unavailable account endpoints leave the reader usable.
-                                }
-                            }
-                        }
-                        val bookDeferred = async { api.book(id) }
-                        val pagesDeferred = async {
-                            try {
-                                Result.success(api.pages(id))
-                            } catch (cancel: CancellationException) {
-                                throw cancel
-                            } catch (error: Throwable) {
-                                Result.failure(error)
-                            }
-                        }
-
-                        identifyDeferred.await()
-                        progress?.replayPersisted()
-                        val current = bookDeferred.await()
-                        if (current.seriesId != seriesId) throw IOException("Volume does not belong to series")
-                        fetchedBook = current
-                        val availablePages = pagesDeferred.await().getOrThrow()
-                        if (settingsController.settings == null) {
-                            settingsController.applyConfiguration(
-                                checkNotNull(seriesDeferred.await()),
-                                rawSettingsDeferred.await(),
-                            )
-                        } else {
-                            seriesDeferred.await()
-                            rawSettingsDeferred.await()
-                        }
-                        accountDeferred.await()
-                        current to availablePages
-                    } finally {
-                        polling.cancel()
-                    }
-                }
+                val loaded = bookLoader.loadBook(
+                    bookId = id,
+                    seriesId = seriesId,
+                    store = store,
+                    sessionLowBandwidth = sessionLowBandwidth,
+                    lowBandwidthState = lowBandwidthState,
+                    onLowBandwidthState = { updated ->
+                        lowBandwidthState = updated
+                        if (store.lowBandwidth) status = status?.copy(offerLowBandwidth = false)
+                    },
+                    onFetchedBook = { fetchedBook = it },
+                    onStatusPoll = { result, elapsed ->
+                        status = bookLoader.applyLoadingPollStatus(status, result, elapsed, ::offerLowBandwidth)
+                    },
+                )
+                val loadedBook = loaded.book
+                val pagesResponse = loaded.pagesResponse
                 val loadedPages = pagesResponse.pages
                 if (loadedPages.isEmpty()) {
                     showError(AppStrings.tr("此卷没有可阅读的页面。"), retry)
@@ -1057,14 +1011,15 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                     refreshDetail = true
                 }
                 val firstVolume = book == null
-                progress?.flush()
+                if (!offlineMode) progress?.flush()
+                activeOfflineBook = loaded.fromOffline
                 book = loadedBook
                 pages = loadedPages
                 bookReadingDirectionHint = pagesResponse.readingDirectionHint ?: loadedBook.readingDirectionHint
                 pageHalf = requestedHalf
                 pageFinished = requestedHalf == PageHalf.FULL
                 page = progressConflictController.prepareForOpen(loadedBook, requestedPage, pageFinished, loadedPages.size)
-                if (firstVolume && !incognito && settingsController.settings?.webDefault() == true) {
+                if (firstVolume && !incognito && !offlineMode && settingsController.settings?.webDefault() == true) {
                     switchToWeb()
                     return@launch
                 }
@@ -1078,8 +1033,10 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                 status = null
                 viewport.visibility = View.VISIBLE
                 renderViewer()
-                progressConflictController.probeOnce(loadedBook, loadedPages.size)
-                pageFavoriteController.loadForBook(loadedBook.id)
+                if (!offlineMode) {
+                    progressConflictController.probeOnce(loadedBook, loadedPages.size)
+                    pageFavoriteController.loadForBook(loadedBook.id)
+                }
                 loadNeighbors(loadedBook)
                 applyAppearance()
             } catch (cancel: CancellationException) {
@@ -1186,7 +1143,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             coroutineScope {
                 for (forward in listOf(false, true)) launch {
                     try {
-                        val sibling = api.sibling(current, forward)
+                        val sibling = bookLoader.findSibling(current, forward, activeOfflineBook)
                         if (book == current) setNeighbor(forward, sibling)
                     } catch (cancel: CancellationException) {
                         throw cancel
@@ -1225,7 +1182,8 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         changingVolume = readerScope.launch {
             try {
                 val known = if (forward) nextKnown else previousKnown
-                val sibling = if (known) (if (forward) next else previous) else api.sibling(current, forward)
+                val sibling = if (known) (if (forward) next else previous)
+                else bookLoader.findSibling(current, forward, activeOfflineBook)
                 setNeighbor(forward, sibling)
                 if (sibling == null) {
                     toast(if (forward) AppStrings.tr("已到最后一卷") else AppStrings.tr("已到第一卷"))
@@ -1265,7 +1223,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         val activeOffload = EinkOffloadViewerSpec.fromReaderConfig(
             einkMode = einkMode,
             config = effects,
-            capabilities = offloadCapabilities,
+            capabilities = if (activeOfflineBook || offlineMode) null else offloadCapabilities,
             compareOriginal = settingsController.compareOriginal,
         )
         val spec = ViewerSpec(
@@ -1545,28 +1503,18 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         if (closing || !api.session.current()) return
         exportingPage = readerScope.launch {
             try {
-                if (action == ReaderPageAction.COVER) {
-                    PageActionsHelper.setAsBookCover(api, store, current, entry, half, crop)
-                    toast(AppStrings.tr("已设为本卷封面"))
-                    return@launch
-                }
-                val exported = store.exportImage(current, entry, half, crop)
-                if (!api.session.current() || closing) return@launch
-                val name = "${current.title} - ${entry.number}"
-                when (action) {
-                    ReaderPageAction.SAVE -> {
-                        PageActionsHelper.saveToGallery(this@NativeReaderActivity, exported, name)
-                        toast(AppStrings.tr("已保存到系统相册"))
-                    }
-                    ReaderPageAction.SHARE -> {
-                        startActivity(PageActionsHelper.shareImage(this@NativeReaderActivity, exported, name))
-                    }
-                    ReaderPageAction.COPY -> {
-                        PageActionsHelper.copyToClipboard(this@NativeReaderActivity, exported, name)
-                        toast(AppStrings.tr("已复制图片到剪贴板"))
-                    }
-                    ReaderPageAction.COVER -> Unit
-                }
+                bookLoader.executePageAction(
+                    activity = this@NativeReaderActivity,
+                    store = store,
+                    current = current,
+                    entry = entry,
+                    half = half,
+                    crop = crop,
+                    action = action,
+                    isClosing = { closing },
+                    onStartActivity = ::startActivity,
+                    onToast = ::toast,
+                )
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {
@@ -1789,7 +1737,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         val offloadActive = EinkOffloadViewerSpec.fromReaderConfig(
             einkMode = einkMode,
             config = effects ?: snapshot,
-            capabilities = offloadCapabilities,
+            capabilities = if (activeOfflineBook || offlineMode) null else offloadCapabilities,
             compareOriginal = settingsController.compareOriginal,
         ) != null
 
@@ -2047,10 +1995,17 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         exportingPage?.cancel()
         epubController.cancel()
         stopFlash()
+        val closingBookId = book?.id
+        val closingCompleted = pageFinished && pages.isNotEmpty() && page >= pages.size
         readerScope.launch {
-            withTimeoutOrNull(6_500) { progress?.flush()?.join() }
+            if (closingCompleted) {
+                withContext(Dispatchers.IO) { bookLoader.handleVolumeClosed(closingBookId, true) }
+            }
+            if (!offlineMode) {
+                withTimeoutOrNull(6_500) { progress?.flush()?.join() }
+            }
             if (api.session.current()) {
-                if (progress?.hasPending == true) toast(AppStrings.tr("阅读进度暂未同步"), duringExit = true)
+                if (!offlineMode && progress?.hasPending == true) toast(AppStrings.tr("阅读进度暂未同步"), duringExit = true)
                 deliverResult()
             }
             finishActivity()
@@ -2141,6 +2096,20 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                 .putExtra("origin", origin).putExtra("local", local).putExtra("sessionKey", sessionKey)
                 .putExtra("seriesId", seriesId).putExtra("bookId", bookId).putExtra("page", page)
                 .putExtra("incognito", incognito).putExtra("einkMode", einkMode)
+            host.startActivityForResult(intent, requestCode)
+            return true
+        }
+
+        @JvmStatic
+        fun launchOffline(
+            host: Activity, requestCode: Int, origin: String, local: Boolean, sessionKey: String,
+            userId: String, seriesId: String, bookId: String, page: Int, einkMode: Boolean,
+        ): Boolean {
+            val intent = Intent(host, NativeReaderActivity::class.java)
+                .putExtra("origin", origin).putExtra("local", local).putExtra("sessionKey", sessionKey)
+                .putExtra("offlineUserId", userId).putExtra("offlineMode", true)
+                .putExtra("seriesId", seriesId).putExtra("bookId", bookId).putExtra("page", page)
+                .putExtra("incognito", false).putExtra("einkMode", einkMode)
             host.startActivityForResult(intent, requestCode)
             return true
         }

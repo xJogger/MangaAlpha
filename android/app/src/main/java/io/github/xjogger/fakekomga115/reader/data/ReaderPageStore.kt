@@ -2,9 +2,7 @@
 
 package io.github.xjogger.fakekomga115.reader.data
 
-import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Color
 import android.graphics.Rect
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadRequest
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadResponseMeta
@@ -26,8 +24,6 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import tachiyomi.decoder.ImageDecoder
-import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileNotFoundException
@@ -38,7 +34,6 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
-import kotlin.math.roundToInt
 
 internal enum class PageHalf {
     FULL, LEFT, RIGHT;
@@ -140,6 +135,7 @@ internal class ReaderPageStore private constructor(
     private val fetchPage: suspend (PageCacheKey, Boolean, (InputStream, Long) -> Unit) -> Unit,
     private val fetchOffloadPage: (suspend (PageCacheKey, EinkOffloadRequest, Boolean, (InputStream, Long, EinkOffloadResponseMeta) -> Unit) -> Unit)?,
     private val maxCacheBytes: Long = MAX_CACHE_BYTES,
+    private val offlinePageProvider: ((String, Int) -> File?)? = null,
 ) {
     constructor(
         cacheDir: File,
@@ -147,9 +143,13 @@ internal class ReaderPageStore private constructor(
         retryDelay: suspend (Long) -> Unit = { delay(it) },
         fetchStatus: suspend (String, Int?) -> BookLoadStatus? = { _, _ -> null },
         fetchPage: suspend (PageCacheKey, Boolean, (InputStream, Long) -> Unit) -> Unit,
-    ) : this(cacheDir, sessionCurrent, retryDelay, fetchStatus, fetchPage, null, MAX_CACHE_BYTES)
+    ) : this(cacheDir, sessionCurrent, retryDelay, fetchStatus, fetchPage, null, MAX_CACHE_BYTES, null)
 
-    constructor(cacheDir: File, api: ReaderApi) : this(
+    constructor(
+        cacheDir: File,
+        api: ReaderApi,
+        offlinePageProvider: ((String, Int) -> File?)? = null,
+    ) : this(
         cacheDir = cacheDir,
         sessionCurrent = api.session::current,
         retryDelay = { delay(it) },
@@ -162,6 +162,7 @@ internal class ReaderPageStore private constructor(
             api.einkOffloadImage(key.bookId, key.number, background, offloadRequest, transfer)
         },
         maxCacheBytes = MAX_CACHE_BYTES,
+        offlinePageProvider = offlinePageProvider,
     )
 
     suspend fun loadStatus(book: ReaderBook, page: ReaderPage): BookLoadStatus? = fetchStatus(book.id, page.number)
@@ -277,16 +278,20 @@ internal class ReaderPageStore private constructor(
         page: ReaderPage,
         lowBw: Boolean = lowBandwidth,
         offloadRequest: EinkOffloadRequest? = null,
-    ): Boolean = synchronized(files) {
-        if (closed || !sessionCurrent()) return@synchronized false
-        val key = PageCacheKey(
-            bookId = book.id,
-            number = page.number,
-            lowBw = offloadRequest == null && lowBw,
-            original = false,
-            offloadKey = offloadRequest?.canonicalKey().orEmpty(),
-        )
-        files.containsKey(key)
+    ): Boolean {
+        val offlineHit = resolveOfflineLocalFile(book.id, page.number) != null
+        return synchronized(files) {
+            if (closed || !sessionCurrent()) return@synchronized false
+            if (offlineHit) return@synchronized true
+            val key = PageCacheKey(
+                bookId = book.id,
+                number = page.number,
+                lowBw = offloadRequest == null && lowBw,
+                original = false,
+                offloadKey = offloadRequest?.canonicalKey().orEmpty(),
+            )
+            files.containsKey(key)
+        }
     }
 
     fun pageState(bookId: String, pageNumber: Int): PageLoadState = synchronized(files) {
@@ -694,6 +699,8 @@ internal class ReaderPageStore private constructor(
                         cachedStreamLocked(regularKey)?.let { return@synchronized it }
                     }
                     null
+                } ?: resolveOfflineLocalFile(book.id, page.number)?.let { local ->
+                    if (!closed && sessionCurrent()) runCatching { local.inputStream() }.getOrNull() else null
                 }
                 if (stream != null) {
                     pending.getAndSet(stream)?.let { stale -> runCatching { stale.close() } }
@@ -913,152 +920,18 @@ internal class ReaderPageStore private constructor(
         cropBorders: Boolean = false,
         forCover: Boolean = false,
     ): ExportedPageImage = openFile(book, page, original = true).use { input ->
-        withContext(visibleDecodes) { export(input, half, cropBorders, forCover) }
+        withContext(visibleDecodes) { ReaderPageImageExporter.export(input, half, cropBorders, forCover) }
     }.also {
         if (!sessionCurrent()) throw ReaderHttpError(409, "USER_CONTEXT_MISMATCH")
     }
 
-    private fun export(input: FileInputStream, half: PageHalf, cropBorders: Boolean, forCover: Boolean): ExportedPageImage {
-        var stream = input.buffered()
-        if (half == PageHalf.FULL && !cropBorders && (!forCover || input.channel.size() <= MAX_ORIGINAL_COVER_BYTES)) {
-            val extension = imageExtension(stream)
-            if (extension != null) {
-                val original = stream.readBytes()
-                if (!forCover || fitsCover(original)) {
-                    val mimeType = if (extension == "jpg") "image/jpeg" else "image/$extension"
-                    return ExportedPageImage(original, mimeType, extension)
-                }
-                input.channel.position(0)
-                stream = input.buffered()
-            }
-        }
-        val decoder = ImageDecoder.newInstance(stream, cropBorders && half == PageHalf.FULL) ?: throw IOException("Unsupported image")
-        try {
-            val region = pageImageRegion(decoder, half, cropBorders)
-            if (region.isEmpty) throw IOException("Invalid page dimensions")
-            val maxDimension = maxOf(region.width(), region.height())
-            var sample = 1
-            while (region.width().toLong() * region.height() / sample / sample > MAX_EXPORT_PIXELS ||
-                (forCover && maxDimension / sample > 2 * MAX_COVER_DIMENSION)
-            ) sample *= 2
-            val bitmap = decoder.decode(region, sample) ?: throw IOException("Unable to decode page")
-            try {
-                if (forCover) return encodeCover(bitmap, region)
-                val output = ByteArrayOutputStream()
-                val png = bitmap.hasAlpha()
-                val format = if (png) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
-                if (!bitmap.compress(format, 95, output)) throw IOException("Unable to encode page")
-                return ExportedPageImage(output.toByteArray(), if (png) "image/png" else "image/jpeg", if (png) "png" else "jpg")
-            } finally {
-                bitmap.recycle()
-            }
-        } finally {
-            decoder.recycle()
-        }
-    }
-
-    private fun imageExtension(stream: BufferedInputStream): String? {
-        stream.mark(12)
-        val header = ByteArray(12)
-        var length = 0
-        while (length < header.size) {
-            val count = stream.read(header, length, header.size - length)
-            if (count == -1) break
-            length += count
-        }
-        stream.reset()
-        return when {
-            length >= 3 && header[0] == 0xff.toByte() && header[1] == 0xd8.toByte() &&
-                header[2] == 0xff.toByte() -> "jpg"
-            length >= 8 && header.copyOf(8).contentEquals(PNG_HEADER) -> "png"
-            length >= 12 && String(header, 0, 4, Charsets.US_ASCII) == "RIFF" &&
-                String(header, 8, 4, Charsets.US_ASCII) == "WEBP" -> "webp"
-            length >= 6 && String(header, 0, 6, Charsets.US_ASCII) in listOf("GIF87a", "GIF89a") -> "gif"
-            else -> null
-        }
-    }
-
-    private fun fitsCover(original: ByteArray): Boolean {
-        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(original, 0, original.size, options)
-        return options.outWidth in 1..MAX_COVER_DIMENSION && options.outHeight in 1..MAX_COVER_DIMENSION
-    }
-
-    private fun encodeCover(bitmap: Bitmap, region: Rect): ExportedPageImage {
-        val maxDimension = maxOf(region.width(), region.height())
-        var limit = minOf(MAX_COVER_DIMENSION, maxOf(bitmap.width, bitmap.height))
-        val output = ByteArrayOutputStream()
-        while (true) {
-            val scale = minOf(1.0, limit.toDouble() / maxDimension)
-            val width = (region.width() * scale).roundToInt().coerceAtLeast(1)
-            val height = (region.height() * scale).roundToInt().coerceAtLeast(1)
-            val scaled = Bitmap.createScaledBitmap(bitmap, width, height, true)
-            try {
-                for (quality in intArrayOf(90, 80)) {
-                    output.reset()
-                    if (!scaled.compress(Bitmap.CompressFormat.JPEG, quality, output)) {
-                        throw IOException("Unable to encode cover")
-                    }
-                    if (output.size() < MAX_COVER_BYTES) {
-                        return ExportedPageImage(output.toByteArray(), "image/jpeg", "jpg")
-                    }
-                }
-            } finally {
-                if (scaled !== bitmap) scaled.recycle()
-            }
-            if (limit == 1) throw IOException("Cover exceeds upload limit")
-            limit /= 2
-        }
-    }
-
     suspend fun edgeColor(book: ReaderBook, page: ReaderPage, half: PageHalf, cropBorders: Boolean): Int? {
         val sampled = if (cropBorders) null else read(book, page) { stream ->
-            val options = BitmapFactory.Options().apply { inSampleSize = 16 }
-            val bitmap = BitmapFactory.decodeStream(stream, null, options) ?: return@read null
-            try {
-                val region = half.region(bitmap.width, bitmap.height)
-                if (region.isEmpty) return@read null
-                averageColor(intArrayOf(
-                    bitmap.getPixel(region.left, region.top), bitmap.getPixel(region.right - 1, region.top),
-                    bitmap.getPixel(region.left, region.bottom - 1), bitmap.getPixel(region.right - 1, region.bottom - 1),
-                ))
-            } finally {
-                bitmap.recycle()
-            }
+            ReaderPageImageExporter.sampleEdgeColorFromBitmapStream(stream, half)
         }
         return sampled ?: read(book, page) { stream ->
-            val decoder = ImageDecoder.newInstance(stream, cropBorders && half == PageHalf.FULL) ?: return@read null
-            try {
-                val bounds = pageImageRegion(decoder, half, cropBorders)
-                if (bounds.isEmpty) return@read null
-                val width = minOf(bounds.width(), 16)
-                val height = minOf(bounds.height(), 16)
-                val pixels = IntArray(4)
-                for (index in pixels.indices) {
-                    val left = if (index % 2 == 0) bounds.left else bounds.right - width
-                    val top = if (index < 2) bounds.top else bounds.bottom - height
-                    val corner = decoder.decode(Rect(left, top, left + width, top + height)) ?: continue
-                    try {
-                        pixels[index] = corner.getPixel(corner.width / 2, corner.height / 2)
-                    } finally {
-                        corner.recycle()
-                    }
-                }
-                averageColor(pixels)
-            } finally {
-                decoder.recycle()
-            }
+            ReaderPageImageExporter.sampleEdgeColorFromRegionDecoder(stream, half, cropBorders)
         }
-    }
-
-    private fun averageColor(pixels: IntArray): Int? {
-        val opaque = pixels.filter { Color.alpha(it) >= 128 }
-        if (opaque.isEmpty()) return null
-        return Color.rgb(
-            opaque.sumOf(Color::red) / opaque.size,
-            opaque.sumOf(Color::green) / opaque.size,
-            opaque.sumOf(Color::blue) / opaque.size,
-        )
     }
 
     private suspend fun <T> withPageStream(
@@ -1089,6 +962,10 @@ internal class ReaderPageStore private constructor(
         var opened: OpenedPageStream? = null
         try {
             return withContext(Dispatchers.IO) {
+                resolveOfflineLocalFile(book.id, page.number)?.let { localFile ->
+                    synchronized(files) { checkOpen() }
+                    return@withContext openLocalOfflineStream(localFile).also { opened = it }
+                }
                 while (true) {
                     coroutineContext.ensureActive()
                     val streamOrDownload: Any = synchronized(files) {
@@ -1523,6 +1400,32 @@ internal class ReaderPageStore private constructor(
         }
     }
 
+    private fun resolveOfflineLocalFile(bookId: String, pageNumber: Int): File? {
+        val provider = offlinePageProvider ?: return null
+        val file = runCatching { provider(bookId, pageNumber) }.getOrNull() ?: return null
+        return if (file.isFile && file.length() > 0L) file else null
+    }
+
+    private fun openLocalOfflineStream(file: File): OpenedPageStream {
+        val fis = file.inputStream()
+        var streamRef: OpenedPageStream? = null
+        val opened = OpenedPageStream(
+            stream = fis,
+            offloadMeta = EinkOffloadResponseMeta.NONE,
+            duplicator = {
+                synchronized(files) {
+                    if (closed || !sessionCurrent() || streamRef?.isClosed != false) {
+                        null
+                    } else {
+                        runCatching { openLocalOfflineStream(file) }.getOrNull()
+                    }
+                }
+            },
+        )
+        streamRef = opened
+        return opened
+    }
+
     private fun checkOpen() {
         if (closed) throw CancellationException("Reader closed")
         if (!sessionCurrent()) throw ReaderHttpError(409, "USER_CONTEXT_MISMATCH")
@@ -1564,12 +1467,25 @@ internal class ReaderPageStore private constructor(
         private const val VISIBLE_PAGE_RETRY_DELAY_MS = 400L
         private const val MAX_PAGE_BYTES = 96L * 1024 * 1024
         private const val MAX_CACHE_BYTES = 192L * 1024 * 1024
-        private const val MAX_EXPORT_PIXELS = 16L * 1024 * 1024
-        private const val MAX_ORIGINAL_COVER_BYTES = 4L * 1024 * 1024
-        private const val MAX_COVER_BYTES = 8 * 1024 * 1024
-        private const val MAX_COVER_DIMENSION = 2400
-        private val PNG_HEADER = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
         private val pruneOldDirectories = java.util.concurrent.atomic.AtomicBoolean()
+
+        internal fun forOfflineTest(
+            cacheDir: File,
+            offlinePageProvider: (String, Int) -> File?,
+            sessionCurrent: () -> Boolean = { true },
+            fetchPage: suspend (PageCacheKey, Boolean, (InputStream, Long) -> Unit) -> Unit = { _, _, _ ->
+                throw IOException("Offline page must not trigger network fetch")
+            },
+        ): ReaderPageStore = ReaderPageStore(
+            cacheDir = cacheDir,
+            sessionCurrent = sessionCurrent,
+            retryDelay = { delay(it) },
+            fetchStatus = { _, _ -> null },
+            fetchPage = fetchPage,
+            fetchOffloadPage = null,
+            maxCacheBytes = MAX_CACHE_BYTES,
+            offlinePageProvider = offlinePageProvider,
+        )
 
         internal fun forCacheLimitTest(
             cacheDir: File,

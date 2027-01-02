@@ -50,6 +50,13 @@ internal sealed interface EinkAppStage {
         val reason: String? = null,
     ) : EinkAppStage
     data object Shelf : EinkAppStage
+    data class OfflineShelf(
+        val originUrl: String,
+        val isLocal: Boolean,
+        val userId: String,
+        val username: String,
+        val returnStage: EinkAppStage,
+    ) : EinkAppStage
 }
 
 internal sealed interface EinkRoute {
@@ -102,6 +109,8 @@ internal sealed interface EinkRoute {
     ) : EinkRoute
 
     data object Settings : EinkRoute
+
+    data object OfflineShelf : EinkRoute
 }
 
 /**
@@ -122,7 +131,7 @@ internal fun EinkRoute.mainTab(): EinkMainTab? = when (this) {
     is EinkRoute.Collections, is EinkRoute.CollectionDetail -> EinkMainTab.COLLECTIONS
     is EinkRoute.ReadLists, is EinkRoute.ReadListDetail -> EinkMainTab.READLISTS
     is EinkRoute.History -> EinkMainTab.HISTORY
-    is EinkRoute.SeriesDetail, EinkRoute.Settings -> null
+    is EinkRoute.SeriesDetail, EinkRoute.Settings, EinkRoute.OfflineShelf -> null
 }
 
 internal fun EinkRoute.withPage(nextPage: Int): EinkRoute {
@@ -136,7 +145,7 @@ internal fun EinkRoute.withPage(nextPage: Int): EinkRoute {
         is EinkRoute.ReadListDetail -> copy(page = safePage)
         is EinkRoute.History -> copy(page = safePage)
         is EinkRoute.SeriesDetail -> copy(page = safePage)
-        EinkRoute.Settings -> this
+        EinkRoute.Settings, EinkRoute.OfflineShelf -> this
     }
 }
 
@@ -149,7 +158,7 @@ internal fun EinkRoute.currentPage(): Int = when (this) {
     is EinkRoute.ReadListDetail -> page
     is EinkRoute.History -> page
     is EinkRoute.SeriesDetail -> page
-    EinkRoute.Settings -> 0
+    EinkRoute.Settings, EinkRoute.OfflineShelf -> 0
 }
 
 internal data class EinkAuthStatus(

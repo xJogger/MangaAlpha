@@ -171,6 +171,9 @@ internal data class EinkTileModel(
     val invertedBadge: Boolean,
     val coverResource: EinkCoverResource,
     val coverItemId: String,
+    val offlineBadge: String = "",
+    val offlineBadgeInverted: Boolean = false,
+    val onOfflineActionClick: (() -> Unit)? = null,
     val onClick: () -> Unit,
 )
 
@@ -366,6 +369,24 @@ internal fun EinkStaticGrid(
                                     coverSessionEpoch = coverSessionEpoch,
                                     darkBackground = darkBackground,
                                 )
+                                if (tile.offlineBadge.isNotBlank() && tile.onOfflineActionClick != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopStart)
+                                            .background(if (tile.offlineBadgeInverted) colors.primary else colors.surface)
+                                            .border(1.dp, colors.outline)
+                                            .clickable(role = Role.Button, onClick = tile.onOfflineActionClick)
+                                            .padding(horizontal = 5.dp, vertical = 2.dp),
+                                    ) {
+                                        Text(
+                                            text = tile.offlineBadge,
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                            color = if (tile.offlineBadgeInverted) colors.onPrimary else colors.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Clip,
+                                        )
+                                    }
+                                }
                                 if (tile.badge.isNotBlank()) {
                                     Box(
                                         modifier = Modifier
@@ -799,6 +820,7 @@ internal fun EinkShelfGridScreen(
     coverSessionEpoch: Int = 0,
     measureKey: Any = route,
     onToggleDarkMode: (() -> Unit)? = null,
+    onOpenOfflineShelf: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val activeTab = route.mainTab() ?: EinkMainTab.HOME
@@ -810,7 +832,7 @@ internal fun EinkShelfGridScreen(
         is EinkRoute.ReadLists -> route.search
         is EinkRoute.ReadListDetail -> route.search
         is EinkRoute.History -> route.search
-        is EinkRoute.SeriesDetail, EinkRoute.Settings -> ""
+        is EinkRoute.SeriesDetail, EinkRoute.Settings, EinkRoute.OfflineShelf -> ""
     }
     val currentPage = route.currentPage()
 
@@ -872,6 +894,12 @@ internal fun EinkShelfGridScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    if (onOpenOfflineShelf != null) {
+                        EinkMonoButton(
+                            label = ctr("离线"),
+                            onClick = onOpenOfflineShelf,
+                        )
+                    }
                     if (onToggleDarkMode != null) {
                         EinkMonoButton(
                             label = if (prefs.darkMode) ctr("日间") else ctr("夜间"),
@@ -1037,7 +1065,12 @@ internal fun EinkShelfGridScreen(
                             textAlign = TextAlign.Center,
                         )
                         Spacer(modifier = Modifier.height(12.dp))
-                        EinkMonoButton(label = ctr("重试"), onClick = onRetry, filled = true)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            EinkMonoButton(label = ctr("重试"), onClick = onRetry, filled = true)
+                            if (onOpenOfflineShelf != null) {
+                                EinkMonoButton(label = ctr("进入离线书架"), onClick = onOpenOfflineShelf)
+                            }
+                        }
                     }
                 }
                 tiles.isEmpty() -> {

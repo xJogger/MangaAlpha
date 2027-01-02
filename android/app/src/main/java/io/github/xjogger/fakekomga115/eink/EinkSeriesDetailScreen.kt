@@ -31,6 +31,7 @@ import io.github.xjogger.fakekomga115.i18n.AppStrings
 import io.github.xjogger.fakekomga115.i18n.LocalAppLanguage
 import io.github.xjogger.fakekomga115.i18n.ctr
 import io.github.xjogger.fakekomga115.i18n.ctrf
+import io.github.xjogger.fakekomga115.offline.OfflineBookManifest
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
 
 internal data class EinkSeriesReadAction(
@@ -171,6 +172,9 @@ internal fun EinkSeriesDetailScreen(
     coversReleased: Boolean = false,
     coverSessionEpoch: Int = 0,
     measureKey: Any = seriesId,
+    offlineStatuses: Map<String, OfflineBookManifest> = emptyMap(),
+    onOpenBatchDownload: (() -> Unit)? = null,
+    onBookOfflineAction: ((EinkBookItem) -> Unit)? = null,
 ) {
     val activeLang = LocalAppLanguage.current
     var showVersionDialog by remember { mutableStateOf(false) }
@@ -180,10 +184,16 @@ internal fun EinkSeriesDetailScreen(
         resolveSeriesPrimaryAction(seriesId, versionsResponse, books)
     }
 
-    val tiles = remember(activeLang, books) {
+    val tiles = remember(activeLang, books, offlineStatuses, onBookOfflineAction) {
         ArrayList<EinkTileModel>(books.size).apply {
             for (book in books) {
                 val (badge, inverted) = formatBookBadge(book)
+                val offlineManifest = offlineStatuses[book.id]
+                val (offBadge, offInv) = if (onBookOfflineAction != null) {
+                    formatCompactOfflineBadge(offlineManifest)
+                } else {
+                    "" to false
+                }
                 add(
                     EinkTileModel(
                         id = book.id,
@@ -199,6 +209,9 @@ internal fun EinkSeriesDetailScreen(
                                 onOpenBook(book.seriesId.ifBlank { seriesId }, book.id, book.resumePage)
                             }
                         },
+                        offlineBadge = offBadge,
+                        offlineBadgeInverted = offInv,
+                        onOfflineActionClick = onBookOfflineAction?.let { handler -> { handler(book) } },
                     ),
                 )
             }
@@ -263,6 +276,12 @@ internal fun EinkSeriesDetailScreen(
                                 )
                             }
                         }
+                    }
+                    if (onOpenBatchDownload != null) {
+                        EinkMonoButton(
+                            label = ctr("离线下载"),
+                            onClick = onOpenBatchDownload,
+                        )
                     }
                     if (primaryAction != null) {
                         EinkMonoButton(

@@ -160,6 +160,7 @@ internal fun EinkServerSetupScreen(
     isLocalMode: Boolean = false,
     onSwitchToStandardMode: (() -> Unit)? = null,
     onOpenPhoneSettings: (() -> Unit)? = null,
+    onOpenOfflineShelf: (() -> Unit)? = null,
 ) {
     var urlInput by remember(initialUrl) { mutableStateOf(initialUrl) }
     val focusManager = LocalFocusManager.current
@@ -273,6 +274,19 @@ internal fun EinkServerSetupScreen(
             modifier = Modifier.fillMaxWidth(),
         )
 
+        if (onOpenOfflineShelf != null) {
+            EinkMonoButton(
+                label = ctr("进入离线书架"),
+                onClick = {
+                    focusManager.clearFocus()
+                    keyboardController?.hide()
+                    onOpenOfflineShelf()
+                },
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
         EinkStandardModeEscapeBar(
             busy = busy,
             onSwitchToStandardMode = onSwitchToStandardMode,
@@ -303,6 +317,7 @@ internal fun EinkLoginScreen(
     isLocalMode: Boolean = false,
     onSwitchToStandardMode: (() -> Unit)? = null,
     onOpenPhoneSettings: (() -> Unit)? = null,
+    onOpenOfflineShelf: (() -> Unit)? = null,
 ) {
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
@@ -430,6 +445,19 @@ internal fun EinkLoginScreen(
             filled = true,
             modifier = Modifier.fillMaxWidth(),
         )
+
+        if (onOpenOfflineShelf != null) {
+            EinkMonoButton(
+                label = ctr("进入离线书架"),
+                onClick = {
+                    focusManager.clearFocus()
+                    keyboardController?.hide()
+                    onOpenOfflineShelf()
+                },
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
 
         EinkStandardModeEscapeBar(
             busy = busy,
