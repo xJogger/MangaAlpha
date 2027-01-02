@@ -43,14 +43,6 @@
       "category": "prod",
       "max_lines": 1578
     },
-    "android/app/src/main/jni/tests/host_bubble_detector_test.cpp": {
-      "category": "test",
-      "max_lines": 9208
-    },
-    "android/app/src/main/jni/tests/host_filter_golden_test.cpp": {
-      "category": "test",
-      "max_lines": 3089
-    },
     "android/app/src/standard/java/io/github/xjogger/fakekomga115/MainActivity.java": {
       "category": "prod",
       "max_lines": 1636
@@ -58,18 +50,6 @@
     "android/app/src/standard/java/io/github/xjogger/fakekomga115/SettingsActivity.java": {
       "category": "prod",
       "max_lines": 1606
-    },
-    "android/app/src/test/java/io/github/xjogger/fakekomga115/eink/EinkBookshelfLifecycleTest.kt": {
-      "category": "test",
-      "max_lines": 2375
-    },
-    "android/app/src/test/java/io/github/xjogger/fakekomga115/eink/EinkOffloadReaderIntegrationTest.kt": {
-      "category": "test",
-      "max_lines": 2328
-    },
-    "android/app/src/test/java/io/github/xjogger/fakekomga115/reader/bubble/BubbleDetectionCoordinatorTest.kt": {
-      "category": "test",
-      "max_lines": 3489
     },
     "cmd/canaryprep/audit_and_thumbnails.go": {
       "category": "prod",
@@ -82,10 +62,6 @@
     "cmd/canaryprep/main.go": {
       "category": "prod",
       "max_lines": 1579
-    },
-    "cmd/canaryprep/main_test.go": {
-      "category": "test",
-      "max_lines": 3892
     },
     "internal/archive/epub.go": {
       "category": "prod",
@@ -119,10 +95,6 @@
       "category": "prod",
       "max_lines": 2260
     },
-    "internal/database/perf_query_plan_gate_test.go": {
-      "category": "test",
-      "max_lines": 2342
-    },
     "internal/database/retained_restore.go": {
       "category": "prod",
       "max_lines": 1580
@@ -134,10 +106,6 @@
     "internal/database/startup_upgrade.go": {
       "category": "prod",
       "max_lines": 2656
-    },
-    "internal/database/stateful_catalog_sim_actions_test.go": {
-      "category": "test",
-      "max_lines": 2205
     },
     "internal/database/store.go": {
       "category": "prod",
@@ -159,10 +127,6 @@
       "category": "prod",
       "max_lines": 1979
     },
-    "internal/database/union_writeback_test.go": {
-      "category": "test",
-      "max_lines": 2828
-    },
     "internal/database/users.go": {
       "category": "prod",
       "max_lines": 1526
@@ -170,10 +134,6 @@
     "internal/extmeta/comicinfo_export.go": {
       "category": "prod",
       "max_lines": 1782
-    },
-    "internal/extmeta/extmeta_test.go": {
-      "category": "test",
-      "max_lines": 2192
     },
     "internal/extmeta/index.go": {
       "category": "prod",
@@ -186,10 +146,6 @@
     "internal/httpserver/admin_jobs_metadata.go": {
       "category": "prod",
       "max_lines": 1502
-    },
-    "internal/httpserver/kobo_test.go": {
-      "category": "test",
-      "max_lines": 3192
     },
     "internal/httpserver/komga.go": {
       "category": "prod",
@@ -251,17 +207,9 @@
       "category": "prod",
       "max_lines": 2231
     },
-    "internal/httpserver/third_party_client_contract_test.go": {
-      "category": "test",
-      "max_lines": 2430
-    },
     "internal/ingest/coordinator.go": {
       "category": "prod",
       "max_lines": 1518
-    },
-    "internal/ingest/coordinator_test.go": {
-      "category": "test",
-      "max_lines": 2357
     },
     "internal/scanner/manager.go": {
       "category": "prod",
@@ -274,58 +222,6 @@
     "internal/updater/updater.go": {
       "category": "prod",
       "max_lines": 2383
-    },
-    "scripts/bubble-detector.test.cjs": {
-      "category": "test",
-      "max_lines": 12684
-    },
-    "scripts/extmeta-ui.test.cjs": {
-      "category": "test",
-      "max_lines": 2614
-    },
-    "scripts/invariants-gate.test.cjs": {
-      "category": "test",
-      "max_lines": 5811
-    },
-    "scripts/reader-filter.test.cjs": {
-      "category": "test",
-      "max_lines": 3301
-    },
-    "scripts/reader-foundation-ux.test.cjs": {
-      "category": "test",
-      "max_lines": 2746
-    },
-    "scripts/reader-settings.test.cjs": {
-      "category": "test",
-      "max_lines": 2287
-    },
-    "scripts/shelf-ui.test.cjs": {
-      "category": "test",
-      "max_lines": 3601
-    },
-    "scripts/test_privacy_and_gates.py": {
-      "category": "test",
-      "max_lines": 6390
-    },
-    "scripts/ui-admin-selfupdate-and-feedback.test.cjs": {
-      "category": "test",
-      "max_lines": 2333
-    },
-    "scripts/ui-libraries-sweep-and-watch.test.cjs": {
-      "category": "test",
-      "max_lines": 2533
-    },
-    "scripts/ui-mobile-shell-and-bridge.test.cjs": {
-      "category": "test",
-      "max_lines": 2413
-    },
-    "scripts/ui-scrape-modals.test.cjs": {
-      "category": "test",
-      "max_lines": 2110
-    },
-    "scripts/ui-series-and-covers.test.cjs": {
-      "category": "test",
-      "max_lines": 3314
     },
     "web/reader/host/BubbleCoreWasm.ts": {
       "category": "prod",

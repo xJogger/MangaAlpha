@@ -1218,9 +1218,13 @@ _JS_REGEX_PREFIX_KEYWORDS = frozenset({
 
 _KNOWN_UI_JS_TEST_MAP: dict[str, tuple[str, ...]] = {
     "internal/httpserver/static/ui/src/00-core.js": (
-        "scripts/ui-series-and-covers.test.cjs",
-        "scripts/shelf-ui.test.cjs",
-        "scripts/ui-mobile-shell-and-bridge.test.cjs",
+        "scripts/ui-series-detail-view.test.cjs",
+        "scripts/ui-cover-loader-and-policy.test.cjs",
+        "scripts/shelf-ui-collections-and-actions.test.cjs",
+        "scripts/shelf-ui-grid-and-filters.test.cjs",
+        "scripts/shelf-ui-navigation-and-routing.test.cjs",
+        "scripts/ui-mobile-android-bridge.test.cjs",
+        "scripts/ui-mobile-bottom-tabs.test.cjs",
     ),
     "internal/httpserver/static/ui/src/01-i18n-dict-en.js": (
         "scripts/ui-i18n-completeness.test.cjs",
@@ -1234,26 +1238,34 @@ _KNOWN_UI_JS_TEST_MAP: dict[str, tuple[str, ...]] = {
         "scripts/ui-i18n-runtime.test.cjs",
     ),
     "internal/httpserver/static/ui/src/10-bookshelf.js": (
-        "scripts/shelf-ui.test.cjs",
+        "scripts/shelf-ui-collections-and-actions.test.cjs",
+        "scripts/shelf-ui-grid-and-filters.test.cjs",
+        "scripts/shelf-ui-navigation-and-routing.test.cjs",
         "scripts/home-grid-upload.test.cjs",
         "scripts/ui-mobile-tabbar-and-cover-policy.test.cjs",
     ),
     "internal/httpserver/static/ui/src/20-detail-series.js": (
-        "scripts/ui-series-and-covers.test.cjs",
+        "scripts/ui-series-detail-view.test.cjs",
+        "scripts/ui-cover-loader-and-policy.test.cjs",
         "scripts/epub-ui.test.cjs",
     ),
     "internal/httpserver/static/ui/src/25-detail-modals-book.js": (
-        "scripts/ui-series-and-covers.test.cjs",
-        "scripts/ui-scrape-modals.test.cjs",
-        "scripts/extmeta-ui.test.cjs",
+        "scripts/ui-series-detail-view.test.cjs",
+        "scripts/ui-cover-loader-and-policy.test.cjs",
+        "scripts/ui-scrape-batch-and-sidecar-modal.test.cjs",
+        "scripts/ui-scrape-manual-search-modal.test.cjs",
+        "scripts/extmeta-ui-chain-and-bindings.test.cjs",
+        "scripts/extmeta-ui-marketplace.test.cjs",
     ),
     "internal/httpserver/static/ui/src/30-admin-libraries-sources.js": (
-        "scripts/ui-libraries-sweep-and-watch.test.cjs",
+        "scripts/ui-libraries-realtime-watch.test.cjs",
+        "scripts/ui-libraries-sweep-pipeline.test.cjs",
         "scripts/115-folder-picker.test.cjs",
         "scripts/webdav-form.test.cjs",
     ),
     "internal/httpserver/static/ui/src/30b-admin-storage-modals.js": (
-        "scripts/ui-libraries-sweep-and-watch.test.cjs",
+        "scripts/ui-libraries-realtime-watch.test.cjs",
+        "scripts/ui-libraries-sweep-pipeline.test.cjs",
         "scripts/115-folder-picker.test.cjs",
         "scripts/webdav-form.test.cjs",
     ),
@@ -1261,13 +1273,16 @@ _KNOWN_UI_JS_TEST_MAP: dict[str, tuple[str, ...]] = {
         "scripts/ui-remote-mounts.test.cjs",
     ),
     "internal/httpserver/static/ui/src/40-admin-scrape-jobs-settings-users.js": (
-        "scripts/extmeta-ui.test.cjs",
-        "scripts/ui-scrape-modals.test.cjs",
+        "scripts/extmeta-ui-chain-and-bindings.test.cjs",
+        "scripts/extmeta-ui-marketplace.test.cjs",
+        "scripts/ui-scrape-batch-and-sidecar-modal.test.cjs",
+        "scripts/ui-scrape-manual-search-modal.test.cjs",
         "scripts/ui-extmeta-refresh-authors.test.cjs",
         "scripts/admin-error-boundary.test.cjs",
     ),
     "internal/httpserver/static/ui/src/45-admin-settings-users.js": (
-        "scripts/ui-admin-selfupdate-and-feedback.test.cjs",
+        "scripts/ui-admin-feedback-center.test.cjs",
+        "scripts/ui-admin-selfupdate.test.cjs",
         "scripts/admin-error-boundary.test.cjs",
         "scripts/low-bandwidth-ui.test.cjs",
     ),
@@ -1277,18 +1292,48 @@ _KNOWN_UI_JS_TEST_MAP: dict[str, tuple[str, ...]] = {
         "scripts/ui-mobile-tabbar-and-cover-policy.test.cjs",
     ),
     "internal/httpserver/static/ui/src/90-cover-loader-and-init.js": (
-        "scripts/ui-series-and-covers.test.cjs",
-        "scripts/ui-mobile-shell-and-bridge.test.cjs",
+        "scripts/ui-series-detail-view.test.cjs",
+        "scripts/ui-cover-loader-and-policy.test.cjs",
+        "scripts/ui-mobile-android-bridge.test.cjs",
+        "scripts/ui-mobile-bottom-tabs.test.cjs",
     ),
 }
 
 _KNOWN_READER_HOST_PREFIX_TESTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
-    (("Bubble", "NaturalBubbleStickerEngine", "ReaderBubble"), ("scripts/bubble-detector.test.cjs",)),
+    (
+        ("Bubble", "NaturalBubbleStickerEngine", "ReaderBubble"),
+        (
+            "scripts/bubble-detector.test.cjs",
+            "scripts/bubble-detector-cc-flood.test.cjs",
+            "scripts/bubble-detector-magnifier-ui.test.cjs",
+            "scripts/bubble-detector-ood-guard.test.cjs",
+            "scripts/bubble-detector-perf-budget.test.cjs",
+            "scripts/bubble-detector-sticker-mask.test.cjs",
+            "scripts/bubble-detector-unet-v4.test.cjs",
+            "scripts/bubble-detector-wasm-parity.test.cjs",
+        ),
+    ),
     (("FreeLoupe", "ReaderFreeLoupe"), ("scripts/free-loupe.test.cjs",)),
-    (("ReaderImageFilter", "WebGLFilterRenderer", "ReaderFilter", "MangaFilterSettings"), ("scripts/reader-filter.test.cjs", "scripts/manga-filter-sharpness.test.cjs")),
+    (
+        ("ReaderImageFilter", "WebGLFilterRenderer", "ReaderFilter", "MangaFilterSettings"),
+        (
+            "scripts/reader-filter-presets-and-lut.test.cjs",
+            "scripts/reader-filter-webgl.test.cjs",
+            "scripts/manga-filter-sharpness.test.cjs",
+        ),
+    ),
     (("ReaderSwipeGesture",), ("scripts/reader-swipe.test.cjs",)),
     (("ReaderHostI18n", "useReaderHostI18n"), ("scripts/reader-i18n-completeness.test.cjs",)),
-    (("KomgaHostBridge", "KomgaGraphqlShim", "ReaderProgressAndStorageSync", "ReaderPageUrlPolicy", "ImageSingleflight", "LowBandwidthSetting", "StreamingLoadStatus"), ("scripts/reader-settings.test.cjs", "scripts/low-bandwidth-ui.test.cjs")),
+    (
+        ("KomgaHostBridge", "KomgaGraphqlShim", "ReaderProgressAndStorageSync", "ReaderPageUrlPolicy", "ImageSingleflight", "LowBandwidthSetting", "StreamingLoadStatus"),
+        (
+            "scripts/reader-settings-controls.test.cjs",
+            "scripts/reader-settings-scope-sync.test.cjs",
+            "scripts/reader-foundation-navigation.test.cjs",
+            "scripts/reader-foundation-return-and-cache.test.cjs",
+            "scripts/low-bandwidth-ui.test.cjs",
+        ),
+    ),
 )
 
 
@@ -1936,7 +1981,7 @@ def resolve_js_test_files(root_dir: Path, rel_file: str) -> tuple[str, ...]:
                 if not test_path.is_file():
                     continue
                 tname = test_path.name
-                if tname == "invariants-gate.test.cjs":
+                if tname.startswith("invariants-gate") and tname.endswith(".test.cjs"):
                     continue
                 if not any(tname.endswith(ext) for ext in (".test.cjs", ".test.js", ".test.mjs")):
                     continue

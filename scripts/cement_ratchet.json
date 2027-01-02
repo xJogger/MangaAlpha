@@ -1,10 +1,6 @@
 {
   "schema_version": 1,
   "files": {
-    "scripts/bubble-detector.test.cjs": {
-      "extract_slice": 0,
-      "read_file_sync": 50
-    },
     "scripts/docker-workflows.test.cjs": {
       "extract_slice": 0,
       "read_file_sync": 1
@@ -13,17 +9,13 @@
       "extract_slice": 0,
       "read_file_sync": 7
     },
-    "scripts/extmeta-ui.test.cjs": {
+    "scripts/extmeta-ui-marketplace.test.cjs": {
       "extract_slice": 0,
-      "read_file_sync": 6
+      "read_file_sync": 5
     },
     "scripts/free-loupe.test.cjs": {
       "extract_slice": 0,
       "read_file_sync": 4
-    },
-    "scripts/invariants-gate.test.cjs": {
-      "extract_slice": 0,
-      "read_file_sync": 109
     },
     "scripts/kobo-ui.test.cjs": {
       "extract_slice": 0,
@@ -33,17 +25,25 @@
       "extract_slice": 0,
       "read_file_sync": 1
     },
-    "scripts/reader-filter.test.cjs": {
+    "scripts/reader-filter-presets-and-lut.test.cjs": {
       "extract_slice": 0,
-      "read_file_sync": 13
+      "read_file_sync": 8
+    },
+    "scripts/reader-filter-webgl.test.cjs": {
+      "extract_slice": 0,
+      "read_file_sync": 5
     },
     "scripts/reader-i18n-completeness.test.cjs": {
       "extract_slice": 0,
       "read_file_sync": 11
     },
-    "scripts/reader-settings.test.cjs": {
+    "scripts/reader-settings-controls.test.cjs": {
       "extract_slice": 0,
-      "read_file_sync": 25
+      "read_file_sync": 23
+    },
+    "scripts/reader-settings-scope-sync.test.cjs": {
+      "extract_slice": 0,
+      "read_file_sync": 1
     },
     "scripts/reader-swipe.test.cjs": {
       "extract_slice": 0,
@@ -64,7 +64,7 @@
   },
   "totals": {
     "extract_slice": 0,
-    "read_file_sync": 246,
+    "read_file_sync": 85,
     "files": 15
   }
 }
