@@ -392,6 +392,107 @@ func (s *Server) serveCollapsedSeriesBooks(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func (s *Server) applyFlattenedSeriesCounts(ctx context.Context, r *http.Request, seriesID string, dto map[string]any) error {
+	if dto == nil || isTruthyQueryParam(r.URL.Query().Get("collapseVirtualPacks")) {
+		return nil
+	}
+	hasParsed, err := s.store.HasParsedVirtualPacksInSeries(ctx, seriesID)
+	if err != nil || !hasParsed {
+		return err
+	}
+	flatProgress, err := s.store.SeriesFlattenedReadProgress(ctx, seriesID)
+	if err != nil {
+		return err
+	}
+	dto["booksCount"] = flatProgress.BooksCount
+	dto["booksReadCount"] = flatProgress.BooksReadCount
+	dto["booksUnreadCount"] = flatProgress.BooksUnreadCount
+	dto["booksInProgressCount"] = flatProgress.BooksInProgressCount
+	return nil
+}
+
+func (s *Server) serveKomgaBooksList(
+	w http.ResponseWriter,
+	r *http.Request,
+	filters komgaSearchFilters,
+	page, size int,
+	unpaged bool,
+	firstSort string,
+	sorts []string,
+) {
+	ctx := r.Context()
+	collapse := isTruthyQueryParam(r.URL.Query().Get("collapseVirtualPacks"))
+	q := database.BookQuery{
+		Search:             filters.Search,
+		LibraryIDs:         filters.LibraryIDs,
+		ReadListIDs:        filters.ReadListIDs,
+		SeriesID:           filters.SeriesID,
+		DirectSeriesAccess: filters.SeriesID != "",
+		ReadStatus:         filters.ReadStatuses,
+		Tags:               filters.Tags,
+		Authors:            filters.Authors,
+		OneShot:            filters.OneShot,
+		Filter:             filters.Filter,
+		Empty:              filters.Empty,
+		Page:               page,
+		Size:               size,
+		Unpaged:            unpaged,
+		Sort:               firstSort,
+		Sorts:              sorts,
+	}
+	if !collapse && !filters.Empty && filters.SeriesID != "" {
+		hasParsed, err := s.store.HasParsedVirtualPacksInSeries(ctx, filters.SeriesID)
+		if err != nil {
+			s.writeDBError(w, r, err)
+			return
+		}
+		if hasParsed {
+			series, err := s.store.SeriesByID(ctx, filters.SeriesID)
+			if errors.Is(err, sql.ErrNoRows) {
+				writeJSON(w, http.StatusOK, makePage([]any{}, page, size, 0, unpaged))
+				return
+			}
+			if err != nil {
+				s.writeDBError(w, r, err)
+				return
+			}
+			items, total, err := s.store.SeriesFlattenedBooksPage(ctx, series.ID, q)
+			if err != nil {
+				s.writeDBError(w, r, err)
+				return
+			}
+			out, err := s.flattenedSeriesBookDTOs(ctx, series, items)
+			if err != nil {
+				s.writeDBError(w, r, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, makePage(out, page, size, total, unpaged))
+			return
+		}
+	}
+	var fallback database.SearchFallbackInfo
+	q.SearchFallback = &fallback
+	items, total, err := s.store.BooksPage(ctx, q)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	out, err := s.bookDTOs(r, items)
+	if err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
+	if collapse {
+		if err := s.attachCollapsedVirtualPackFields(ctx, items, out); err != nil {
+			s.writeDBError(w, r, err)
+			return
+		}
+	}
+	resp := makePage(out, page, size, total, unpaged)
+	applySearchFallbackResponse(w, &resp, fallback)
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func (s *Server) serveFlattenedSeriesBooks(w http.ResponseWriter, r *http.Request, series database.Series) {
 	ctx := r.Context()
 	page := max(0, intQuery(r, "page", 0))
@@ -405,7 +506,13 @@ func (s *Server) serveFlattenedSeriesBooks(w http.ResponseWriter, r *http.Reques
 	firstSort, sorts := querySorts(r)
 	items, total, err := s.store.SeriesFlattenedBooksPage(ctx, series.ID, database.BookQuery{
 		Search:             filters.Search,
+		LibraryIDs:         filters.LibraryIDs,
+		ReadListIDs:        filters.ReadListIDs,
 		ReadStatus:         filters.ReadStatuses,
+		Tags:               filters.Tags,
+		Authors:            filters.Authors,
+		OneShot:            filters.OneShot,
+		Filter:             filters.Filter,
 		Empty:              filters.Empty,
 		DirectSeriesAccess: true,
 		Page:               page,

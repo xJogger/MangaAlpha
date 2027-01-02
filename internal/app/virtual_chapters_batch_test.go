@@ -24,6 +24,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/httpserver"
 	"github.com/xJogger/fake-komga-115/internal/id"
+	"github.com/xJogger/fake-komga-115/internal/netlimit"
 	"github.com/xJogger/fake-komga-115/internal/oneonefive"
 	"github.com/xJogger/fake-komga-115/internal/webdav"
 )
@@ -389,5 +390,75 @@ VALUES('b-dav','bdav','ser-dav','lib-dav','RemoteSeries/pack.cbz','cid-dav','pac
 	finalSt := a.vcBatch.LibraryParseStatus("lib-dav")
 	if finalSt.Running || !finalSt.Canceled {
 		t.Fatalf("final status after App.Close = %+v, want running=false canceled=true", finalSt)
+	}
+}
+
+func TestVirtualChaptersBatchDisabledLibraryAbortAndLowPriority(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	libDir := filepath.Join(tmpDir, "books")
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	store, err := database.Open(filepath.Join(tmpDir, "batch_p12.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	cacheMgr, err := cache.New(store, filepath.Join(tmpDir, "cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	archSvc := archive.NewServiceWithWebDAV(store, oneonefive.New(store, logger), webdav.NewManager(), cacheMgr, logger)
+	t.Cleanup(archSvc.Close)
+
+	if err := store.UpsertLibrary(ctx, database.Library{
+		ID: "lib-race", Name: "Race Lib", ProviderType: database.ProviderLocal,
+		RootCID: "local:" + libDir, RootPath: libDir, Enabled: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p1 := makeBatchTestPNG(t, 200, 10, 10)
+	sz := writeBatchTestZIP(t, filepath.Join(libDir, "S", "pack.cbz"), map[string][]byte{
+		"Ch1/001.png": p1, "Ch1/002.png": p1, "Ch2/001.png": p1, "Ch2/002.png": p1,
+	})
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,short_id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES('s-r','sr','lib-race','cid-r','S','S',1,?,?,'scan')`, nowStr, nowStr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,file_modified_at,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('b-r','br','s-r','lib-race','S/pack.cbz','cid-r','pack.cbz',?,'S/pack.cbz','',?,1,?,?,'scan')`,
+		sz, nowStr, nowStr, nowStr); err != nil {
+		t.Fatal(err)
+	}
+	book, err := store.BookByIDAny(ctx, "b-r")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify batch job context is tagged with netlimit.WithLowPriority (§3.4 / §5.17).
+	jobCtx, cancel := newVirtualChaptersBatchJobContext()
+	defer cancel()
+	if !netlimit.IsLowPriority(jobCtx) {
+		t.Fatal("newVirtualChaptersBatchJobContext() must tag context with netlimit.WithLowPriority")
+	}
+
+	// Simulate the registration-window race: library is disabled before worker starts.
+	mgr := newVirtualChaptersBatchManager(store, archSvc, logger, nil)
+	t.Cleanup(mgr.Close)
+	job := &vcLibraryJob{
+		cancel: cancel,
+		status: httpserver.VirtualChaptersBatchStatus{Running: true, LibraryID: "lib-race", Total: 1},
+	}
+	mgr.jobs["lib-race"] = job
+	mgr.runLibraryParseJob(jobCtx, job, "lib-race", []database.Book{book}, false)
+	st := mgr.LibraryParseStatus("lib-race")
+	if st.Running || !st.Canceled || st.Done != 0 {
+		t.Fatalf("disabled-library worker status = %+v, want running=false canceled=true done=0", st)
+	}
+	if refreshed, err := store.BookByIDAny(ctx, "b-r"); err != nil || refreshed.VirtualChaptersState != database.VirtualChaptersStateUnparsed {
+		t.Fatalf("disabled library book should remain unparsed, got %+v err=%v", refreshed, err)
 	}
 }

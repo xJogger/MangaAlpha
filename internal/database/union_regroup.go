@@ -268,10 +268,19 @@ FROM union_regroup_books m JOIN books old ON old.id=m.old_id
 WHERE new.id=m.new_id
   AND ((new.number_sort_override IS NULL AND old.number_sort_override IS NOT NULL)
        OR (new.epub_mode_override='' AND old.epub_mode_override<>'')
-       OR (m.same_archive AND new.epub_layout='' AND old.epub_layout<>''));
-DROP TABLE temp.union_regroup_books;`); err != nil {
+       OR (m.same_archive AND new.epub_layout='' AND old.epub_layout<>''));`); err != nil {
 		return err
 	}
+	if err := moveUnionRegroupVirtualChaptersTx(ctx, tx); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DROP TABLE temp.union_regroup_books;`); err != nil {
+		return err
+	}
+	return moveUnionRegroupSeriesStateTx(ctx, tx, series)
+}
+
+func moveUnionRegroupSeriesStateTx(ctx context.Context, tx *sql.Tx, series []unionSeriesMove) error {
 	if len(series) == 0 {
 		return nil
 	}

@@ -216,7 +216,7 @@ WHERE user_id=? AND (series_id=? OR book_id IN (
 	if _, err := tx.ExecContext(ctx, `DELETE FROM book_read_progress_tombstones WHERE deleted_at<?`, tombstoneCutoffText()); err != nil {
 		return err
 	}
-	if err := deleteVirtualChaptersProgressForSeriesTx(ctx, tx, userID, seriesID); err != nil {
+	if err := deleteVirtualChaptersProgressForSeriesTx(ctx, tx, userID, seriesID, now); err != nil {
 		return err
 	}
 	return mtx.Commit()
@@ -580,7 +580,7 @@ ON CONFLICT(user_id,book_id) DO UPDATE SET
 			userID, completedInt, pageValue, now, completedAt, now, book.ID); err != nil {
 			return err
 		}
-		if err := finishBookProgressWriteTx(ctx, tx, userID, book.ID, completedValue, now); err != nil {
+		if err := finishBookProgressWriteTx(ctx, tx, userID, book.ID, completedValue, page, now); err != nil {
 			return err
 		}
 		result = BookReadProgressWriteResult{
@@ -621,7 +621,7 @@ WHERE user_id=? AND (book_id=? OR book_id IN (SELECT source_book_id FROM union_b
 		if _, err := tx.ExecContext(ctx, `DELETE FROM book_read_progress_tombstones WHERE deleted_at<?`, tombstoneCutoffText()); err != nil {
 			return err
 		}
-		return deleteVirtualChaptersProgressForBookTx(ctx, tx, userID, bookID)
+		return deleteVirtualChaptersProgressForBookTx(ctx, tx, userID, bookID, now)
 	})
 }
 

@@ -87,7 +87,7 @@ func (s *Service) InspectVirtualChapters(ctx context.Context, book database.Book
 	if !CanHaveVirtualChapters(book) {
 		return VirtualChaptersAnalysis{State: database.VirtualChaptersStateSingle}, nil
 	}
-	pages, err := s.ListPages(ctx, book)
+	pages, err := s.ListPages(WithoutComicInfoCaching(WithPhysicalArchiveOnly(ctx)), book)
 	if err != nil {
 		if isNonSplittableArchiveError(err) {
 			return VirtualChaptersAnalysis{State: database.VirtualChaptersStateSingle}, nil
@@ -274,12 +274,29 @@ func selectContiguousChapterBuckets(buckets []*chapterFolderBucket) []*chapterFo
 			continue
 		}
 		slices.Sort(b.pages)
-		minPage := b.pages[0]
-		maxPage := b.pages[len(b.pages)-1]
-		if maxPage-minPage+1 != len(b.pages) {
-			continue
+		for i := 1; i < len(b.pages); i++ {
+			if b.pages[i] != b.pages[i-1]+1 {
+				// Any >=2-image folder with a page gap or cross-folder interleaving
+				// must fall back the entire pack to 'single' instead of silently dropping chapters.
+				return nil
+			}
 		}
 		valid = append(valid, b)
+	}
+	if len(valid) < minVirtualChaptersPerPack {
+		return nil
+	}
+	slices.SortFunc(valid, func(a, b *chapterFolderBucket) int {
+		if a.pages[0] != b.pages[0] {
+			return a.pages[0] - b.pages[0]
+		}
+		return a.pages[len(a.pages)-1] - b.pages[len(b.pages)-1]
+	})
+	for i := 1; i < len(valid); i++ {
+		prevEnd := valid[i-1].pages[len(valid[i-1].pages)-1]
+		if valid[i].pages[0] <= prevEnd {
+			return nil
+		}
 	}
 	return valid
 }

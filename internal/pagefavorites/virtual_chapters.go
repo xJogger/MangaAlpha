@@ -33,6 +33,7 @@ func (s *Service) ListVirtualChapterFavorites(
 			continue
 		}
 		item.PageNumber = item.PageNumber - start + 1
+		item.BookPublicID = target.Chapter.ID
 		out = append(out, item)
 	}
 	return out, nil
@@ -63,8 +64,15 @@ func (s *Service) CreateForVirtualChapter(
 		return database.PageFavorite{}, false, err
 	} else if ok {
 		existing.SourceAvailable = true
-		existing.BookPublicID = target.Parent.PublicID()
+		existing.BookPublicID = target.Chapter.ID
 		existing.SeriesPublicID = series.PublicID()
+		existing.PageNumber = relPageNumber
+		if chTitle := strings.TrimSpace(target.Chapter.Title); chTitle != "" {
+			existing.BookTitle = chTitle
+		}
+		if chNum := strings.TrimSpace(target.Chapter.NumberLabel); chNum != "" {
+			existing.BookNumberLabel = chNum
+		}
 		return existing, false, nil
 	}
 	if s.archive == nil {
@@ -94,7 +102,13 @@ func (s *Service) CreateForVirtualChapter(
 	if chNum := strings.TrimSpace(target.Chapter.NumberLabel); chNum != "" {
 		fav.BookNumberLabel = chNum
 	}
-	return s.persistFavoriteAtomic(ctx, fav, pageData.Data, prepared.thumbBytes, target.Parent.PublicID(), series.PublicID())
+	saved, created, err := s.persistFavoriteAtomic(ctx, fav, pageData.Data, prepared.thumbBytes, target.Chapter.ID, series.PublicID())
+	if err != nil {
+		return database.PageFavorite{}, false, err
+	}
+	saved.BookPublicID = target.Chapter.ID
+	saved.PageNumber = relPageNumber
+	return saved, created, nil
 }
 
 // DeleteForVirtualChapterPage removes the full-page favorite corresponding to chapter-relative relPageNumber.

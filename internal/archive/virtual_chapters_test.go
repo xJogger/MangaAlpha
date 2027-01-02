@@ -302,3 +302,136 @@ VALUES
 		t.Fatalf("nested-archives-only zip must stay single with 0 chapters (1A), got %+v", res2)
 	}
 }
+
+func TestVirtualChaptersAppleDoubleInterleavedFallbackAndZeroComicInfo(t *testing.T) {
+	t.Run("ignoredEntry_filters_nested_macosx_and_appledouble", func(t *testing.T) {
+		for _, junk := range []string{
+			"__MACOSX/001.jpg",
+			"Ch05/__MACOSX/._Page01.jpg",
+			"Series\\Ch05\\__macosx\\001.png",
+			"Ch05/._001.jpg",
+			"._cover.jpg",
+			"Ch05/.DS_Store",
+			"Ch05/Thumbs.db",
+		} {
+			if !ignoredEntry(junk) {
+				t.Errorf("ignoredEntry(%q) = false, want true", junk)
+			}
+		}
+		for _, valid := range []string{
+			"Ch05/(00)扉页.jpg",
+			"Ch05/001.jpg",
+			"Series/第01话/page_01.webp",
+		} {
+			if ignoredEntry(valid) {
+				t.Errorf("ignoredEntry(%q) = true, want false", valid)
+			}
+		}
+	})
+
+	t.Run("mid_chapter_gap_or_overlap_falls_back_whole_pack_to_single", func(t *testing.T) {
+		// Ch01 has a hole [1, 3, 4] while Ch02 and Ch03 are contiguous -> MUST NOT silently drop Ch01!
+		gapped := []PageEntry{
+			{Number: 1, Name: "Ch01/(00)cover.jpg", Format: formatZIP, MimeType: "image/jpeg"},
+			{Number: 2, Name: "Ch01/._001.jpg", Format: formatZIP, MimeType: "image/jpeg"},
+			{Number: 3, Name: "Ch01/001.jpg", Format: formatZIP, MimeType: "image/jpeg"},
+			{Number: 4, Name: "Ch01/002.jpg", Format: formatZIP, MimeType: "image/jpeg"},
+			{Number: 5, Name: "Ch02/001.jpg", Format: formatZIP, MimeType: "image/jpeg"},
+			{Number: 6, Name: "Ch02/002.jpg", Format: formatZIP, MimeType: "image/jpeg"},
+			{Number: 7, Name: "Ch03/001.jpg", Format: formatZIP, MimeType: "image/jpeg"},
+			{Number: 8, Name: "Ch03/002.jpg", Format: formatZIP, MimeType: "image/jpeg"},
+		}
+		if res := AnalyzeVirtualChaptersFromPages(gapped); res.State != database.VirtualChaptersStateSingle {
+			t.Fatalf("gapped >=2-image chapter should fall back whole pack to single, got %+v", res)
+		}
+	})
+
+	t.Run("real_zip_with_nested_appledouble_and_comicinfo_parses_cleanly_without_catalog_bump", func(t *testing.T) {
+		ctx := context.Background()
+		tmpDir := t.TempDir()
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+		store, err := database.OpenTestStore(t, filepath.Join(tmpDir, "vc_p1.db"))
+		if err != nil {
+			t.Fatalf("OpenTestStore: %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		cacheMgr, err := cache.New(store, filepath.Join(tmpDir, "cache"))
+		if err != nil {
+			t.Fatalf("cache.New: %v", err)
+		}
+		t.Cleanup(func() { _ = cacheMgr.Close() })
+		svc := NewServiceWithWebDAV(store, oneonefive.New(store, logger), webdav.NewManager(), cacheMgr, logger)
+		t.Cleanup(svc.Close)
+
+		libDir := filepath.Join(tmpDir, "lib")
+		if err := store.UpsertLibrary(ctx, database.Library{
+			ID: "lib1", Name: "Local", ProviderType: database.ProviderLocal,
+			RootCID: "local:" + libDir, RootPath: libDir, Enabled: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		p1 := makeTinyTestPNG(t, 200, 10, 10)
+		p2 := makeTinyTestPNG(t, 10, 200, 10)
+		comicInfoXML := []byte(`<ComicInfo><Title>ShouldNotBeCached</Title><Summary>ShouldNotMutate</Summary></ComicInfo>`)
+		packPath := filepath.Join(libDir, "PackSeries", "appledouble.cbz")
+		packSize := writeTestZIPFile(t, packPath, map[string][]byte{
+			"ComicInfo.xml":              comicInfoXML,
+			"Ch05/(00)扉页.png":            p1,
+			"Ch05/._001.png":             p1,
+			"Ch05/__MACOSX/._Page01.png": p1,
+			"Ch05/001.png":               p2,
+			"Ch05/002.png":               p1,
+			"Ch06/001.png":               p2,
+			"Ch06/002.png":               p1,
+		})
+		nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+		if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO series(id,short_id,library_id,cid,name,relative_path,books_count,created_at,updated_at,seen_scan_id)
+VALUES('s1','s1','lib1','cid1','PackSeries','PackSeries',1,?,?,'scan')`, nowStr, nowStr); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().ExecContext(ctx, `
+INSERT INTO books(id,short_id,series_id,library_id,file_id,parent_cid,name,size,pick_code,sha1,file_modified_at,number_sort,created_at,updated_at,seen_scan_id)
+VALUES('b1','b1','s1','lib1','PackSeries/appledouble.cbz','cid1','appledouble.cbz',?,'PackSeries/appledouble.cbz','',?,1,?,?,'scan')`,
+			packSize, nowStr, nowStr, nowStr); err != nil {
+			t.Fatal(err)
+		}
+		revBefore, err := store.CatalogRevision(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		b1, err := store.BookByID(ctx, "b1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := svc.InspectVirtualChapters(ctx, b1)
+		if err != nil {
+			t.Fatalf("InspectVirtualChapters: %v", err)
+		}
+		if res.State != database.VirtualChaptersStateParsed || len(res.Chapters) != 2 {
+			t.Fatalf("analysis = %+v, want parsed with 2 chapters (Ch05+Ch06)", res)
+		}
+		if res.Chapters[0].Title != "Ch05" || res.Chapters[0].StartPage != 1 || res.Chapters[0].PageCount != 3 {
+			t.Fatalf("Ch05 = %+v, want start=1 count=3", res.Chapters[0])
+		}
+		if res.Chapters[1].Title != "Ch06" || res.Chapters[1].StartPage != 4 || res.Chapters[1].PageCount != 2 {
+			t.Fatalf("Ch06 = %+v, want start=4 count=2", res.Chapters[1])
+		}
+
+		// Close service to drain any queued async ComicInfo workers and verify 0 ComicInfo extraction & 0 catalog bump.
+		svc.Close()
+		meta, hasMeta, err := store.BookMetadataByID(ctx, "b1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hasMeta && meta.Title == "ShouldNotBeCached" {
+			t.Fatalf("InspectVirtualChapters leaked ComicInfo extraction into book_metadata: %+v", meta)
+		}
+		if revAfter, err := store.CatalogRevision(ctx); err != nil || revAfter != revBefore {
+			t.Fatalf("InspectVirtualChapters bumped shelf_revision.catalog %d -> %d (err=%v)", revBefore, revAfter, err)
+		}
+	})
+}

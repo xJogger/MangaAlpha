@@ -17,6 +17,7 @@ import (
 	"github.com/xJogger/fake-komga-115/internal/database"
 	"github.com/xJogger/fake-komga-115/internal/diagnostics"
 	"github.com/xJogger/fake-komga-115/internal/httpserver"
+	"github.com/xJogger/fake-komga-115/internal/netlimit"
 	"github.com/xJogger/fake-komga-115/internal/providercap"
 )
 
@@ -80,6 +81,10 @@ func newVirtualChaptersBatchManager(
 	}
 }
 
+func newVirtualChaptersBatchJobContext() (context.Context, context.CancelFunc) {
+	return context.WithCancel(netlimit.WithLowPriority(context.Background()))
+}
+
 // StartLibraryParse launches an exclusive background batch parse job for libraryID.
 func (m *VirtualChaptersBatchManager) StartLibraryParse(
 	ctx context.Context,
@@ -116,7 +121,7 @@ func (m *VirtualChaptersBatchManager) StartLibraryParse(
 		m.mu.Unlock()
 		return snap, httpserver.ErrVirtualChaptersBatchRunning
 	}
-	jobCtx, cancel := context.WithCancel(context.Background())
+	jobCtx, cancel := newVirtualChaptersBatchJobContext()
 	initial := httpserver.VirtualChaptersBatchStatus{
 		Running:   true,
 		LibraryID: libraryID,
@@ -224,6 +229,37 @@ func (m *VirtualChaptersBatchManager) runLibraryParseJob(
 	candidates []database.Book,
 	isRemote bool,
 ) {
+	aborted := false
+	if lib, err := m.store.LibraryBasic(ctx, libraryID); err != nil || !lib.Enabled || lib.UnionParentID != "" || lib.IsRemoteMount() {
+		aborted = true
+	}
+	if !aborted {
+		m.runLibraryParseWorkers(ctx, job, candidates, isRemote)
+	}
+
+	finishedStr := time.Now().UTC().Format(time.RFC3339)
+	m.mu.Lock()
+	job.status.Running = false
+	job.status.CurrentBookName = ""
+	job.status.FinishedAt = &finishedStr
+	job.status.Canceled = aborted || ctx.Err() != nil
+	finalSnap := copyBatchStatus(job.status)
+	m.mu.Unlock()
+
+	// Unconditionally emit the final completion/cancellation frame (never dropped by throttle).
+	m.emitProgress(finalSnap)
+	m.logger.Info("virtual chapters batch parse finished",
+		"library_id", libraryID, "total", finalSnap.Total, "done", finalSnap.Done,
+		"parsed_packs", finalSnap.ParsedPacks, "single_books", finalSnap.SingleBooks,
+		"failed", finalSnap.Failed, "canceled", finalSnap.Canceled)
+}
+
+func (m *VirtualChaptersBatchManager) runLibraryParseWorkers(
+	ctx context.Context,
+	job *vcLibraryJob,
+	candidates []database.Book,
+	isRemote bool,
+) {
 	workers := vcBatchLocalConcurrency
 	if isRemote || len(candidates) <= 1 {
 		workers = 1
@@ -265,22 +301,6 @@ FeedLoop:
 	}
 	close(bookCh)
 	workerWG.Wait()
-
-	finishedStr := time.Now().UTC().Format(time.RFC3339)
-	m.mu.Lock()
-	job.status.Running = false
-	job.status.CurrentBookName = ""
-	job.status.FinishedAt = &finishedStr
-	job.status.Canceled = ctx.Err() != nil
-	finalSnap := copyBatchStatus(job.status)
-	m.mu.Unlock()
-
-	// Unconditionally emit the final completion/cancellation frame (never dropped by throttle).
-	m.emitProgress(finalSnap)
-	m.logger.Info("virtual chapters batch parse finished",
-		"library_id", libraryID, "total", finalSnap.Total, "done", finalSnap.Done,
-		"parsed_packs", finalSnap.ParsedPacks, "single_books", finalSnap.SingleBooks,
-		"failed", finalSnap.Failed, "canceled", finalSnap.Canceled)
 }
 
 func (m *VirtualChaptersBatchManager) processOneCandidate(

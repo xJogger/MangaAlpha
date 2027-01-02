@@ -78,6 +78,23 @@ func (s *Server) renderOPDSFlattenedSeriesFeed(
 	total int64,
 	page, size int,
 ) {
+	physIdx := make([]int, 0, len(items))
+	physBooks := make([]database.Book, 0, len(items))
+	for i, it := range items {
+		if it.VirtualChapter == nil {
+			physIdx = append(physIdx, i)
+			physBooks = append(physBooks, it.Book)
+		}
+	}
+	if len(physBooks) > 0 {
+		if err := s.checkOPDSPDFPageCounts(r.Context(), physBooks); err != nil {
+			s.writeDBError(w, r, err)
+			return
+		}
+		for k, idx := range physIdx {
+			items[idx].Book = physBooks[k]
+		}
+	}
 	entries := make([]opdsEntry, 0, len(items))
 	for _, it := range items {
 		if it.VirtualChapter != nil {
@@ -262,6 +279,13 @@ func (s *Server) serveOPDSVirtualChapterPageImage(w http.ResponseWriter, r *http
 		s.recordOPDSVirtualChapterReadProgress(r.Context(), vc, relPage)
 	}
 	_ = s.store.RecordBookPageProgress(r.Context(), parent, absPage, page.TotalPages)
+	prefetchCount := int(s.store.Int64Setting(r.Context(), "page_prefetch_count", 2))
+	if remaining := vc.Chapter.PageCount - relPage; remaining < prefetchCount {
+		prefetchCount = max(0, remaining)
+	}
+	if prefetchCount > 0 {
+		s.archive.Prefetch(parent, absPage, prefetchCount)
+	}
 }
 
 func (s *Server) writeOPDSPagePayload(w http.ResponseWriter, r *http.Request, book database.Book, absPage int, rawData []byte, mimeType string) error {

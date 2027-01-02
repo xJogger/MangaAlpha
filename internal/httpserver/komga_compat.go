@@ -703,38 +703,7 @@ func (s *Server) komgaBooksList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	firstSort, sorts := querySorts(r)
-	var fallback database.SearchFallbackInfo
-	items, total, err := s.store.BooksPage(r.Context(), database.BookQuery{
-		Search:             filters.Search,
-		LibraryIDs:         filters.LibraryIDs,
-		ReadListIDs:        filters.ReadListIDs,
-		SeriesID:           filters.SeriesID,
-		DirectSeriesAccess: filters.SeriesID != "",
-		ReadStatus:         filters.ReadStatuses,
-		Tags:               filters.Tags,
-		Authors:            filters.Authors,
-		OneShot:            filters.OneShot,
-		Filter:             filters.Filter,
-		Empty:              filters.Empty,
-		Page:               page,
-		Size:               size,
-		Unpaged:            unpaged,
-		Sort:               firstSort,
-		Sorts:              sorts,
-		SearchFallback:     &fallback,
-	})
-	if err != nil {
-		s.writeDBError(w, r, err)
-		return
-	}
-	out, err := s.bookDTOs(r, items)
-	if err != nil {
-		s.writeDBError(w, r, err)
-		return
-	}
-	resp := makePage(out, page, size, total, unpaged)
-	applySearchFallbackResponse(w, &resp, fallback)
-	writeJSON(w, http.StatusOK, resp)
+	s.serveKomgaBooksList(w, r, filters, page, size, unpaged, firstSort, sorts)
 }
 
 func (s *Server) readKomgaSearchRequest(

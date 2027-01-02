@@ -664,11 +664,25 @@ func MimeType(name string) string {
 }
 
 func ignoredEntry(name string) bool {
-	clean := strings.ReplaceAll(name, "\\", "/")
-	base := strings.ToLower(filepath.Base(clean))
-	return strings.HasPrefix(clean, "__MACOSX/") ||
-		base == ".ds_store" ||
-		base == "thumbs.db"
+	clean := strings.ReplaceAll(strings.TrimSpace(name), "\\", "/")
+	var last string
+	for _, part := range strings.Split(clean, "/") {
+		part = strings.TrimSpace(part)
+		if part == "" || part == "." {
+			continue
+		}
+		if strings.EqualFold(part, "__MACOSX") {
+			return true
+		}
+		last = part
+	}
+	if last == "" {
+		return true
+	}
+	lowerBase := strings.ToLower(last)
+	return strings.HasPrefix(last, "._") ||
+		lowerBase == ".ds_store" ||
+		lowerBase == "thumbs.db"
 }
 
 func bookVersion(book database.Book) string {

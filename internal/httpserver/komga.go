@@ -368,8 +368,13 @@ func (s *Server) komgaSeriesByID(w http.ResponseWriter, r *http.Request) {
 		s.writeDBError(w, r, err)
 		return
 	}
+	dto := seriesDTOFull(item, progress, meta, booksMeta, s.publicLibraryID(r.Context(), item.LibraryID))
+	if err := s.applyFlattenedSeriesCounts(r.Context(), r, item.ID, dto); err != nil {
+		s.writeDBError(w, r, err)
+		return
+	}
 	w.Header().Set("X-FK115-Reading-Direction-Explicit", "1")
-	writeJSON(w, 200, seriesDTOFull(item, progress, meta, booksMeta, s.publicLibraryID(r.Context(), item.LibraryID)))
+	writeJSON(w, 200, dto)
 }
 
 func (s *Server) patchKomgaSeriesMetadata(w http.ResponseWriter, r *http.Request) {
@@ -686,15 +691,9 @@ func (s *Server) komgaBookByID(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-FK115-Reading-Direction", dir)
 	}
 	if r.Header.Get("X-FK115-Reader-Boot") == "1" {
-		// The scoped book and series above authorize this lookup. Match the
-		// series book order so the seeded reader can keep its existing URLs.
-		var order int
-		err := s.store.DB().QueryRowContext(r.Context(), `
-SELECT count(*)+1 FROM books
-WHERE series_id=? AND library_id=?
-AND (effective_number_sort, name COLLATE NOCASE, id) < (?, ?, ?)`,
-			book.SeriesID, book.LibraryID, book.NumberSort, book.Name, book.ID,
-		).Scan(&order)
+		// Match the 2A flattened series reading order (accounting for prior parsed virtual packs)
+		// so seeded reader boot never collides with expanded virtual chapter indices.
+		order, err := s.store.BookReaderOrder(r.Context(), book)
 		if err != nil {
 			s.writeDBError(w, r, err)
 			return

@@ -570,19 +570,31 @@ func escapeLikePattern(s string) string {
 }
 
 type liveFavoriteBookInfo struct {
-	bookPublicID   string
-	seriesPublicID string
-	libraryID      string
-	isNSFW         bool
+	bookPublicID         string
+	seriesPublicID       string
+	libraryID            string
+	isNSFW               bool
+	virtualChaptersState string
 }
 
 // enrichPageFavoriteSources resolves live sourceAvailable and PublicIDs for a single page
-// of favorites via one O(K) batch lookup (0 archive/network I/O).
+// of favorites via one O(K) batch lookup (0 archive/network I/O). For parsed virtual packs,
+// maps parent (BookID, absPage) back to the matching (vc.ID, relPage, vc.Title).
 func (s *Store) enrichPageFavoriteSources(ctx context.Context, items []PageFavorite) error {
-	if len(items) == 0 {
+	uniqueBookIDs := collectUniqueFavoriteBookIDs(items)
+	if len(uniqueBookIDs) == 0 {
 		return nil
 	}
-	uniqueBookIDs := make([]string, 0, len(items))
+	liveMap, err := s.loadLiveFavoriteBookInfoMap(ctx, uniqueBookIDs)
+	if err != nil {
+		return err
+	}
+	parsedParentIDs := applyLiveFavoriteSources(ctx, s.ShowNSFW(ctx), items, liveMap)
+	return s.mapPageFavoritesToVirtualChapters(ctx, items, parsedParentIDs)
+}
+
+func collectUniqueFavoriteBookIDs(items []PageFavorite) []string {
+	unique := make([]string, 0, len(items))
 	seen := make(map[string]struct{}, len(items))
 	for _, item := range items {
 		if item.BookID == "" {
@@ -592,12 +604,12 @@ func (s *Store) enrichPageFavoriteSources(ctx context.Context, items []PageFavor
 			continue
 		}
 		seen[item.BookID] = struct{}{}
-		uniqueBookIDs = append(uniqueBookIDs, item.BookID)
+		unique = append(unique, item.BookID)
 	}
-	if len(uniqueBookIDs) == 0 {
-		return nil
-	}
+	return unique
+}
 
+func (s *Store) loadLiveFavoriteBookInfoMap(ctx context.Context, uniqueBookIDs []string) (map[string]liveFavoriteBookInfo, error) {
 	args := make([]any, len(uniqueBookIDs))
 	for i, bid := range uniqueBookIDs {
 		args[i] = bid
@@ -606,7 +618,8 @@ func (s *Store) enrichPageFavoriteSources(ctx context.Context, items []PageFavor
 SELECT b.id, coalesce(NULLIF(b.short_id,''), b.id),
        coalesce(NULLIF(s.short_id,''), s.id),
        b.library_id,
-       CASE WHEN coalesce(sm.is_nsfw,0)=1 OR coalesce(bm.bgm_is_nsfw,0)=1 THEN 1 ELSE 0 END
+       CASE WHEN coalesce(sm.is_nsfw,0)=1 OR coalesce(bm.bgm_is_nsfw,0)=1 THEN 1 ELSE 0 END,
+       b.virtual_chapters_state
 FROM books b
 JOIN series s ON s.id=b.series_id
 JOIN libraries l ON l.id=b.library_id
@@ -621,49 +634,136 @@ WHERE b.id IN (?...)
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer rows.Close()
 
 	liveMap := make(map[string]liveFavoriteBookInfo, len(uniqueBookIDs))
 	for rows.Next() {
-		var bookID, bookPub, seriesPub, libID string
+		var bookID, bookPub, seriesPub, libID, vcState string
 		var nsfwInt int
-		if err := rows.Scan(&bookID, &bookPub, &seriesPub, &libID, &nsfwInt); err != nil {
-			return err
+		if err := rows.Scan(&bookID, &bookPub, &seriesPub, &libID, &nsfwInt, &vcState); err != nil {
+			return nil, err
 		}
 		liveMap[bookID] = liveFavoriteBookInfo{
-			bookPublicID:   bookPub,
-			seriesPublicID: seriesPub,
-			libraryID:      libID,
-			isNSFW:         nsfwInt != 0,
+			bookPublicID:         bookPub,
+			seriesPublicID:       seriesPub,
+			libraryID:            libID,
+			isNSFW:               nsfwInt != 0,
+			virtualChaptersState: vcState,
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
+	return liveMap, rows.Err()
+}
 
+func applyLiveFavoriteSources(
+	ctx context.Context,
+	showNSFW bool,
+	items []PageFavorite,
+	liveMap map[string]liveFavoriteBookInfo,
+) []string {
 	scope, scoped := UserScopeFromContext(ctx)
-	showNSFW := s.ShowNSFW(ctx)
+	var parsedParentIDs []string
+	seenParsed := make(map[string]struct{})
 	for i := range items {
 		info, ok := liveMap[items[i].BookID]
-		if !ok {
-			items[i].SourceAvailable = false
-			continue
-		}
-		if scoped && !scope.AllowsLibrary(info.libraryID) {
-			items[i].SourceAvailable = false
-			continue
-		}
-		if info.isNSFW && !showNSFW {
+		if !ok || (scoped && !scope.AllowsLibrary(info.libraryID)) || (info.isNSFW && !showNSFW) {
 			items[i].SourceAvailable = false
 			continue
 		}
 		items[i].SourceAvailable = true
 		items[i].BookPublicID = info.bookPublicID
 		items[i].SeriesPublicID = info.seriesPublicID
+		if NormalizeVirtualChaptersState(info.virtualChaptersState) != VirtualChaptersStateParsed {
+			continue
+		}
+		if _, dup := seenParsed[items[i].BookID]; !dup {
+			seenParsed[items[i].BookID] = struct{}{}
+			parsedParentIDs = append(parsedParentIDs, items[i].BookID)
+		}
+	}
+	return parsedParentIDs
+}
+
+type favVirtualChapterSpan struct {
+	id          string
+	title       string
+	numberLabel string
+	startPage   int
+	pageCount   int
+}
+
+func (s *Store) mapPageFavoritesToVirtualChapters(ctx context.Context, items []PageFavorite, parsedParentIDs []string) error {
+	if len(parsedParentIDs) == 0 {
+		return nil
+	}
+	spansByParent, err := s.loadVirtualChapterSpansByParent(ctx, parsedParentIDs)
+	if err != nil {
+		return err
+	}
+	for i := range items {
+		if items[i].SourceAvailable {
+			applyVirtualChapterSpanToFavorite(&items[i], spansByParent[items[i].BookID])
+		}
 	}
 	return nil
+}
+
+func (s *Store) loadVirtualChapterSpansByParent(ctx context.Context, parsedParentIDs []string) (map[string][]favVirtualChapterSpan, error) {
+	spansByParent := make(map[string][]favVirtualChapterSpan, len(parsedParentIDs))
+	for _, chunk := range chunkStrings(parsedParentIDs, sqlInChunkSize) {
+		if err := s.loadVirtualChapterSpansChunk(ctx, chunk, spansByParent); err != nil {
+			return nil, err
+		}
+	}
+	return spansByParent, nil
+}
+
+func (s *Store) loadVirtualChapterSpansChunk(
+	ctx context.Context,
+	chunk []string,
+	out map[string][]favVirtualChapterSpan,
+) error {
+	args := make([]any, len(chunk))
+	for i, pid := range chunk {
+		args[i] = pid
+	}
+	rows, err := s.db.QueryContext(ctx, ExpandInPlaceholders(`
+SELECT id, parent_book_id, title, number_label, start_page, page_count
+FROM book_virtual_chapters
+WHERE parent_book_id IN (?...)
+ORDER BY parent_book_id ASC, chapter_index ASC`, len(chunk)), args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var parentID string
+		var sp favVirtualChapterSpan
+		if err := rows.Scan(&sp.id, &parentID, &sp.title, &sp.numberLabel, &sp.startPage, &sp.pageCount); err != nil {
+			return err
+		}
+		out[parentID] = append(out[parentID], sp)
+	}
+	return rows.Err()
+}
+
+func applyVirtualChapterSpanToFavorite(item *PageFavorite, spans []favVirtualChapterSpan) {
+	for _, sp := range spans {
+		endPage := sp.startPage + sp.pageCount - 1
+		if item.PageNumber < sp.startPage || item.PageNumber > endPage {
+			continue
+		}
+		item.BookPublicID = sp.id
+		item.PageNumber = item.PageNumber - sp.startPage + 1
+		if strings.TrimSpace(sp.title) != "" {
+			item.BookTitle = sp.title
+		}
+		if strings.TrimSpace(sp.numberLabel) != "" {
+			item.BookNumberLabel = sp.numberLabel
+		}
+		return
+	}
 }
 
 // deleteLibraryBooksWithFavoriteDetachTx detaches user_page_favorites before deleting all

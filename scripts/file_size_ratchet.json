@@ -5,15 +5,11 @@
   "entries": {
     "android/app/src/main/java/io/github/xjogger/fakekomga115/EinkBookshelfActivity.kt": {
       "category": "prod",
-      "max_lines": 1976
+      "max_lines": 1947
     },
     "android/app/src/main/java/io/github/xjogger/fakekomga115/NativeReaderActivity.kt": {
       "category": "prod",
-      "max_lines": 2386
-    },
-    "android/app/src/main/java/io/github/xjogger/fakekomga115/eink/EinkSettingsScreen.kt": {
-      "category": "prod",
-      "max_lines": 1605
+      "max_lines": 2370
     },
     "android/app/src/main/java/io/github/xjogger/fakekomga115/reader/bubble/BubbleDetectionCoordinator.kt": {
       "category": "prod",
@@ -21,7 +17,7 @@
     },
     "android/app/src/main/java/io/github/xjogger/fakekomga115/reader/data/ReaderPageStore.kt": {
       "category": "prod",
-      "max_lines": 1680
+      "max_lines": 1597
     },
     "android/app/src/main/java/io/github/xjogger/fakekomga115/reader/ui/ReaderSettingsSheet.kt": {
       "category": "prod",
@@ -121,7 +117,7 @@
     },
     "internal/database/migrations.go": {
       "category": "prod",
-      "max_lines": 2263
+      "max_lines": 2260
     },
     "internal/database/perf_query_plan_gate_test.go": {
       "category": "test",
@@ -189,7 +185,7 @@
     },
     "internal/httpserver/admin_jobs_metadata.go": {
       "category": "prod",
-      "max_lines": 1506
+      "max_lines": 1502
     },
     "internal/httpserver/kobo_test.go": {
       "category": "test",
@@ -197,19 +193,19 @@
     },
     "internal/httpserver/komga.go": {
       "category": "prod",
-      "max_lines": 1849
+      "max_lines": 1794
     },
     "internal/httpserver/komga_compat.go": {
       "category": "prod",
-      "max_lines": 1768
+      "max_lines": 1737
     },
     "internal/httpserver/opds.go": {
       "category": "prod",
-      "max_lines": 2451
+      "max_lines": 2369
     },
     "internal/httpserver/server.go": {
       "category": "prod",
-      "max_lines": 1838
+      "max_lines": 1816
     },
     "internal/httpserver/static/ui/app.css": {
       "category": "prod",

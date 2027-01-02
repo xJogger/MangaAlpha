@@ -233,7 +233,7 @@ WHERE id=?`)
 		}); err != nil {
 		return false, err
 	}
-	if err := resetUnionBookDerivedStateTx(ctx, tx, epubStateResets, archiveChanges); err != nil {
+	if err := resetUnionBookDerivedStateTx(ctx, tx, epubStateResets, archiveChanges, updates); err != nil {
 		return false, err
 	}
 	if len(syncForceSources) > 0 {
