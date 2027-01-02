@@ -94,12 +94,19 @@ function loadEnDictModule() {
             coreDict = Object.assign({}, typeof coreLoader === 'function' ? coreLoader() : coreLoader);
             errorDict = Object.assign({}, typeof errLoader === 'function' ? errLoader() : errLoader);
           },
-          extendLocale(code, extraLoader) {
+          extendLocale(code, extraLoader, extraErrLoader) {
             if (code !== 'en' || !coreDict) return;
             const extra = typeof extraLoader === 'function' ? extraLoader() : extraLoader;
             for (const [k, v] of Object.entries(extra || {})) {
               if (Object.prototype.hasOwnProperty.call(coreDict, k)) overlaps.push(k);
               coreDict[k] = v;
+            }
+            if (extraErrLoader && errorDict) {
+              const extraErr = typeof extraErrLoader === 'function' ? extraErrLoader() : extraErrLoader;
+              for (const [k, v] of Object.entries(extraErr || {})) {
+                if (Object.prototype.hasOwnProperty.call(errorDict, k)) overlaps.push(`err:${k}`);
+                errorDict[k] = v;
+              }
             }
           },
         },

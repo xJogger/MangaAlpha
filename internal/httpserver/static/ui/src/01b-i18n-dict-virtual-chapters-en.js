@@ -45,7 +45,18 @@
       '该书库已有批量解析任务正在运行': 'Batch parse is already running',
     };
   }
+  /** @returns {Record<string, string>} */
+  function getVirtualChaptersErrorEnDict() {
+    return {
+      ALREADY_RUNNING: 'A virtual chapters parse job is already running for this library.',
+      ARCHIVE_UNAVAILABLE: 'Archive service is currently unavailable. Please try again later.',
+      BATCH_SERVICE_UNAVAILABLE: 'Virtual chapters batch parser service is not initialized.',
+      REMOTE_TRAFFIC_CONFIRM_REQUIRED: 'This library uses remote storage. Confirm remote header traffic before starting batch parsing.',
+      UNSUPPORTED_LIBRARY: 'This library type does not support local archive virtual-chapter parsing.',
+      VIRTUAL_CHAPTER_FILE_UNAVAILABLE: 'Virtual chapters share a parent archive file. Download the parent book archive instead.',
+    };
+  }
   if (MA && MA.i18n && typeof MA.i18n.extendLocale === 'function') {
-    MA.i18n.extendLocale('en', getVirtualChaptersEnDict);
+    MA.i18n.extendLocale('en', getVirtualChaptersEnDict, getVirtualChaptersErrorEnDict);
   }
 })(window.__MA_INTERNAL__);

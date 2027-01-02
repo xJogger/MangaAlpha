@@ -883,9 +883,13 @@ func TestBiEncoderDynamicIndexPopcntSpeedAndStartupNonBlocking(t *testing.T) {
 	}
 	slices.Sort(durations)
 	medianDur := durations[runs/2]
-	t.Logf("150,000-entry biEncoderIndex.queryTopK median=%v min=%v max=%v", medianDur, durations[0], durations[runs-1])
-	if medianDur >= 2*time.Millisecond {
-		t.Fatalf("150k POPCNT queryTopK too slow: median=%v >= 2.0ms", medianDur)
+	queryBudget := 2 * time.Millisecond
+	if v3RaceEnabled {
+		queryBudget = 10 * time.Millisecond
+	}
+	t.Logf("150,000-entry biEncoderIndex.queryTopK median=%v min=%v max=%v (budget=%v, race=%v)", medianDur, durations[0], durations[runs-1], queryBudget, v3RaceEnabled)
+	if medianDur >= queryBudget {
+		t.Fatalf("150k POPCNT queryTopK too slow: median=%v >= %v", medianDur, queryBudget)
 	}
 
 	// Part B: Non-blocking NewArchiveIndex startup (<5ms) + dynamic background build +

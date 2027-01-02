@@ -56,6 +56,16 @@
       }
     },
     {
+      "code": "ALREADY_RUNNING",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "A library virtual-chapters batch parse job is already running for the target library.",
+      "messages": {
+        "zh-CN": "该书库已有合集包章节批量解析任务正在运行。",
+        "en": "A virtual chapters parse job is already running for this library."
+      }
+    },
+    {
       "code": "APPROVE_CONFLICT",
       "layer": "httpserver",
       "httpOrScope": "409",
@@ -83,6 +93,16 @@
       "messages": {
         "zh-CN": "该压缩包已加密，请输入密码解锁。",
         "en": "This archive is encrypted. Enter a password to unlock it."
+      }
+    },
+    {
+      "code": "ARCHIVE_UNAVAILABLE",
+      "layer": "httpserver",
+      "httpOrScope": "503",
+      "description": "Archive service is not initialized or unavailable for archive inspection.",
+      "messages": {
+        "zh-CN": "归档服务暂不可用，请稍后重试。",
+        "en": "Archive service is currently unavailable. Please try again later."
       }
     },
     {
@@ -213,6 +233,16 @@
       "messages": {
         "zh-CN": "Bangumi 服务当前不可用，请稍后重试。",
         "en": "The Bangumi service is currently unavailable. Please try again later."
+      }
+    },
+    {
+      "code": "BATCH_SERVICE_UNAVAILABLE",
+      "layer": "httpserver",
+      "httpOrScope": "503",
+      "description": "Virtual chapters batch parser service is not initialized.",
+      "messages": {
+        "zh-CN": "合集包章节批量解析服务尚未初始化。",
+        "en": "Virtual chapters batch parser service is not initialized."
       }
     },
     {
@@ -2266,6 +2296,16 @@
       }
     },
     {
+      "code": "REMOTE_TRAFFIC_CONFIRM_REQUIRED",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "Batch archive header parsing on a remote/cloud library requires explicit confirmRemoteTraffic=true confirmation.",
+      "messages": {
+        "zh-CN": "该书库使用远程或云端存储，请先确认解析目录头会产生远程流量后再继续。",
+        "en": "This library uses remote storage. Confirm remote header traffic before starting batch parsing."
+      }
+    },
+    {
       "code": "REQUEST_BUILD_FAILED",
       "layer": "feedback",
       "httpOrScope": "diagnostics / internal",
@@ -2636,6 +2676,16 @@
       }
     },
     {
+      "code": "UNSUPPORTED_LIBRARY",
+      "layer": "httpserver",
+      "httpOrScope": "400",
+      "description": "The target library provider does not support local archive virtual-chapter batch parsing.",
+      "messages": {
+        "zh-CN": "当前书库类型不支持本地归档合集包章节解析。",
+        "en": "This library type does not support local archive virtual-chapter parsing."
+      }
+    },
+    {
       "code": "UNSUPPORTED_MEDIA_TYPE",
       "layer": "httpserver",
       "httpOrScope": "415",
@@ -2773,6 +2823,16 @@
       "messages": {
         "zh-CN": "虚拟远端挂载单册不包含底层物理归档文件流，无法执行仅限物理归档的操作。",
         "en": "Virtual remote mount books do not have an underlying physical archive stream for physical-only operations."
+      }
+    },
+    {
+      "code": "VIRTUAL_CHAPTER_FILE_UNAVAILABLE",
+      "layer": "httpserver",
+      "httpOrScope": "409",
+      "description": "Virtual chapters share a parent archive file and cannot be downloaded standalone; download the parent book archive instead.",
+      "messages": {
+        "zh-CN": "虚拟分话共享父级压缩包，请下载整包原文件。",
+        "en": "Virtual chapters share a parent archive file. Download the parent book archive instead."
       }
     },
     {

@@ -20,9 +20,11 @@ This document is the canonical registry of MangaAlpha machine-readable error cod
 | `AGENT_AUTH_CREATE_FAILED` | `httpserver` | 500 | Machine-readable API or subsystem error code. |
 | `ALREADY_CLAIMED` | `httpserver` | 400, 409 | Primary administrator setup has already completed and is permanently closed. |
 | `ALREADY_HANDLED` | `httpserver` | 409 | Machine-readable API or subsystem error code. |
+| `ALREADY_RUNNING` | `httpserver` | 409 | A library virtual-chapters batch parse job is already running for the target library. |
 | `APPROVE_CONFLICT` | `httpserver` | 409 | Machine-readable API or subsystem error code. |
 | `ARCHIVE_PASSWORD_INVALID` | `httpserver` | 422, 423 | Provided or remembered archive password failed verification. |
 | `ARCHIVE_PASSWORD_REQUIRED` | `httpserver` | 422 | Encrypted ZIP/RAR archive requires a password to unlock. |
+| `ARCHIVE_UNAVAILABLE` | `httpserver` | 503 | Archive service is not initialized or unavailable for archive inspection. |
 | `ARCHIVE_UPDATE_ACTIVE` | `httpserver` | 409 | Machine-readable API or subsystem error code. |
 | `AUTH_FAILED` | `diagnostics, webdav` | diagnostics / internal | Machine-readable API or subsystem error code. |
 | `BANGUMI_BIND_FAILED` | `httpserver` | 502 | Bangumi metadata search, binding, scrape, or archive operation error. |
@@ -36,6 +38,7 @@ This document is the canonical registry of MangaAlpha machine-readable error cod
 | `BANGUMI_SERIES_UNBOUND` | `httpserver` | 409 | Bangumi metadata search, binding, scrape, or archive operation error. |
 | `BANGUMI_SUBJECT_UNVERIFIED` | `httpserver` | 502 | Bangumi metadata search, binding, scrape, or archive operation error. |
 | `BANGUMI_UNAVAILABLE` | `httpserver` | 503 | Bangumi metadata search, binding, scrape, or archive operation error. |
+| `BATCH_SERVICE_UNAVAILABLE` | `httpserver` | 503 | Virtual chapters batch parser service is not initialized. |
 | `BATCH_TOO_LARGE` | `httpserver` | 400 | Machine-readable API or subsystem error code. |
 | `BOOK_COVER_ERROR` | `httpserver` | 500 | Machine-readable API or subsystem error code. |
 | `CACHE_CLEAR_FAILED` | `httpserver` | 500 | Machine-readable API or subsystem error code. |
@@ -241,6 +244,7 @@ This document is the canonical registry of MangaAlpha machine-readable error cod
 | `REMOTE_READ_FAILED` | `httpserver` | 502 | Machine-readable API or subsystem error code. |
 | `REMOTE_SELF_MOUNT_LOOP` | `httpserver` | 400 | Upstream MangaAlpha instance identity matches the local instance; self-mounting is forbidden. |
 | `REMOTE_TEST_FAILED` | `httpserver` | 502 | Remote mount upstream connectivity or authentication probe failed. |
+| `REMOTE_TRAFFIC_CONFIRM_REQUIRED` | `httpserver` | 409 | Batch archive header parsing on a remote/cloud library requires explicit confirmRemoteTraffic=true confirmation. |
 | `REQUEST_BUILD_FAILED` | `feedback` | diagnostics / internal | Machine-readable API or subsystem error code. |
 | `REQUEST_CANCELED` | `httpserver` | 499 | Machine-readable API or subsystem error code. |
 | `REQUEST_TIMEOUT` | `httpserver` | 504 | Machine-readable API or subsystem error code. |
@@ -278,6 +282,7 @@ This document is the canonical registry of MangaAlpha machine-readable error cod
 | `UNION_NOT_SCANNABLE` | `httpserver` | 400 | Union libraries cannot be scanned directly; scan member libraries or refresh the union. |
 | `UNRELATED_BANGUMI_SUBJECT` | `httpserver` | 400 | Machine-readable API or subsystem error code. |
 | `UNSUPPORTED_ARCHIVE` | `httpserver` | 415 | Machine-readable API or subsystem error code. |
+| `UNSUPPORTED_LIBRARY` | `httpserver` | 400 | The target library provider does not support local archive virtual-chapter batch parsing. |
 | `UNSUPPORTED_MEDIA_TYPE` | `httpserver` | 415 | Machine-readable API or subsystem error code. |
 | `UPDATER_UNAVAILABLE` | `httpserver` | 503 | Machine-readable API or subsystem error code. |
 | `UPGRADE_FAILED` | `httpserver` | diagnostics / internal | Startup database major upgrade failed and entered maintenance recovery state. |
@@ -292,6 +297,7 @@ This document is the canonical registry of MangaAlpha machine-readable error cod
 | `VALIDATION_ERROR` | `httpserver` | 400 | Machine-readable API or subsystem error code. |
 | `VERSION_MISMATCH` | `httpserver` | 400 | Machine-readable API or subsystem error code. |
 | `VIRTUAL_BOOK_NO_ARCHIVE_FILE` | `archive, httpserver` | 400 | Virtual remote mount books do not have an underlying physical archive file stream for physical-only archive operations. |
+| `VIRTUAL_CHAPTER_FILE_UNAVAILABLE` | `httpserver` | 409 | Virtual chapters share a parent archive file and cannot be downloaded standalone; download the parent book archive instead. |
 | `VIRTUAL_UNLOCK_UNSUPPORTED` | `httpserver` | 400 | Upstream encrypted-archive password proxy unlock is not supported for this virtual library provider. |
 | `WATCH_UNSUPPORTED_CRYPT` | `httpserver` | 400 | Realtime directory watching is not supported on Rclone Crypt libraries; use scheduled or manual full scan. |
 | `WATCH_UNSUPPORTED_MOUNT` | `httpserver` | 400 | Local directory resides on a network/FUSE mount that does not support reliable local fs watch. |
