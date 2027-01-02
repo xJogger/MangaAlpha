@@ -113,6 +113,8 @@ internal fun EinkSettingsScreen(
     onOpenPhoneSettings: () -> Unit = {},
     onOpenOfflineShelf: (() -> Unit)? = null,
     onOpenOfflineSettings: (() -> Unit)? = null,
+    hasOfflineCache: Boolean = false,
+    onLogoutWithClearOffline: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val context = LocalContext.current
@@ -124,6 +126,7 @@ internal fun EinkSettingsScreen(
 
     var currentPageIdx by remember { mutableIntStateOf(0) }
     var dialogNotice by remember { mutableStateOf<EinkDialogNotice?>(null) }
+    var showLogoutOfflineDialog by remember { mutableStateOf(false) }
 
     // Page 0: TOFU pinned certificates state
     var pinnedCerts by remember { mutableStateOf(TofuCertStore.listPinned()) }
@@ -513,7 +516,13 @@ internal fun EinkSettingsScreen(
                                     )
                                     EinkMonoButton(
                                         label = ctr("退出登录"),
-                                        onClick = onLogout,
+                                        onClick = {
+                                            if (hasOfflineCache && onLogoutWithClearOffline != null) {
+                                                showLogoutOfflineDialog = true
+                                            } else {
+                                                onLogout()
+                                            }
+                                        },
                                         modifier = Modifier.weight(1f),
                                     )
                                 }
@@ -1317,6 +1326,43 @@ internal fun EinkSettingsScreen(
                         pendingChooser = null
                         updateProgressText = AppStrings.tr("已取消选择安装器")
                     },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+    }
+
+    if (showLogoutOfflineDialog) {
+        EinkDialog(
+            onDismissRequest = { showLogoutOfflineDialog = false },
+            title = ctr("退出登录"),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = ctr("当前账号存在本地离线缓存。退出登录时默认保留隐藏目录（下次重新登录后可继续阅读），也可以立即清空。"),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.onSurface,
+                )
+                EinkMonoButton(
+                    label = ctr("保留离线缓存并退出（默认）"),
+                    onClick = {
+                        showLogoutOfflineDialog = false
+                        onLogout()
+                    },
+                    filled = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                EinkMonoButton(
+                    label = ctr("清空本账号离线缓存并退出"),
+                    onClick = {
+                        showLogoutOfflineDialog = false
+                        onLogoutWithClearOffline?.invoke()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                EinkMonoButton(
+                    label = ctr("取消"),
+                    onClick = { showLogoutOfflineDialog = false },
                     modifier = Modifier.fillMaxWidth(),
                 )
             }

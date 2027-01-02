@@ -1,9 +1,10 @@
-// INVARIANT(§6.12)
+// INVARIANT(§6.17)
 
 package io.github.xjogger.fakekomga115.reader.data
 
 import io.github.xjogger.fakekomga115.offline.OfflineBookManifest
 import io.github.xjogger.fakekomga115.offline.OfflineComicBundle
+import io.github.xjogger.fakekomga115.offline.OfflineMediaKind
 import io.github.xjogger.fakekomga115.offline.OfflinePageDataSource
 import io.github.xjogger.fakekomga115.reader.model.ReadingMode
 import org.json.JSONObject
@@ -75,8 +76,8 @@ internal object OfflineReaderAdapter {
         numberLabel = manifest.bookNumberLabel,
         resumePage = manifest.resumePage,
         sizeBytes = manifest.bytesOnDisk,
-        fileName = manifest.bookTitle,
-        epubLayout = "",
+        fileName = manifest.epubFileName.ifBlank { manifest.bookTitle },
+        epubLayout = if (manifest.mediaKind == OfflineMediaKind.EPUB_REFLOW) "reflow" else "",
         readingDirectionHint = directionHint,
         fileDownloadPath = manifest.epubDownloadPath.takeIf { it.isNotBlank() },
         remoteProgress = null,

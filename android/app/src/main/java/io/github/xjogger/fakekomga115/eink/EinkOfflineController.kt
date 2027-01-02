@@ -1,4 +1,4 @@
-// INVARIANT(§6.12)
+// INVARIANT(§6.17)
 
 package io.github.xjogger.fakekomga115.eink
 
@@ -6,23 +6,28 @@ import android.app.Activity
 import android.content.Context
 import android.widget.Toast
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import io.github.xjogger.fakekomga115.i18n.AppStrings
-import io.github.xjogger.fakekomga115.offline.OfflineBatchPreset
 import io.github.xjogger.fakekomga115.offline.OfflineBookManifest
 import io.github.xjogger.fakekomga115.offline.OfflineComicStore
 import io.github.xjogger.fakekomga115.offline.OfflineDownloadManager
 import io.github.xjogger.fakekomga115.offline.OfflineDownloadRequest
 import io.github.xjogger.fakekomga115.offline.OfflineLastScopeRecord
-import io.github.xjogger.fakekomga115.offline.OfflineMediaKind
 import io.github.xjogger.fakekomga115.offline.OfflinePageDataSource
 import io.github.xjogger.fakekomga115.offline.OfflinePrefs
+import io.github.xjogger.fakekomga115.offline.OfflineQueueSnapshot
+import io.github.xjogger.fakekomga115.offline.OfflineRemoteBookReadState
 import io.github.xjogger.fakekomga115.offline.OfflineScopeKey
 import io.github.xjogger.fakekomga115.offline.OfflineSeriesSummary
 import io.github.xjogger.fakekomga115.offline.OfflineStorageStats
+import io.github.xjogger.fakekomga115.reader.data.SharedPreferencesProgressQueueStore
+import io.github.xjogger.fakekomga115.reader.data.progressOriginKey
 import io.github.xjogger.fakekomga115.shell.EndpointSession
 import io.github.xjogger.fakekomga115.shell.ServerHttp
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
@@ -99,12 +104,76 @@ internal class EinkOfflineController(
         deviceId: String,
     ) {
         if (userId.isBlank()) return
-        prefs.saveLastScope(origin.url, isLocal, userId, username)
         val scope = OfflineScopeKey.from(origin, userId, isLocal)
-        if (scope.isValid) {
-            manager.bindScope(scope, EndpointSession(origin, isLocal), deviceId)
+        if (!scope.isValid) return
+        val previousScopeHash = manager.currentScopeHash()
+        if (previousScopeHash.isNotEmpty() && previousScopeHash != scope.scopeHash) {
+            manager.unbindScope(previousScopeHash)
         }
+        prefs.saveLastScope(origin.url, isLocal, userId, username)
+        manager.bindScope(scope, EndpointSession(origin, isLocal), deviceId)
     }
+
+    /**
+     * Unbinds active offline downloads and clears `lastScope` on explicit sign-out or server
+     * switch so unauthenticated screens can never bypass login into the prior account's cache.
+     */
+    fun unbindAndClearLastScope(origin: ServerOrigin?, isLocal: Boolean, userId: String) {
+        val activeHash = activeScopeKey(origin, isLocal, userId)?.scopeHash.orEmpty()
+        val managerHash = manager.currentScopeHash()
+        if (activeHash.isNotEmpty()) {
+            manager.unbindScope(activeHash)
+        }
+        if (managerHash.isNotEmpty() && managerHash != activeHash) {
+            manager.unbindScope(managerHash)
+        }
+        prefs.clearLastScope()
+    }
+
+    /**
+     * Mirrors online bookshelf read progress back into local offline manifests while skipping
+     * books that still have unsent local offline progress awaiting replay.
+     */
+    fun syncRemoteBookReadStates(
+        origin: ServerOrigin,
+        isLocal: Boolean,
+        userId: String,
+        books: List<EinkBookItem>,
+    ) {
+        if (books.isEmpty()) return
+        val scope = activeScopeKey(origin, isLocal, userId) ?: return
+        val updates = ArrayList<OfflineRemoteBookReadState>(books.size)
+        for (book in books) {
+            val rp = book.readProgress ?: continue
+            updates.add(
+                OfflineRemoteBookReadState(
+                    bookId = book.id,
+                    lastReadPage = rp.page,
+                    readCompleted = rp.completed,
+                ),
+            )
+        }
+        if (updates.isEmpty()) return
+        val pendingIds = runCatching {
+            val qStore = SharedPreferencesProgressQueueStore.forContext(context)
+            val originKey = progressOriginKey(origin, isLocal)
+            qStore.load(originKey, userId).mapTo(HashSet()) { it.bookId }
+        }.getOrDefault(emptySet())
+        manager.syncRemoteBookReadStates(scope.scopeHash, updates, skipBookIds = pendingIds)
+    }
+
+    fun resolveReconnectOrigin(
+        activeStage: EinkAppStage.OfflineShelf,
+        currentOrigin: ServerOrigin?,
+        localSnapshotOriginUrl: String?,
+    ): ServerOrigin? = runCatching { ServerOrigin.parse(activeStage.originUrl) }.getOrNull()
+        ?: if (activeStage.isLocal) {
+            currentOrigin ?: localSnapshotOriginUrl?.takeIf { it.isNotBlank() }?.let {
+                runCatching { ServerOrigin.parse(it) }.getOrNull()
+            }
+        } else {
+            null
+        }
 
     fun activeScopeKey(origin: ServerOrigin?, isLocal: Boolean, userId: String): OfflineScopeKey? {
         if (userId.isBlank()) return null
@@ -229,15 +298,32 @@ internal class EinkOfflineController(
         onBack: () -> Unit,
         onRetryConnect: (() -> Unit)?,
         onOpenBookOffline: (OfflineBookManifest) -> Unit,
+        coversReleased: Boolean = false,
     ) {
         val offlineQueue by manager.queueState.collectAsState()
         val scopedQueue = if (offlineQueue.scopeHash == scopeKey.scopeHash) {
             offlineQueue
         } else {
-            io.github.xjogger.fakekomga115.offline.OfflineQueueSnapshot(scopeHash = scopeKey.scopeHash)
+            OfflineQueueSnapshot(scopeHash = scopeKey.scopeHash)
         }
-        val summaries = loadSeriesSummaries(scopeKey.scopeHash)
-        val stats = loadStorageStats(scopeKey.scopeHash)
+        var availableDiskBytes by remember(scopeKey.scopeHash) { mutableLongStateOf(0L) }
+        LaunchedEffect(scopeKey.scopeHash, offlineQueue.scopeHash) {
+            if (offlineQueue.scopeHash != scopeKey.scopeHash) {
+                withContext(Dispatchers.IO) { manager.refreshSnapshot(scopeKey.scopeHash) }
+            }
+        }
+        LaunchedEffect(scopeKey.scopeHash, scopedQueue.books.size, scopedQueue.completedCount) {
+            availableDiskBytes = withContext(Dispatchers.IO) { store.availableFreeStorageBytes() }
+        }
+        // Pure in-memory derivation keeps 10 Hz download recompositions free of main-thread disk I/O.
+        val summaries = remember(scopedQueue.books, scopeKey.scopeHash) {
+            OfflineSeriesSummary.fromManifests(scopedQueue.books, completedOnly = false) { item ->
+                store.coverFileHintNoIo(scopeKey.scopeHash, item.bookId, item.coverFile)
+            }
+        }
+        val stats = remember(scopedQueue.books, scopeKey.scopeHash, availableDiskBytes) {
+            OfflineStorageStats.fromManifests(scopeKey.scopeHash, scopedQueue.books, availableDiskBytes)
+        }
         EinkOfflineShelfScreen(
             username = username,
             isStandaloneOfflineStage = isStandaloneStage,
@@ -245,7 +331,7 @@ internal class EinkOfflineController(
             queueSnapshot = scopedQueue,
             stats = stats,
             darkMode = darkMode,
-            coverFileResolver = { bId, coverName -> store.coverFile(scopeKey.scopeHash, bId, coverName) },
+            coverFileResolver = { bId, coverName -> store.coverFileHintNoIo(scopeKey.scopeHash, bId, coverName) },
             onBack = onBack,
             onRetryConnect = onRetryConnect,
             onOpenOfflineSettings = { openSettingsDialog() },
@@ -259,6 +345,7 @@ internal class EinkOfflineController(
                 }
             },
             onDeleteCompleted = { manager.deleteCompletedBooks(scopeKey.scopeHash) },
+            coversReleased = coversReleased,
         )
     }
 
@@ -313,7 +400,12 @@ internal class EinkOfflineController(
 
         val singleBook = actionDialogBook
         if (singleBook != null && scopeKey != null) {
-            val existingManifest = statusMap[singleBook.id] ?: store.readManifest(scopeKey.scopeHash, singleBook.id)
+            LaunchedEffect(singleBook.id, scopeKey.scopeHash, queueSnapshot.scopeHash) {
+                if (queueSnapshot.scopeHash != scopeKey.scopeHash) {
+                    withContext(Dispatchers.IO) { manager.refreshSnapshot(scopeKey.scopeHash) }
+                }
+            }
+            val existingManifest = statusMap[singleBook.id]
             EinkOfflineBookActionDialog(
                 bookTitle = singleBook.title,
                 manifest = existingManifest,
@@ -347,9 +439,18 @@ internal class EinkOfflineController(
         }
 
         if (showOfflineSettingsDialog && scopeKey != null) {
-            val stats = loadStorageStats(scopeKey.scopeHash)
             val scopedQueue = queueSnapshot.takeIf { it.scopeHash == scopeKey.scopeHash }
-                ?: io.github.xjogger.fakekomga115.offline.OfflineQueueSnapshot(scopeHash = scopeKey.scopeHash)
+                ?: OfflineQueueSnapshot(scopeHash = scopeKey.scopeHash)
+            var dialogAvailableBytes by remember(scopeKey.scopeHash) { mutableLongStateOf(0L) }
+            LaunchedEffect(showOfflineSettingsDialog, scopeKey.scopeHash, scopedQueue.books.size, scopedQueue.completedCount) {
+                if (queueSnapshot.scopeHash != scopeKey.scopeHash) {
+                    withContext(Dispatchers.IO) { manager.refreshSnapshot(scopeKey.scopeHash) }
+                }
+                dialogAvailableBytes = withContext(Dispatchers.IO) { store.availableFreeStorageBytes() }
+            }
+            val stats = remember(scopedQueue.books, scopeKey.scopeHash, dialogAvailableBytes) {
+                OfflineStorageStats.fromManifests(scopeKey.scopeHash, scopedQueue.books, dialogAvailableBytes)
+            }
             EinkOfflineSettingsDialog(
                 settings = settings,
                 stats = stats,

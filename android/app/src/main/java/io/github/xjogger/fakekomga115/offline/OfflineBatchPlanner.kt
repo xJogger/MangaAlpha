@@ -1,4 +1,4 @@
-// INVARIANT(§6.12)
+// INVARIANT(§6.17)
 
 package io.github.xjogger.fakekomga115.offline
 

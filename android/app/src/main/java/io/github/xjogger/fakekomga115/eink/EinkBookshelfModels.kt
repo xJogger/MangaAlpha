@@ -228,6 +228,8 @@ internal data class EinkBookItem(
     val epubLayout: String = "",
     val fileDownloadUrl: String = "",
     val readProgress: EinkReadProgress? = null,
+    val numberSort: Double? = null,
+    val parentBookId: String = "",
 ) {
     /**
      * Aligns with `eink.js` and Go backend Komga DTOs:

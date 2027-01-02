@@ -149,9 +149,10 @@ internal class ReaderPageStore private constructor(
         cacheDir: File,
         api: ReaderApi,
         offlinePageProvider: ((String, Int) -> File?)? = null,
+        offlineMode: Boolean = false,
     ) : this(
         cacheDir = cacheDir,
-        sessionCurrent = api.session::current,
+        sessionCurrent = if (offlineMode) ({ true }) else api.session::current,
         retryDelay = { delay(it) },
         fetchStatus = api::loadStatus,
         fetchPage = { key, background, transfer ->
@@ -959,12 +960,12 @@ internal class ReaderPageStore private constructor(
             original = original,
             offloadKey = activeOffload?.canonicalKey().orEmpty(),
         )
-        var opened: OpenedPageStream? = null
+        val opened = AtomicReference<OpenedPageStream?>(null)
         try {
             return withContext(Dispatchers.IO) {
                 resolveOfflineLocalFile(book.id, page.number)?.let { localFile ->
                     synchronized(files) { checkOpen() }
-                    return@withContext openLocalOfflineStream(localFile).also { opened = it }
+                    return@withContext openLocalOfflineStream(localFile).also { opened.set(it) }
                 }
                 while (true) {
                     coroutineContext.ensureActive()
@@ -1014,7 +1015,7 @@ internal class ReaderPageStore private constructor(
                         }
                     }
                     if (streamOrDownload is OpenedPageStream) {
-                        return@withContext streamOrDownload.also { opened = it }
+                        return@withContext streamOrDownload.also { opened.set(it) }
                     }
                     val entry = streamOrDownload as InFlightDownload
                     beforeStartInFlightForTest?.invoke()
@@ -1075,14 +1076,14 @@ internal class ReaderPageStore private constructor(
                         }
                     }
                     if (delivered != null) {
-                        return@withContext delivered.also { opened = it }
+                        return@withContext delivered.also { opened.set(it) }
                     }
                 }
                 @Suppress("UNREACHABLE_CODE")
                 throw IllegalStateException("Unreachable")
             }
         } catch (error: Throwable) {
-            runCatching { opened?.close() }
+            runCatching { opened.getAndSet(null)?.close() }
             throw error
         }
     }

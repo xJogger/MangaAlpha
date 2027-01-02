@@ -207,6 +207,77 @@ class OfflineComicStoreAndScopeTest {
         assertNotNull(store.readManifest(scope.scopeHash, "b-unread"))
     }
 
+    @Test
+    fun separateStoreInstancesShareCanonicalRootLockAndAtomicPageCommitGuardsRaces() {
+        val root = File(tempFolder.root, "offline_comics_lock")
+        val storeA = OfflineComicStore(root)
+        val storeB = OfflineComicStore(File(root.path + "/."))
+        assertTrue(
+            "Stores targeting the same canonical rootDir must share one lock monitor",
+            OfflineComicStore.lockForRoot(storeA.rootDir) === OfflineComicStore.lockForRoot(storeB.rootDir),
+        )
+
+        val scope = OfflineScopeKey.from("https://manga.example.com", "u-lock")
+        val manifest = sampleManifest(scope, "b-race", "s-1", "Vol Race", 1.0).copy(
+            status = OfflineDownloadStatus.DOWNLOADING,
+            totalPages = 4,
+            downloadedPages = 1,
+            parentBookId = "pack-001",
+        )
+        storeA.writeManifest(manifest)
+        // Parent book ID round-trips cleanly.
+        assertEquals("pack-001", storeB.readManifest(scope.scopeHash, "b-race")?.parentBookId)
+
+        // Reader updates lastReadPage/readCompleted via storeB while page 2 commits via storeA.
+        storeB.updateReadingProgress(scope.scopeHash, "b-race", page = 3, completed = true)
+        val part2 = storeA.createPagePartFileIfDownloading(scope.scopeHash, "b-race", 2)!!
+        part2.writeBytes(byteArrayOf(1, 2, 3, 4))
+        val committed = storeA.commitPageAndUpdateProgressIfDownloading(
+            scopeHash = scope.scopeHash,
+            bookId = "b-race",
+            pageNumber = 2,
+            extension = "jpg",
+            partFile = part2,
+            mediaType = "image/jpeg",
+            width = 800,
+            height = 1200,
+            writtenBytes = 4L,
+        )
+        assertNotNull(committed)
+        assertEquals(2, committed!!.second.downloadedPages)
+        assertEquals(3, committed.second.lastReadPage)
+        assertTrue(committed.second.readCompleted)
+
+        // Deleting the book prevents in-flight page 3 from resurrecting bookDir or manifest.
+        val part3 = storeA.createPagePartFileIfDownloading(scope.scopeHash, "b-race", 3)!!
+        part3.writeBytes(byteArrayOf(9, 9, 9))
+        storeB.deleteBook(scope.scopeHash, "b-race")
+        val lateCommit = storeA.commitPageAndUpdateProgressIfDownloading(
+            scopeHash = scope.scopeHash,
+            bookId = "b-race",
+            pageNumber = 3,
+            extension = "jpg",
+            partFile = part3,
+            mediaType = "image/jpeg",
+            width = 800,
+            height = 1200,
+            writtenBytes = 3L,
+        )
+        assertNull(lateCommit)
+        assertFalse(storeA.bookDir(scope.scopeHash, "b-race").exists())
+        assertFalse(part3.exists())
+    }
+
+    @Test
+    fun legacyManifestWithoutParentBookIdDeserializesWithEmptyDefault() {
+        val scope = OfflineScopeKey.from("https://manga.example.com", "u-legacy")
+        val json = sampleManifest(scope, "b-legacy", "s-1", "Legacy Vol", 1.0).toJson()
+        json.remove("parentBookId")
+        val parsed = OfflineBookManifest.fromJson(json)
+        assertNotNull(parsed)
+        assertEquals("", parsed!!.parentBookId)
+    }
+
     private fun sampleManifest(
         scope: OfflineScopeKey,
         bookId: String,

@@ -1,4 +1,4 @@
-// INVARIANT(§6.12)
+// INVARIANT(§6.17)
 
 package io.github.xjogger.fakekomga115.offline
 
@@ -10,10 +10,6 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.os.Build
 import android.os.IBinder
 import android.os.SystemClock
@@ -35,15 +31,16 @@ import kotlinx.coroutines.launch
  * Enforces:
  * - Low-distraction notification updates throttled to `>= 400ms` (first + terminal frames always sent).
  * - API-version-guarded `NotificationChannel` (26+), `FOREGROUND_SERVICE_TYPE_DATA_SYNC` (29+),
+ *   safe `startForeground()` entry promotion on every `onStartCommand` (preventing API 26~35
+ *   `ForegroundServiceDidNotStartInTimeException` / `ForegroundServiceStartNotAllowedException`),
  *   and Android 15 `onTimeout(startId, fgsType)` graceful pause (`FGS_TIMEOUT`) + `stopSelf()`.
- * - Live connectivity monitoring for Wi-Fi-only pause and automatic Wi-Fi resume.
  */
 class OfflineDownloadService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var collectorJob: Job? = null
-    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var lastNotificationMs: Long = 0L
     private var foregroundStarted: Boolean = false
+    private var startCommandReceived: Boolean = false
     private lateinit var manager: OfflineDownloadManager
 
     override fun onCreate() {
@@ -51,7 +48,6 @@ class OfflineDownloadService : Service() {
         AppStrings.init(this)
         manager = OfflineDownloadManager.getInstance(this)
         ensureNotificationChannel()
-        registerNetworkMonitor()
         collectorJob = serviceScope.launch {
             manager.queueState.collect { snapshot ->
                 handleSnapshotUpdate(snapshot)
@@ -61,25 +57,30 @@ class OfflineDownloadService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         AppStrings.init(this)
+        startCommandReceived = true
+        // Always fulfill startForegroundService() contract before inspecting terminal state or actions.
+        if (!foregroundStarted) {
+            promoteToForegroundSafely(buildNotification(manager.queueState.value))
+            lastNotificationMs = SystemClock.elapsedRealtime()
+        }
         when (intent?.action) {
             ACTION_PAUSE_ALL -> {
                 manager.pauseAll(reason = OfflinePauseReason.USER)
+                notifyCompat(buildNotification(manager.queueState.value))
                 stopForegroundCompat(removeNotification = false)
                 stopSelf(startId)
                 return START_NOT_STICKY
             }
             ACTION_CANCEL_ALL -> {
-                manager.pauseAll(reason = OfflinePauseReason.USER)
+                manager.cancelAllIncomplete()
                 stopForegroundCompat(removeNotification = true)
                 stopSelf(startId)
                 return START_NOT_STICKY
             }
             else -> {
                 val snapshot = manager.queueState.value
-                promoteToForeground(buildNotification(snapshot))
-                lastNotificationMs = SystemClock.elapsedRealtime()
                 if (!snapshot.isRunning && snapshot.queuedCount == 0 && snapshot.downloadingCount == 0) {
-                    stopForegroundCompat(removeNotification = true)
+                    stopForegroundCompat(removeNotification = snapshot.pausedCount == 0 && snapshot.failedCount == 0)
                     stopSelf(startId)
                     return START_NOT_STICKY
                 }
@@ -111,17 +112,17 @@ class OfflineDownloadService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
-        unregisterNetworkMonitor()
         collectorJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()
     }
 
     private fun handleSnapshotUpdate(snapshot: OfflineQueueSnapshot) {
+        if (!startCommandReceived) return
         val isTerminal = !snapshot.isRunning && snapshot.queuedCount == 0 && snapshot.downloadingCount == 0
         val now = SystemClock.elapsedRealtime()
         if (!foregroundStarted && !isTerminal) {
-            promoteToForeground(buildNotification(snapshot))
+            promoteToForegroundSafely(buildNotification(snapshot))
             lastNotificationMs = now
             return
         }
@@ -141,17 +142,23 @@ class OfflineDownloadService : Service() {
         }
     }
 
-    private fun promoteToForeground(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+    private fun promoteToForegroundSafely(notification: Notification): Boolean {
+        val promoted = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            true
+        }.getOrDefault(false)
+        if (promoted) {
+            foregroundStarted = true
         }
-        foregroundStarted = true
+        return promoted
     }
 
     private fun stopForegroundCompat(removeNotification: Boolean) {
@@ -202,6 +209,7 @@ class OfflineDownloadService : Service() {
                 val pausedBook = snapshot.books.firstOrNull { it.status == OfflineDownloadStatus.PAUSED }
                 when (pausedBook?.pauseReason) {
                     OfflinePauseReason.WIFI_ONLY -> AppStrings.tr("已等待 Wi-Fi 网络后继续下载")
+                    OfflinePauseReason.NETWORK_LOST -> AppStrings.tr("已等待网络连接恢复后继续下载")
                     OfflinePauseReason.LOW_STORAGE -> AppStrings.tr("设备剩余存储空间不足，已暂停离线缓存")
                     OfflinePauseReason.FGS_TIMEOUT -> AppStrings.tr("后台下载时长达上限，已保存进度并暂停")
                     else -> AppStrings.trf("已暂停 %d 卷，可随时继续", snapshot.pausedCount)
@@ -258,41 +266,6 @@ class OfflineDownloadService : Service() {
     private fun notifyCompat(notification: Notification) {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
         runCatching { nm.notify(NOTIFICATION_ID, notification) }
-    }
-
-    private fun registerNetworkMonitor() {
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                manager.onNetworkStateChanged(OfflineDownloadManager.queryNetworkState(applicationContext))
-            }
-
-            override fun onLost(network: Network) {
-                manager.onNetworkStateChanged(OfflineDownloadManager.queryNetworkState(applicationContext))
-            }
-
-            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                manager.onNetworkStateChanged(OfflineDownloadManager.queryNetworkState(applicationContext))
-            }
-        }
-        networkCallback = callback
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                cm.registerDefaultNetworkCallback(callback)
-            } else {
-                val request = NetworkRequest.Builder()
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .build()
-                cm.registerNetworkCallback(request, callback)
-            }
-        }
-    }
-
-    private fun unregisterNetworkMonitor() {
-        val cb = networkCallback ?: return
-        networkCallback = null
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        runCatching { cm.unregisterNetworkCallback(cb) }
     }
 
     companion object {

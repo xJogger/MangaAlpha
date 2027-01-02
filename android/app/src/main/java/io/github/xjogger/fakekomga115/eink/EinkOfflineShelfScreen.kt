@@ -1,4 +1,4 @@
-// INVARIANT(§6.12)
+// INVARIANT(§6.17)
 
 package io.github.xjogger.fakekomga115.eink
 
@@ -48,6 +48,7 @@ import io.github.xjogger.fakekomga115.offline.OfflineStorageStats
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicReference
 
 private enum class OfflineShelfTab(val label: String) {
     DOWNLOADED("已下载"),
@@ -78,6 +79,7 @@ internal fun EinkOfflineShelfScreen(
     onPauseBook: (OfflineBookManifest) -> Unit,
     onResumeBook: (OfflineBookManifest) -> Unit,
     onDeleteCompleted: () -> Unit,
+    coversReleased: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     var activeTab by remember { mutableStateOf(OfflineShelfTab.DOWNLOADED) }
@@ -255,6 +257,7 @@ internal fun EinkOfflineShelfScreen(
                         manifest = book,
                         coverFile = coverFileResolver(book.bookId, book.coverFile),
                         darkMode = darkMode,
+                        coversReleased = coversReleased,
                         onOpen = { onOpenBookOffline(book) },
                         onPause = { onPauseBook(book) },
                         onResume = { onResumeBook(book) },
@@ -267,6 +270,7 @@ internal fun EinkOfflineShelfScreen(
                     OfflineSeriesRowCard(
                         summary = series,
                         darkMode = darkMode,
+                        coversReleased = coversReleased,
                         onClick = {
                             selectedSeriesId = series.seriesId
                             page = 0
@@ -281,6 +285,7 @@ internal fun EinkOfflineShelfScreen(
                         manifest = book,
                         coverFile = coverFileResolver(book.bookId, book.coverFile),
                         darkMode = darkMode,
+                        coversReleased = coversReleased,
                         onOpen = { onOpenBookOffline(book) },
                         onPause = { onPauseBook(book) },
                         onResume = { onResumeBook(book) },
@@ -307,6 +312,7 @@ internal fun EinkOfflineShelfScreen(
 private fun OfflineSeriesRowCard(
     summary: OfflineSeriesSummary,
     darkMode: Boolean,
+    coversReleased: Boolean,
     onClick: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -325,6 +331,8 @@ private fun OfflineSeriesRowCard(
             file = summary.coverFile,
             fallbackTitle = summary.seriesTitle,
             darkMode = darkMode,
+            coversReleased = coversReleased,
+            reloadToken = summary.completedCount,
             modifier = Modifier.width(52.dp).height(74.dp),
         )
         Column(
@@ -361,6 +369,7 @@ private fun OfflineBookRowCard(
     manifest: OfflineBookManifest,
     coverFile: File?,
     darkMode: Boolean,
+    coversReleased: Boolean,
     onOpen: () -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit,
@@ -382,6 +391,8 @@ private fun OfflineBookRowCard(
             file = coverFile,
             fallbackTitle = manifest.bookTitle,
             darkMode = darkMode,
+            coversReleased = coversReleased,
+            reloadToken = manifest.status.ordinal,
             modifier = Modifier.width(46.dp).height(66.dp),
         )
         Column(
@@ -424,10 +435,13 @@ private fun OfflineLocalCoverThumbnail(
     file: File?,
     fallbackTitle: String,
     darkMode: Boolean,
+    coversReleased: Boolean = false,
+    reloadToken: Int = 0,
     modifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
-    val fileKey = file?.takeIf { it.isFile && it.length() > 0L }?.let { "${it.path}|${it.lastModified()}" }
+    // Pure path string key keeps Compose main thread free of stat/isFile I/O.
+    val fileKey = file?.path
     var bitmap by remember(fileKey, darkMode) { mutableStateOf<Bitmap?>(null) }
 
     DisposableEffect(fileKey, darkMode) {
@@ -440,23 +454,42 @@ private fun OfflineLocalCoverThumbnail(
         }
     }
 
-    LaunchedEffect(fileKey, darkMode) {
-        if (file == null || !file.isFile || file.length() <= 0L) {
+    LaunchedEffect(fileKey, darkMode, coversReleased, reloadToken) {
+        if (coversReleased || file == null) {
+            val old = bitmap
             bitmap = null
+            if (old != null && !old.isRecycled) {
+                old.recycle()
+            }
             return@LaunchedEffect
         }
         val bgColor = if (darkMode) android.graphics.Color.BLACK else android.graphics.Color.WHITE
-        val decoded = withContext(Dispatchers.IO) {
-            runCatching {
-                EinkCoverLoader.decodeSampledRgb565(
-                    bytes = file.readBytes(),
-                    targetWidthPx = 128,
-                    targetHeightPx = 184,
-                    backgroundColor = bgColor,
-                )
-            }.getOrNull()
+        // AtomicReference + finally cleanup guarantees cancelled IO decodes never leak native bitmaps (§6.11).
+        val pending = AtomicReference<Bitmap?>(null)
+        try {
+            withContext(Dispatchers.IO) {
+                if (!file.isFile || file.length() <= 0L) return@withContext
+                val bmp = runCatching {
+                    EinkCoverLoader.decodeSampledRgb565(
+                        bytes = file.readBytes(),
+                        targetWidthPx = 128,
+                        targetHeightPx = 184,
+                        backgroundColor = bgColor,
+                    )
+                }.getOrNull()
+                if (bmp != null) {
+                    pending.getAndSet(bmp)?.let { stale -> if (!stale.isRecycled) stale.recycle() }
+                }
+            }
+            val decoded = pending.getAndSet(null)
+            val prev = bitmap
+            bitmap = decoded
+            if (prev != null && prev !== decoded && !prev.isRecycled) {
+                prev.recycle()
+            }
+        } finally {
+            pending.getAndSet(null)?.let { leaked -> if (!leaked.isRecycled) leaked.recycle() }
         }
-        bitmap = decoded
     }
 
     Box(

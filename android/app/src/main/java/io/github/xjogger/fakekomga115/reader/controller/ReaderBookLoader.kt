@@ -1,4 +1,4 @@
-// INVARIANT(§6.5, §6.12)
+// INVARIANT(§6.5, §6.12, §6.17)
 
 package io.github.xjogger.fakekomga115.reader.controller
 
@@ -10,17 +10,20 @@ import io.github.xjogger.fakekomga115.offline.OfflineDownloadManager
 import io.github.xjogger.fakekomga115.offline.OfflinePageDataSource
 import io.github.xjogger.fakekomga115.offline.OfflineScopeKey
 import io.github.xjogger.fakekomga115.reader.data.BookLoadStatus
+import io.github.xjogger.fakekomga115.reader.data.EpubUnsupportedCode
 import io.github.xjogger.fakekomga115.reader.data.LowBandwidthState
 import io.github.xjogger.fakekomga115.reader.data.OfflineReaderAdapter
 import io.github.xjogger.fakekomga115.reader.data.PageHalf
 import io.github.xjogger.fakekomga115.reader.data.ReaderApi
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
+import io.github.xjogger.fakekomga115.reader.data.ReaderHttpError
 import io.github.xjogger.fakekomga115.reader.data.ReaderPage
 import io.github.xjogger.fakekomga115.reader.data.ReaderPageStore
 import io.github.xjogger.fakekomga115.reader.data.ReaderPagesResponse
 import io.github.xjogger.fakekomga115.reader.data.ReaderProgress
 import io.github.xjogger.fakekomga115.reader.data.loadProgressDisplay
 import io.github.xjogger.fakekomga115.reader.data.pollLoadStatus
+import io.github.xjogger.fakekomga115.reader.model.DownloadedEpub
 import io.github.xjogger.fakekomga115.reader.model.PageActionsHelper
 import io.github.xjogger.fakekomga115.reader.ui.ReaderPageAction
 import io.github.xjogger.fakekomga115.reader.ui.ReaderStatus
@@ -50,10 +53,9 @@ internal class ReaderBookLoader(
     private val api: ReaderApi,
     private val offlineMode: Boolean,
     private val settingsController: ReaderSettingsAndFilterController,
+    private val offlineStore: OfflineComicStore = OfflineDownloadManager.getInstance(context).store,
     private val progressProvider: () -> ReaderProgress?,
 ) {
-    private val offlineStore = OfflineComicStore(context)
-
     @Volatile
     var activeOfflineSource: OfflinePageDataSource? = null
         private set
@@ -74,6 +76,15 @@ internal class ReaderBookLoader(
 
     fun resolveOfflinePageFile(bookId: String, pageNumber: Int): File? =
         resolveOfflineSource()?.resolvePageFile(bookId, pageNumber)
+
+    fun hasOfflineEpub(bookId: String): Boolean =
+        resolveOfflineSource()?.resolveOfflineEpub(bookId) != null
+
+    suspend fun prepareOfflineEpub(bookId: String): DownloadedEpub? = withContext(Dispatchers.IO) {
+        val staged = resolveOfflineSource()?.prepareOfflineEpubForExternalViewer(context, bookId)
+            ?: return@withContext null
+        DownloadedEpub(file = staged.first, displayName = staged.second)
+    }
 
     fun mirrorProgressToOfflineStore(bookId: String, page: Int, completed: Boolean) {
         val scope = resolveOfflineScope() ?: return
@@ -114,6 +125,20 @@ internal class ReaderBookLoader(
                 book = offlineLoad.book,
                 pagesResponse = offlineLoad.pagesResponse,
                 fromOffline = true,
+            )
+        }
+        val offlineEpubManifest = withContext(Dispatchers.IO) {
+            resolveOfflineSource()?.resolveOfflineEpub(bookId)?.first
+        }
+        if (offlineEpubManifest != null && offlineEpubManifest.seriesId == seriesId) {
+            val epubBook = OfflineReaderAdapter.toReaderBook(offlineEpubManifest)
+            onFetchedBook(epubBook)
+            throw ReaderHttpError(
+                status = 422,
+                code = EpubUnsupportedCode.REFLOW.wireCode,
+                fileDownloadPath = offlineEpubManifest.epubDownloadPath.ifBlank {
+                    "/api/v1/books/${offlineEpubManifest.bookId}/file"
+                },
             )
         }
         if (offlineMode) {
@@ -248,7 +273,7 @@ internal class ReaderBookLoader(
             return
         }
         val exported = store.exportImage(current, entry, half, crop)
-        if (!api.session.current() || isClosing()) return
+        if ((!offlineMode && !api.session.current()) || isClosing()) return
         val name = "${current.title} - ${entry.number}"
         when (action) {
             ReaderPageAction.SAVE -> {

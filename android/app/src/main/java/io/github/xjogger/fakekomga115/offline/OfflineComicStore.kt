@@ -1,4 +1,4 @@
-// INVARIANT(§6.12)
+// INVARIANT(§6.17)
 
 package io.github.xjogger.fakekomga115.offline
 
@@ -26,7 +26,9 @@ class OfflineComicStore(
         rootDir = File((context.applicationContext ?: context).filesDir, OFFLINE_ROOT_DIR_NAME),
     )
 
-    private val ioLock = Any()
+    // Process-wide lock bucketed by canonical rootDir path so separate store instances targeting
+    // the same sandbox directory never race on atomic `.tmp` writes or deletes.
+    private val ioLock: Any = lockForRoot(rootDir)
 
     fun ensureRootReady(): File = synchronized(ioLock) {
         if (!rootDir.exists() && !rootDir.mkdirs() && !rootDir.isDirectory) {
@@ -70,6 +72,21 @@ class OfflineComicStore(
         return OfflinePathSafety.requireContainedChild(dir, File(dir, safeName))
     }
 
+    /** Zero-I/O validated cover path hint for main-thread Compose keys (never calls stat/canonicalFile). */
+    fun coverFileHintNoIo(
+        scopeHash: String,
+        bookId: String,
+        fileName: String = OfflineBookManifest.DEFAULT_COVER_FILE,
+    ): File? {
+        if (!OfflinePathSafety.isValidScopeHash(scopeHash) || !OfflinePathSafety.isValidId(bookId)) return null
+        val safeName = if (OfflinePathSafety.isValidSimpleFileName(fileName)) {
+            fileName
+        } else {
+            OfflineBookManifest.DEFAULT_COVER_FILE
+        }
+        return File(File(File(rootDir, scopeHash), bookId), safeName)
+    }
+
     fun epubFile(scopeHash: String, bookId: String): File =
         File(bookDir(scopeHash, bookId), EPUB_FILE_NAME)
 
@@ -99,6 +116,45 @@ class OfflineComicStore(
         }
     }
 
+    /**
+     * Atomically reads, transforms, and persists an existing manifest under [ioLock].
+     * Returns `null` without recreating deleted directories if the manifest no longer exists.
+     */
+    fun updateManifestIfExists(
+        scopeHash: String,
+        bookId: String,
+        transform: (OfflineBookManifest) -> OfflineBookManifest,
+    ): OfflineBookManifest? {
+        if (!OfflinePathSafety.isValidScopeHash(scopeHash) || !OfflinePathSafety.isValidId(bookId)) return null
+        return synchronized(ioLock) {
+            val target = manifestFile(scopeHash, bookId)
+            val existing = readManifestLocked(target) ?: return@synchronized null
+            val updated = transform(existing)
+            writeAtomicUtf8Locked(target, updated.toJson().toString())
+            updated
+        }
+    }
+
+    /**
+     * Atomically reads, transforms, and persists a manifest only if it still exists and is
+     * currently [OfflineDownloadStatus.DOWNLOADING] (guards against pause/delete races).
+     */
+    fun updateManifestIfDownloading(
+        scopeHash: String,
+        bookId: String,
+        transform: (OfflineBookManifest) -> OfflineBookManifest,
+    ): OfflineBookManifest? {
+        if (!OfflinePathSafety.isValidScopeHash(scopeHash) || !OfflinePathSafety.isValidId(bookId)) return null
+        return synchronized(ioLock) {
+            val target = manifestFile(scopeHash, bookId)
+            val existing = readManifestLocked(target) ?: return@synchronized null
+            if (existing.status != OfflineDownloadStatus.DOWNLOADING) return@synchronized null
+            val updated = transform(existing)
+            writeAtomicUtf8Locked(target, updated.toJson().toString())
+            updated
+        }
+    }
+
     fun readPagesIndex(scopeHash: String, bookId: String): OfflinePagesIndex? {
         if (!OfflinePathSafety.isValidScopeHash(scopeHash) || !OfflinePathSafety.isValidId(bookId)) return null
         return synchronized(ioLock) {
@@ -122,9 +178,39 @@ class OfflineComicStore(
         }
     }
 
+    fun writePagesIndexIfDownloading(scopeHash: String, index: OfflinePagesIndex): Boolean {
+        OfflinePathSafety.requireSafeScopeHash(scopeHash)
+        OfflinePathSafety.requireSafeId(index.bookId)
+        return synchronized(ioLock) {
+            val existing = readManifestLocked(manifestFile(scopeHash, index.bookId)) ?: return@synchronized false
+            if (existing.status != OfflineDownloadStatus.DOWNLOADING) return@synchronized false
+            val dir = bookDir(scopeHash, index.bookId)
+            ensureDirLocked(dir)
+            val target = File(dir, PAGES_INDEX_FILE_NAME)
+            writeAtomicUtf8Locked(target, index.toJson().toString())
+            true
+        }
+    }
+
     fun writeCoverBytes(scopeHash: String, bookId: String, bytes: ByteArray): File {
         if (bytes.isEmpty()) throw IOException("Empty offline cover bytes")
         return synchronized(ioLock) {
+            val dir = bookDir(scopeHash, bookId)
+            ensureDirLocked(dir)
+            val target = File(dir, OfflineBookManifest.DEFAULT_COVER_FILE)
+            writeAtomicBytesLocked(target, bytes)
+            target
+        }
+    }
+
+    fun writeCoverBytesIfExists(scopeHash: String, bookId: String, bytes: ByteArray): File? {
+        if (bytes.isEmpty()) return null
+        if (!OfflinePathSafety.isValidScopeHash(scopeHash) || !OfflinePathSafety.isValidId(bookId)) return null
+        return synchronized(ioLock) {
+            val existing = readManifestLocked(manifestFile(scopeHash, bookId)) ?: return@synchronized null
+            if (existing.status != OfflineDownloadStatus.DOWNLOADING && existing.status != OfflineDownloadStatus.COMPLETED) {
+                return@synchronized null
+            }
             val dir = bookDir(scopeHash, bookId)
             ensureDirLocked(dir)
             val target = File(dir, OfflineBookManifest.DEFAULT_COVER_FILE)
@@ -144,6 +230,18 @@ class OfflineComicStore(
         return File(pDir, "$prefix.part")
     }
 
+    fun createPagePartFileIfDownloading(scopeHash: String, bookId: String, pageNumber: Int): File? {
+        require(pageNumber >= 1) { "pageNumber must be >= 1" }
+        return synchronized(ioLock) {
+            val existing = readManifestLocked(manifestFile(scopeHash, bookId)) ?: return@synchronized null
+            if (existing.status != OfflineDownloadStatus.DOWNLOADING) return@synchronized null
+            val dir = pagesDir(scopeHash, bookId)
+            ensureDirLocked(dir)
+            val prefix = String.format(java.util.Locale.ROOT, "%05d", pageNumber)
+            File(dir, "$prefix.part")
+        }
+    }
+
     fun commitPagePartFile(
         scopeHash: String,
         bookId: String,
@@ -159,7 +257,63 @@ class OfflineComicStore(
         target
     }
 
+    /**
+     * Atomically verifies under [ioLock] that the book still exists and is `DOWNLOADING` before
+     * committing [partFile] and monotonically advancing `downloadedPages` while preserving any
+     * concurrent `lastReadPage` / `readCompleted` updates from the reader.
+     */
+    fun commitPageAndUpdateProgressIfDownloading(
+        scopeHash: String,
+        bookId: String,
+        pageNumber: Int,
+        extension: String,
+        partFile: File,
+        mediaType: String,
+        width: Int,
+        height: Int,
+        writtenBytes: Long,
+        nowMs: Long = wallClockMs(),
+    ): Pair<OfflinePageRecord, OfflineBookManifest>? = synchronized(ioLock) {
+        val mFile = manifestFile(scopeHash, bookId)
+        val latest = readManifestLocked(mFile)
+        if (latest == null || latest.status != OfflineDownloadStatus.DOWNLOADING) {
+            runCatching { partFile.delete() }
+            return@synchronized null
+        }
+        val pDir = pagesDir(scopeHash, bookId)
+        ensureDirLocked(pDir)
+        val fileName = OfflineBatchPlanner.formatPageFileName(pageNumber, extension)
+        val target = OfflinePathSafety.requireContainedChild(pDir, File(pDir, fileName))
+        moveAtomicallyLocked(partFile, target)
+        val record = OfflinePageRecord(
+            number = pageNumber,
+            fileName = target.name,
+            mediaType = mediaType,
+            width = width,
+            height = height,
+            sizeBytes = writtenBytes,
+        )
+        val nextDone = (latest.downloadedPages + 1).let { count ->
+            if (latest.totalPages > 0) count.coerceAtMost(latest.totalPages) else count
+        }
+        val updated = latest.copy(
+            downloadedPages = maxOf(latest.downloadedPages, nextDone),
+            bytesOnDisk = (latest.bytesOnDisk + writtenBytes).coerceAtLeast(0L),
+            updatedAtMs = nowMs.coerceAtLeast(latest.updatedAtMs),
+        )
+        writeAtomicUtf8Locked(mFile, updated.toJson().toString())
+        record to updated
+    }
+
     fun createEpubPartFile(scopeHash: String, bookId: String): File = synchronized(ioLock) {
+        val dir = bookDir(scopeHash, bookId)
+        ensureDirLocked(dir)
+        File(dir, "$EPUB_FILE_NAME.part")
+    }
+
+    fun createEpubPartFileIfDownloading(scopeHash: String, bookId: String): File? = synchronized(ioLock) {
+        val existing = readManifestLocked(manifestFile(scopeHash, bookId)) ?: return@synchronized null
+        if (existing.status != OfflineDownloadStatus.DOWNLOADING) return@synchronized null
         val dir = bookDir(scopeHash, bookId)
         ensureDirLocked(dir)
         File(dir, "$EPUB_FILE_NAME.part")
@@ -171,6 +325,39 @@ class OfflineComicStore(
         val target = File(dir, EPUB_FILE_NAME)
         moveAtomicallyLocked(partFile, target)
         target
+    }
+
+    fun commitEpubAndCompleteIfDownloading(
+        scopeHash: String,
+        bookId: String,
+        partFile: File,
+        epubFileName: String,
+        nowMs: Long = wallClockMs(),
+    ): OfflineBookManifest? = synchronized(ioLock) {
+        val mFile = manifestFile(scopeHash, bookId)
+        val latest = readManifestLocked(mFile)
+        if (latest == null || latest.status != OfflineDownloadStatus.DOWNLOADING) {
+            runCatching { partFile.delete() }
+            return@synchronized null
+        }
+        val dir = bookDir(scopeHash, bookId)
+        ensureDirLocked(dir)
+        val target = File(dir, EPUB_FILE_NAME)
+        moveAtomicallyLocked(partFile, target)
+        val finalBytes = computeDirectoryBytes(dir)
+        val updated = latest.copy(
+            mediaKind = OfflineMediaKind.EPUB_REFLOW,
+            totalPages = 1,
+            downloadedPages = 1,
+            bytesOnDisk = finalBytes,
+            status = OfflineDownloadStatus.COMPLETED,
+            pauseReason = OfflinePauseReason.NONE,
+            errorMessage = "",
+            epubFileName = epubFileName.ifBlank { "${bookId}.epub" },
+            updatedAtMs = nowMs.coerceAtLeast(latest.updatedAtMs),
+        )
+        writeAtomicUtf8Locked(mFile, updated.toJson().toString())
+        updated
     }
 
     /**
@@ -308,60 +495,11 @@ class OfflineComicStore(
     }
 
     fun listSeriesSummaries(scopeHash: String, completedOnly: Boolean = false): List<OfflineSeriesSummary> {
-        val manifests = listManifests(scopeHash).let { all ->
-            if (completedOnly) all.filter { it.status == OfflineDownloadStatus.COMPLETED } else all
+        val manifests = listManifests(scopeHash)
+        return OfflineSeriesSummary.fromManifests(manifests, completedOnly) { item ->
+            val candidate = coverFile(scopeHash, item.bookId, item.coverFile)
+            candidate.takeIf { it.isFile && it.length() > 0L }
         }
-        if (manifests.isEmpty()) return emptyList()
-        val grouped = LinkedHashMap<String, MutableList<OfflineBookManifest>>()
-        for (m in manifests) {
-            val bucket = grouped[m.seriesId]
-            if (bucket != null) {
-                bucket.add(m)
-            } else {
-                grouped[m.seriesId] = mutableListOf(m)
-            }
-        }
-        val out = ArrayList<OfflineSeriesSummary>(grouped.size)
-        for ((seriesId, list) in grouped) {
-            list.sortWith(
-                compareBy<OfflineBookManifest> { it.bookNumberSort }
-                    .thenBy { it.bookTitle.lowercase(java.util.Locale.ROOT) }
-                    .thenBy { it.bookId },
-            )
-            val title = list.firstOrNull { it.seriesTitle.isNotBlank() }?.seriesTitle ?: seriesId
-            var completed = 0
-            var read = 0
-            var bytes = 0L
-            var latestTs = 0L
-            var cover: File? = null
-            for (item in list) {
-                if (item.status == OfflineDownloadStatus.COMPLETED) completed++
-                if (item.readCompleted) read++
-                bytes += item.bytesOnDisk
-                if (item.updatedAtMs > latestTs) latestTs = item.updatedAtMs
-                if (cover == null) {
-                    val candidate = coverFile(scopeHash, item.bookId, item.coverFile)
-                    if (candidate.isFile && candidate.length() > 0L) {
-                        cover = candidate
-                    }
-                }
-            }
-            out.add(
-                OfflineSeriesSummary(
-                    seriesId = seriesId,
-                    seriesTitle = title,
-                    books = list,
-                    completedCount = completed,
-                    totalCount = list.size,
-                    readCount = read,
-                    totalBytes = bytes,
-                    coverFile = cover,
-                    latestUpdatedAtMs = latestTs,
-                ),
-            )
-        }
-        out.sortByDescending { it.latestUpdatedAtMs }
-        return out
     }
 
     fun updateReadingProgress(
@@ -431,6 +569,21 @@ class OfflineComicStore(
         return OfflineCleanupResult(deleted, freed)
     }
 
+    /** Deletes all non-completed (queued/downloading/paused/failed) books within [scopeHash]. */
+    fun deleteIncompleteBooks(scopeHash: String): OfflineCleanupResult {
+        if (!OfflinePathSafety.isValidScopeHash(scopeHash)) return OfflineCleanupResult(0, 0L)
+        val manifests = listManifests(scopeHash)
+        var deleted = 0
+        var freed = 0L
+        for (item in manifests) {
+            if (item.status != OfflineDownloadStatus.COMPLETED) {
+                freed += deleteBook(scopeHash, item.bookId)
+                deleted++
+            }
+        }
+        return OfflineCleanupResult(deleted, freed)
+    }
+
     /** Explicitly clears all offline downloads for [scopeHash] (opt-in on sign-out or settings). */
     fun clearScope(scopeHash: String): OfflineCleanupResult {
         if (!OfflinePathSafety.isValidScopeHash(scopeHash)) return OfflineCleanupResult(0, 0L)
@@ -466,25 +619,8 @@ class OfflineComicStore(
         return runCatching { freeSpaceProvider(dir) }.getOrDefault(Long.MAX_VALUE)
     }
 
-    fun getStorageStats(scopeHash: String): OfflineStorageStats {
-        val manifests = listManifests(scopeHash)
-        val seriesIds = HashSet<String>()
-        var completed = 0
-        var totalBytes = 0L
-        for (m in manifests) {
-            seriesIds.add(m.seriesId)
-            if (m.status == OfflineDownloadStatus.COMPLETED) completed++
-            totalBytes += m.bytesOnDisk
-        }
-        return OfflineStorageStats(
-            scopeHash = scopeHash,
-            bookCount = manifests.size,
-            completedBookCount = completed,
-            seriesCount = seriesIds.size,
-            totalBytes = totalBytes,
-            availableDiskBytes = availableFreeStorageBytes(),
-        )
-    }
+    fun getStorageStats(scopeHash: String): OfflineStorageStats =
+        OfflineStorageStats.fromManifests(scopeHash, listManifests(scopeHash), availableFreeStorageBytes())
 
     private fun readManifestLocked(file: File): OfflineBookManifest? {
         if (!file.isFile || file.length() <= 0L) return null
@@ -591,9 +727,28 @@ class OfflineComicStore(
         const val PAGES_DIR_NAME = "pages"
         const val EPUB_FILE_NAME = "book.epub"
 
+        private val rootLocksGuard = Any()
+        private val rootLocks = HashMap<String, Any>()
+
+        internal fun lockForRoot(dir: File): Any {
+            val key = runCatching { dir.canonicalFile.path }.getOrElse { dir.absolutePath }
+            return synchronized(rootLocksGuard) {
+                var existing = rootLocks[key]
+                if (existing == null) {
+                    existing = Any()
+                    rootLocks[key] = existing
+                }
+                existing
+            }
+        }
+
         private fun queryAvailableBytes(dir: File): Long {
             val target = if (dir.exists()) dir else (dir.parentFile ?: dir)
-            return StatFs(target.path).availableBytes
+            val stat = StatFs(target.path)
+            if (stat.totalBytes > 0L) {
+                return stat.availableBytes
+            }
+            return target.usableSpace.takeIf { it > 0L } ?: Long.MAX_VALUE
         }
     }
 }

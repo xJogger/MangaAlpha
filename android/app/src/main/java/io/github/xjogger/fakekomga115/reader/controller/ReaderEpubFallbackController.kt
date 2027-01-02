@@ -10,6 +10,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import io.github.xjogger.fakekomga115.i18n.AppStrings
 import io.github.xjogger.fakekomga115.reader.data.EpubUnsupportedInfo
 import io.github.xjogger.fakekomga115.reader.data.ReaderApi
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
@@ -27,10 +28,14 @@ internal interface ReaderEpubFallbackHost {
     val activity: Activity
     val readerScope: CoroutineScope
     val api: ReaderApi
+    val isOfflineMode: Boolean
     val isClosing: Boolean
     val openingBookId: String?
     var status: ReaderStatus?
     fun prepareForEpubUnsupported(targetBook: ReaderBook)
+    fun hasOfflineEpub(bookId: String): Boolean
+    suspend fun prepareOfflineEpub(bookId: String): DownloadedEpub?
+    suspend fun findNextSibling(targetBook: ReaderBook): ReaderBook?
     fun onApplyAppearance()
     fun onNextBookResolved(nextVolume: ReaderBook?)
     fun openBook(bookId: String, requestedPage: Int)
@@ -67,6 +72,7 @@ internal class ReaderEpubFallbackController(
 
         val downloadPath = info.fileDownloadPath ?: targetBook.fileDownloadPath
         val displayTitle = targetBook.title.ifBlank { targetBook.fileName }
+        val hasLocalEpub = host.hasOfflineEpub(targetBook.id)
         epubErrorContext = EpubErrorContext(targetBook, info, downloadPath)
         epubNextBook = null
         host.status = ReaderStatus(
@@ -76,14 +82,14 @@ internal class ReaderEpubFallbackController(
             epubUnsupported = EpubUnsupportedUiState(
                 code = info.code,
                 bookTitle = displayTitle,
-                canDownload = downloadPath != null,
+                canDownload = hasLocalEpub || (!host.isOfflineMode && downloadPath != null),
             ),
         )
         host.onApplyAppearance()
 
         nextVolumeJob = host.readerScope.launch {
             val nextVolume = try {
-                host.api.sibling(targetBook, next = true)
+                host.findNextSibling(targetBook)
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
@@ -117,8 +123,8 @@ internal class ReaderEpubFallbackController(
 
     fun downloadOrOpenUnsupportedEpub() {
         val ctx = epubErrorContext ?: return
-        val downloadPath = ctx.downloadPath ?: return
-        if (host.isClosing || downloadingEpub?.isActive == true || !host.api.session.current()) return
+        if (host.isClosing || downloadingEpub?.isActive == true) return
+        if (!host.isOfflineMode && !host.api.session.current()) return
         val cached = ctx.cachedDownload
         if (cached != null && cached.file.isFile && cached.file.length() > 0) {
             downloadingEpub = host.readerScope.launch {
@@ -126,11 +132,24 @@ internal class ReaderEpubFallbackController(
             }
             return
         }
-        updateEpubUnsupportedUi(ctx.book.id) {
-            it.copy(downloading = true, downloadProgress = "正在下载 EPUB…")
-        }
         downloadingEpub = host.readerScope.launch {
             try {
+                // Fast zero-network path when an offline EPUB copy already exists in the sandbox.
+                val localStaged = runCatching { host.prepareOfflineEpub(ctx.book.id) }.getOrNull()
+                if (localStaged != null) {
+                    if (host.isClosing || epubErrorContext?.book?.id != ctx.book.id) return@launch
+                    epubErrorContext = ctx.copy(cachedDownload = localStaged)
+                    openOrSaveDownloadedEpub(ctx.book.id, localStaged)
+                    return@launch
+                }
+                if (host.isOfflineMode) {
+                    host.toast(AppStrings.tr("未找到离线 EPUB 文件"))
+                    return@launch
+                }
+                val downloadPath = ctx.downloadPath ?: return@launch
+                updateEpubUnsupportedUi(ctx.book.id) {
+                    it.copy(downloading = true, downloadProgress = "正在下载 EPUB…")
+                }
                 val fallbackName = ctx.book.fileName.ifBlank { ctx.book.title.ifBlank { ctx.book.id } }
                 val downloaded = EpubExportHelper.downloadToShareCache(
                     host.activity,
@@ -188,7 +207,7 @@ internal class ReaderEpubFallbackController(
     }
 
     private suspend fun openOrSaveDownloadedEpub(bookId: String, downloaded: DownloadedEpub) {
-        if (host.isClosing || !host.api.session.current() || epubErrorContext?.book?.id != bookId) return
+        if (host.isClosing || (!host.isOfflineMode && !host.api.session.current()) || epubErrorContext?.book?.id != bookId) return
         if (EpubExportHelper.launchExternalViewer(host.activity, downloaded)) return
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
             ContextCompat.checkSelfPermission(host.activity, Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
@@ -206,7 +225,7 @@ internal class ReaderEpubFallbackController(
     }
 
     private suspend fun saveDownloadedEpubToDownloads(bookId: String, downloaded: DownloadedEpub) {
-        if (host.isClosing || !host.api.session.current() || epubErrorContext?.book?.id != bookId) return
+        if (host.isClosing || (!host.isOfflineMode && !host.api.session.current()) || epubErrorContext?.book?.id != bookId) return
         try {
             EpubExportHelper.saveToDownloads(host.activity, downloaded)
             host.toast("未检测到电子书阅读器，已保存到「下载/MangaAlpha」")

@@ -485,6 +485,13 @@ internal class EinkBookshelfApi(
         val progressObj = obj.optJSONObject("readProgress")
         val title = metadata?.optStringSafe("title").orEmpty().ifBlank { name.ifBlank { id } }
         val number = metadata?.optStringSafe("number").orEmpty()
+        val rawNumberSort = metadata?.opt("numberSort")
+        val numberSort = when (rawNumberSort) {
+            is Number -> rawNumberSort.toDouble().takeIf { it.isFinite() }
+            is String -> rawNumberSort.trim().toDoubleOrNull()?.takeIf { it.isFinite() }
+            else -> null
+        }
+        val parentBookId = obj.optStringSafe("parentBookId")
         val progress = if (progressObj != null) {
             EinkReadProgress(
                 page = progressObj.optInt("page", 1).coerceAtLeast(1),
@@ -510,6 +517,8 @@ internal class EinkBookshelfApi(
             epubLayout = obj.optStringSafe("epubLayout"),
             fileDownloadUrl = downloadUrl,
             readProgress = progress,
+            numberSort = numberSort,
+            parentBookId = parentBookId,
         )
     }
 

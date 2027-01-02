@@ -1,10 +1,18 @@
 package io.github.xjogger.fakekomga115.offline
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
+import android.os.Looper
+import io.github.xjogger.fakekomga115.NativeReaderActivity
+import io.github.xjogger.fakekomga115.reader.controller.ReaderBookLoader
+import io.github.xjogger.fakekomga115.reader.controller.ReaderSettingsAndFilterController
+import io.github.xjogger.fakekomga115.reader.data.EpubUnsupportedCode
 import io.github.xjogger.fakekomga115.reader.data.OfflineReaderAdapter
+import io.github.xjogger.fakekomga115.reader.data.ProgressInstant
 import io.github.xjogger.fakekomga115.reader.data.ReaderApi
 import io.github.xjogger.fakekomga115.reader.data.ReaderBook
+import io.github.xjogger.fakekomga115.reader.data.ReaderHttpError
 import io.github.xjogger.fakekomga115.reader.data.ReaderPageStore
 import io.github.xjogger.fakekomga115.reader.data.ReaderProgress
 import io.github.xjogger.fakekomga115.reader.data.ReaderProgressReplayer
@@ -30,8 +38,10 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -145,6 +155,228 @@ class OfflineReaderAndProgressSyncTest {
         assertTrue(staged.first.isFile)
         assertEquals(content.size.toLong(), staged.first.length())
         assertTrue(staged.first.canonicalPath.startsWith(File(app.cacheDir, "shared_books").canonicalPath))
+
+        // Path-traversal epubFileName is sanitized cleanly and shared-epubs cache is pruned to <= 4 files.
+        store.writeManifest(
+            store.readManifest(scope.scopeHash, "epub-1")!!.copy(epubFileName = "../../../etc/passwd"),
+        )
+        repeat(6) {
+            val s = ds.prepareOfflineEpubForExternalViewer(app, "epub-1")
+            assertNotNull(s)
+            assertFalse("Sanitized filename must not contain path separators", s!!.second.contains("/") || s.second.contains(".."))
+            assertTrue(s.second.endsWith(".epub"))
+        }
+        val stagedFiles = File(app.cacheDir, "shared_books/shared-epubs").listFiles()?.filter { it.isFile }.orEmpty()
+        assertTrue("Expected shared-epubs to be pruned to <= 4 files, got ${stagedFiles.size}", stagedFiles.size <= 4)
+    }
+
+    @Test
+    fun offlineModeSkipsAutoProgressNetworkFlushMirrorsAlignToRemoteAndExemptsCookieChange() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val prefs = app.getSharedPreferences("test_offline_zero_net_${System.nanoTime()}", Context.MODE_PRIVATE)
+        val queueStore = SharedPreferencesProgressQueueStore(prefs)
+        val comicStore = OfflineComicStore(File(tempFolder.root, "offline-zero-net"))
+        val origin = ServerOrigin.parse("https://zero-net.example.com")
+        val scope = OfflineScopeKey.from(origin, "u-zero")
+        val pngBytes = encodeTinyPng(32, 48)
+        seedCompletedComic(comicStore, scope, "s-1", "b-zero", "Vol 1", 1.0, listOf(pngBytes))
+
+        val httpCalls = AtomicInteger(0)
+        val countingClient = OkHttpClient.Builder().addInterceptor {
+            httpCalls.incrementAndGet()
+            throw IOException("Network must not be called in offlineMode")
+        }.build()
+        PlatformCookieStore.setCookie(origin.url, "fk115_session=initial-cookie")
+        val session = ReaderPreferences.Session(origin, false)
+        val api = ReaderApi(session, foregroundClient = countingClient).apply { seedUserId("u-zero") }
+
+        val progress = ReaderProgress(
+            api = api,
+            incognito = false,
+            queueStore = queueStore,
+            onLocalRecorded = { bookId, page, completed ->
+                comicStore.updateReadingProgress(scope.scopeHash, bookId, page, completed)
+            },
+            offlineMode = true,
+        )
+        val book = ReaderBook("b-zero", "s-1", "Vol 1", "1", 1)
+        progress.viewed(book, page = 1, total = 1, pageFinished = true)
+        assertNull(progress.flush())
+        assertNull(progress.replayPersisted(force = true))
+        assertEquals("offlineMode ReaderProgress must issue 0 HTTP calls", 0, httpCalls.get())
+        assertTrue(comicStore.readManifest(scope.scopeHash, "b-zero")?.readCompleted == true)
+
+        // alignToRemote also mirrors remote completion into OfflineComicStore via onLocalRecorded.
+        comicStore.updateReadingProgress(scope.scopeHash, "b-zero", page = 1, completed = false)
+        progress.alignToRemote(
+            book = book,
+            remotePage = 1,
+            total = 1,
+            remoteCompleted = true,
+            remoteUpdatedAt = ProgressInstant(1_767_100_000_000L),
+            rawUpdatedAt = "2027-01-02T11:00:00Z",
+        )
+        assertTrue(comicStore.readManifest(scope.scopeHash, "b-zero")?.readCompleted == true)
+
+        // Changing cookies while reading in offlineMode must NOT throw 409 USER_CONTEXT_MISMATCH.
+        PlatformCookieStore.setCookie(origin.url, "fk115_session=rotated-cookie")
+        assertFalse(session.current())
+        val ds = OfflinePageDataSource(comicStore, scope)
+        val pageStore = ReaderPageStore(
+            cacheDir = File(tempFolder.root, "offline-cookie-cache").apply { mkdirs() },
+            api = api,
+            offlinePageProvider = ds::resolvePageFile,
+            offlineMode = true,
+        )
+        try {
+            val loaded = OfflineReaderAdapter.loadBook(ds, "b-zero")!!
+            val page1 = loaded.pagesResponse.pages.first()
+            assertTrue(pageStore.hasCached(loaded.book, page1))
+            pageStore.openWithOffload(loaded.book, page1, offloadRequest = null).use { opened ->
+                assertEquals(pngBytes.size, opened.stream.readBytes().size)
+            }
+            pageStore.openCachedOnly(loaded.book, page1)!!.use { cached ->
+                assertEquals(pngBytes.size, cached.readBytes().size)
+            }
+        } finally {
+            pageStore.close()
+        }
+    }
+
+    @Test
+    fun offlineReflowEpubInReaderBookLoaderTriggersZeroNetworkReflowFallbackAndLocalOriginOpens(): Unit = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val store = OfflineComicStore(File(tempFolder.root, "offline-epub-loader"))
+        val origin = ServerOrigin.parse("http://127.0.0.1:45678")
+        val scope = OfflineScopeKey.from(origin, "u-local-epub", isLocal = true)
+        assertEquals("local", scope.serverOrigin)
+
+        val part = store.createEpubPartFile(scope.scopeHash, "epub-local-1").apply {
+            writeBytes("PK\u0003\u0004local-reflow".toByteArray())
+        }
+        store.commitEpubPartFile(scope.scopeHash, "epub-local-1", part)
+        store.writeManifest(
+            OfflineBookManifest(
+                scopeHash = scope.scopeHash,
+                serverOrigin = "local",
+                userId = "u-local-epub",
+                bookId = "epub-local-1",
+                seriesId = "s-local",
+                seriesTitle = "Local Novel",
+                bookTitle = "Vol 1",
+                mediaKind = OfflineMediaKind.EPUB_REFLOW,
+                status = OfflineDownloadStatus.COMPLETED,
+                totalPages = 1,
+                downloadedPages = 1,
+                epubFileName = "LocalNovel.epub",
+                updatedAtMs = 1000L,
+            ),
+        )
+
+        val networkHits = AtomicInteger(0)
+        val failClient = OkHttpClient.Builder().addInterceptor {
+            networkHits.incrementAndGet()
+            throw IOException("Zero network allowed in offlineMode")
+        }.build()
+        val session = ReaderPreferences.Session(origin, true)
+        val api = ReaderApi(session, foregroundClient = failClient).apply { seedUserId("u-local-epub") }
+        val pageStore = ReaderPageStore(
+            cacheDir = File(tempFolder.root, "epub-loader-cache").apply { mkdirs() },
+            api = api,
+            offlineMode = true,
+        )
+        Robolectric.buildActivity(android.app.Activity::class.java).use { hostController ->
+            val hostActivity = hostController.setup().get()
+            try {
+                val loader = ReaderBookLoader(
+                    context = app,
+                    api = api,
+                    offlineMode = true,
+                    settingsController = ReaderSettingsAndFilterController(
+                        object : io.github.xjogger.fakekomga115.reader.controller.ReaderSettingsHost {
+                            override val activity: android.app.Activity get() = hostActivity
+                            override val readerScope get() = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined)
+                            override val api: ReaderApi get() = api
+                            override val seriesId: String get() = "s-local"
+                            override val isEinkMode: Boolean get() = false
+                            override val isClosing: Boolean get() = false
+                            override val isDestroyed: Boolean get() = false
+                            override val isResumed: Boolean get() = true
+                            override val isReady: Boolean get() = false
+                            override val isStatusVisible: Boolean get() = false
+                            override val book: ReaderBook? get() = null
+                            override val page: Int get() = 1
+                            override val selectedPage: Int? get() = null
+                            override val hasPrefetchJob: Boolean get() = false
+                            override val effectiveMode: ReadingMode get() = ReadingMode.RIGHT_TO_LEFT
+                            override val readingDirection = io.github.xjogger.fakekomga115.reader.model.SeriesReadingDirection()
+                            override val bookReadingDirectionHint: ReadingMode? get() = null
+                            override fun onSeriesTitleLoaded(title: String) {}
+                            override fun onReadingDirectionLoaded(direction: io.github.xjogger.fakekomga115.reader.model.SeriesReadingDirection) {}
+                            override fun onBackgroundSettingChanged() {}
+                            override fun onShowGuideChanged(visible: Boolean) {}
+                            override fun onFlashSettingChanged() {}
+                            override fun onCancelInspecting() {}
+                            override fun onConfigRefreshedForMagnifier(updated: io.github.xjogger.fakekomga115.reader.model.ReaderConfigSnapshot) {}
+                            override fun onApplyBrightness() {}
+                            override fun onApplyAppearance() {}
+                            override fun onRenderViewer() {}
+                            override fun onSyncFreeLoupeHost() {}
+                            override fun onInspectWebtoon() {}
+                            override fun onPrefetchNext() {}
+                            override fun toast(message: String) {}
+                        },
+                    ),
+                    offlineStore = store,
+                    progressProvider = { null },
+                )
+                var fetched: ReaderBook? = null
+                val caught = runCatching {
+                    loader.loadBook(
+                        bookId = "epub-local-1",
+                        seriesId = "s-local",
+                        store = pageStore,
+                        sessionLowBandwidth = false,
+                        lowBandwidthState = null,
+                        onLowBandwidthState = {},
+                        onFetchedBook = { fetched = it },
+                        onStatusPoll = { _, _ -> },
+                    )
+                }.exceptionOrNull()
+                assertTrue("Expected ReaderHttpError(422, EPUB_REFLOW_UNSUPPORTED), got $caught", caught is ReaderHttpError)
+                val httpErr = caught as ReaderHttpError
+                assertEquals(422, httpErr.status)
+                assertEquals(EpubUnsupportedCode.REFLOW, httpErr.epubUnsupported?.code)
+                assertEquals("epub-local-1", fetched?.id)
+                assertEquals("reflow", fetched?.epubLayout)
+                assertEquals("Zero network hits allowed when opening offline EPUB", 0, networkHits.get())
+                assertTrue(loader.hasOfflineEpub("epub-local-1"))
+                val staged = loader.prepareOfflineEpub("epub-local-1")
+                assertNotNull(staged)
+                assertEquals("LocalNovel.epub", staged!!.displayName)
+            } finally {
+                pageStore.close()
+            }
+        }
+        shadowOf(Looper.getMainLooper()).idle()
+
+        // NativeReaderActivity launched in offlineMode with raw origin="local" and no cookies must NOT immediately finish().
+        val intent = Intent(app, NativeReaderActivity::class.java)
+            .putExtra("origin", "local")
+            .putExtra("local", false)
+            .putExtra("sessionKey", "stale-or-empty")
+            .putExtra("offlineUserId", "u-local-epub")
+            .putExtra("offlineMode", true)
+            .putExtra("seriesId", "s-local")
+            .putExtra("bookId", "epub-local-1")
+            .putExtra("page", 1)
+            .putExtra("einkMode", true)
+        Robolectric.buildActivity(NativeReaderActivity::class.java, intent).use { controller ->
+            val activity = controller.setup().get()
+            assertFalse("NativeReaderActivity must accept origin=\"local\" in offlineMode without finishing", activity.isFinishing)
+        }
+        shadowOf(Looper.getMainLooper()).idle()
+        Unit
     }
 
     @Test

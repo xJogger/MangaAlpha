@@ -1,4 +1,4 @@
-// INVARIANT(§6.12)
+// INVARIANT(§6.17)
 
 package io.github.xjogger.fakekomga115.offline
 
@@ -175,6 +175,7 @@ enum class OfflinePauseReason {
     NONE,
     USER,
     WIFI_ONLY,
+    NETWORK_LOST,
     LOW_STORAGE,
     FGS_TIMEOUT;
 
@@ -206,6 +207,14 @@ data class OfflineDownloadRequest(
     val epubDownloadPath: String = "",
     val lastReadPage: Int = 0,
     val readCompleted: Boolean = false,
+    val parentBookId: String = "",
+)
+
+/** Lightweight read-state snapshot pushed from online bookshelf queries into local manifests. */
+data class OfflineRemoteBookReadState(
+    val bookId: String,
+    val lastReadPage: Int,
+    val readCompleted: Boolean,
 )
 
 /** Per-book persistent manifest stored atomically at `<scopeHash>/<bookId>/manifest.json`. */
@@ -235,6 +244,7 @@ data class OfflineBookManifest(
     val updatedAtMs: Long = 0L,
     val epubFileName: String = "",
     val epubDownloadPath: String = "",
+    val parentBookId: String = "",
 ) {
     val resumePage: Int
         get() = if (readCompleted) 1 else lastReadPage.coerceAtLeast(1)
@@ -265,6 +275,7 @@ data class OfflineBookManifest(
         .put("updatedAtMs", updatedAtMs.coerceAtLeast(0L))
         .put("epubFileName", epubFileName)
         .put("epubDownloadPath", epubDownloadPath)
+        .put("parentBookId", parentBookId)
 
     companion object {
         const val CURRENT_SCHEMA_VERSION = 1
@@ -304,6 +315,7 @@ data class OfflineBookManifest(
                 updatedAtMs = obj.optLong("updatedAtMs", 0L).coerceAtLeast(0L),
                 epubFileName = obj.optString("epubFileName").trim(),
                 epubDownloadPath = obj.optString("epubDownloadPath").trim(),
+                parentBookId = obj.optString("parentBookId").trim(),
             )
         }
     }
@@ -391,7 +403,70 @@ data class OfflineSeriesSummary(
     val totalBytes: Long,
     val coverFile: File?,
     val latestUpdatedAtMs: Long,
-)
+) {
+    companion object {
+        /** Pure in-memory series grouping without disk I/O (safe on Compose main thread). */
+        fun fromManifests(
+            manifests: List<OfflineBookManifest>,
+            completedOnly: Boolean = false,
+            coverResolver: (OfflineBookManifest) -> File? = { null },
+        ): List<OfflineSeriesSummary> {
+            val filtered = if (completedOnly) {
+                manifests.filter { it.status == OfflineDownloadStatus.COMPLETED }
+            } else {
+                manifests
+            }
+            if (filtered.isEmpty()) return emptyList()
+            val grouped = LinkedHashMap<String, MutableList<OfflineBookManifest>>()
+            for (m in filtered) {
+                val bucket = grouped[m.seriesId]
+                if (bucket != null) {
+                    bucket.add(m)
+                } else {
+                    grouped[m.seriesId] = mutableListOf(m)
+                }
+            }
+            val out = ArrayList<OfflineSeriesSummary>(grouped.size)
+            for ((seriesId, list) in grouped) {
+                list.sortWith(
+                    compareBy<OfflineBookManifest> { it.bookNumberSort }
+                        .thenBy { it.bookTitle.lowercase(Locale.ROOT) }
+                        .thenBy { it.bookId },
+                )
+                val title = list.firstOrNull { it.seriesTitle.isNotBlank() }?.seriesTitle ?: seriesId
+                var completed = 0
+                var read = 0
+                var bytes = 0L
+                var latestTs = 0L
+                var cover: File? = null
+                for (item in list) {
+                    if (item.status == OfflineDownloadStatus.COMPLETED) completed++
+                    if (item.readCompleted) read++
+                    bytes += item.bytesOnDisk
+                    if (item.updatedAtMs > latestTs) latestTs = item.updatedAtMs
+                    if (cover == null) {
+                        cover = coverResolver(item)
+                    }
+                }
+                out.add(
+                    OfflineSeriesSummary(
+                        seriesId = seriesId,
+                        seriesTitle = title,
+                        books = list,
+                        completedCount = completed,
+                        totalCount = list.size,
+                        readCount = read,
+                        totalBytes = bytes,
+                        coverFile = cover,
+                        latestUpdatedAtMs = latestTs,
+                    ),
+                )
+            }
+            out.sortByDescending { it.latestUpdatedAtMs }
+            return out
+        }
+    }
+}
 
 data class OfflineStorageStats(
     val scopeHash: String,
@@ -400,7 +475,33 @@ data class OfflineStorageStats(
     val seriesCount: Int,
     val totalBytes: Long,
     val availableDiskBytes: Long,
-)
+) {
+    companion object {
+        /** Pure in-memory storage summary derived from cached queue manifests + async StatFs bytes. */
+        fun fromManifests(
+            scopeHash: String,
+            manifests: List<OfflineBookManifest>,
+            availableDiskBytes: Long,
+        ): OfflineStorageStats {
+            val seriesIds = HashSet<String>()
+            var completed = 0
+            var totalBytes = 0L
+            for (m in manifests) {
+                seriesIds.add(m.seriesId)
+                if (m.status == OfflineDownloadStatus.COMPLETED) completed++
+                totalBytes += m.bytesOnDisk
+            }
+            return OfflineStorageStats(
+                scopeHash = scopeHash,
+                bookCount = manifests.size,
+                completedBookCount = completed,
+                seriesCount = seriesIds.size,
+                totalBytes = totalBytes,
+                availableDiskBytes = availableDiskBytes,
+            )
+        }
+    }
+}
 
 data class OfflineCleanupResult(
     val deletedBooks: Int,

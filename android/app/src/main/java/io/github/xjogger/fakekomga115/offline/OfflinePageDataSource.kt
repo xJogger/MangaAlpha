@@ -1,8 +1,9 @@
-// INVARIANT(§6.12)
+// INVARIANT(§6.17)
 
 package io.github.xjogger.fakekomga115.offline
 
 import android.content.Context
+import io.github.xjogger.fakekomga115.shell.DownloadFileNameResolver
 import java.io.File
 import java.io.IOException
 import java.util.UUID
@@ -109,22 +110,31 @@ class OfflinePageDataSource(
      */
     fun prepareOfflineEpubForExternalViewer(context: Context, bookId: String): Pair<File, String>? {
         val (manifest, sourceFile) = resolveOfflineEpub(bookId) ?: return null
-        val rawName = manifest.epubFileName.ifBlank {
-            val base = manifest.bookTitle.ifBlank { manifest.bookId }.replace(Regex("[\\\\/:*?\"<>|]"), "_")
-            if (base.endsWith(".epub", ignoreCase = true)) base else "$base.epub"
+        val fallbackName = manifest.epubFileName.ifBlank {
+            manifest.bookTitle.ifBlank { manifest.bookId }
         }
-        val dir = File(context.cacheDir, "shared_books/shared-epubs")
-        if (!dir.exists() && !dir.mkdirs() && !dir.isDirectory) {
-            throw IOException("Failed to prepare shared EPUB directory")
-        }
-        val staged = File(dir, "${UUID.randomUUID()}-$rawName")
-        sourceFile.inputStream().use { input ->
-            staged.outputStream().buffered().use { output ->
-                input.copyTo(output)
-                output.flush()
+        val safeName = DownloadFileNameResolver.resolveEpubFileName(null, fallbackName)
+        val dir = synchronized(sharedEpubLock) {
+            pruneSharedEpubs(context.cacheDir, maxFiles = MAX_SHARED_EPUBS - 1)
+            File(context.cacheDir, SHARED_EPUBS_SUBDIR).also { target ->
+                if (!target.exists() && !target.mkdirs() && !target.isDirectory) {
+                    throw IOException("Failed to prepare shared EPUB directory")
+                }
             }
         }
-        return staged to rawName
+        val staged = OfflinePathSafety.requireContainedChild(dir, File(dir, "${UUID.randomUUID()}-$safeName"))
+        try {
+            sourceFile.inputStream().use { input ->
+                staged.outputStream().buffered().use { output ->
+                    input.copyTo(output)
+                    output.flush()
+                }
+            }
+        } catch (t: Throwable) {
+            runCatching { staged.delete() }
+            throw t
+        }
+        return staged to safeName
     }
 
     fun invalidateCache(bookId: String) {
@@ -135,5 +145,30 @@ class OfflinePageDataSource(
 
     companion object {
         private const val MAX_CACHED_BUNDLES = 8
+        private const val SHARED_EPUBS_SUBDIR = "shared_books/shared-epubs"
+        private const val MAX_SHARED_EPUBS = 4
+        private const val MAX_SHARED_EPUB_AGE_MS = 6L * 60L * 60L * 1000L
+        private val sharedEpubLock = Any()
+
+        internal fun pruneSharedEpubs(cacheDir: File, maxFiles: Int = MAX_SHARED_EPUBS) {
+            val dir = File(cacheDir, SHARED_EPUBS_SUBDIR)
+            val listed = dir.listFiles() ?: return
+            val cutoff = System.currentTimeMillis() - MAX_SHARED_EPUB_AGE_MS
+            val remaining = ArrayList<File>(listed.size)
+            for (file in listed) {
+                if (!file.isFile) continue
+                if (file.lastModified() < cutoff) {
+                    if (!file.delete()) remaining.add(file)
+                } else {
+                    remaining.add(file)
+                }
+            }
+            remaining.sortBy { it.lastModified() }
+            var count = remaining.size
+            for (file in remaining) {
+                if (count <= maxFiles) break
+                if (file.delete()) count--
+            }
+        }
     }
 }

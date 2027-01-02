@@ -1,4 +1,4 @@
-// INVARIANT(§6.12)
+// INVARIANT(§6.17)
 
 package io.github.xjogger.fakekomga115.eink
 
@@ -12,7 +12,9 @@ import io.github.xjogger.fakekomga115.offline.OfflineMediaKind
  */
 internal object EinkOfflineAndEpubHelpers {
     fun toOfflineRequest(book: EinkBookItem, fallbackSeriesTitle: String, fallbackIndex: Int): OfflineDownloadRequest {
-        val parsedSort = book.number.trim().toDoubleOrNull() ?: (fallbackIndex + 1).toDouble()
+        val parsedSort = book.numberSort?.takeIf { it.isFinite() }
+            ?: book.number.trim().toDoubleOrNull()
+            ?: (fallbackIndex + 1).toDouble()
         return OfflineDownloadRequest(
             bookId = book.id,
             seriesId = book.seriesId,
@@ -25,6 +27,7 @@ internal object EinkOfflineAndEpubHelpers {
             epubDownloadPath = book.fileDownloadUrl,
             lastReadPage = book.readProgress?.page ?: 0,
             readCompleted = book.readProgress?.completed == true,
+            parentBookId = book.parentBookId,
         )
     }
 

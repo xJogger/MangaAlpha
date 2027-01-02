@@ -124,6 +124,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
     private var coverSessionEpoch by mutableIntStateOf(0)
 
     private var authBusy by mutableStateOf(false)
+    private var accountTransitionInProgress by mutableStateOf(false)
     private var authError by mutableStateOf<String?>(null)
     private var lastAuthenticatedUserId: String = ""
     private var offloadCapabilities by mutableStateOf<EinkOffloadCapabilities?>(null)
@@ -470,10 +471,10 @@ class EinkBookshelfActivity : AppCompatActivity() {
             }
             is EinkAppStage.OfflineShelf -> {
                 val scopeKey = OfflineScopeKey.from(activeStage.originUrl, activeStage.userId, activeStage.isLocal)
-                val parsedOrigin = runCatching { ServerOrigin.parse(activeStage.originUrl) }.getOrNull()
+                val reconnectOrigin = offlineController.resolveReconnectOrigin(activeStage, currentOrigin, localSnapshot?.originUrl)
                 offlineController.RenderOfflineShelf(
                     scopeKey = scopeKey,
-                    origin = parsedOrigin,
+                    origin = reconnectOrigin,
                     isLocal = activeStage.isLocal,
                     username = activeStage.username,
                     isStandaloneStage = true,
@@ -481,13 +482,14 @@ class EinkBookshelfActivity : AppCompatActivity() {
                     deviceId = deviceId,
                     onBack = { stage = activeStage.returnStage },
                     onRetryConnect = {
-                        if (parsedOrigin != null) {
-                            connectAndCheckOrigin(parsedOrigin, persistOrigin = false, returnToSetupOnError = !activeStage.isLocal)
+                        if (reconnectOrigin != null) {
+                            connectAndCheckOrigin(reconnectOrigin, persistOrigin = false, returnToSetupOnError = !activeStage.isLocal)
                         } else {
                             stage = activeStage.returnStage
                         }
                     },
-                    onOpenBookOffline = { m -> openOfflineManifest(scopeKey, parsedOrigin, activeStage.isLocal, m) },
+                    onOpenBookOffline = { m -> openOfflineManifest(scopeKey, reconnectOrigin, activeStage.isLocal, m) },
+                    coversReleased = coversReleasedForBackground,
                 )
             }
             EinkAppStage.Shelf -> {
@@ -527,6 +529,8 @@ class EinkBookshelfActivity : AppCompatActivity() {
                                 onOpenPhoneSettings = { FlavorEinkHostBridge.openStandardPhoneSettings(this) },
                                 onOpenOfflineShelf = shelfScope?.let { { pushRoute(EinkRoute.OfflineShelf) } },
                                 onOpenOfflineSettings = shelfScope?.let { { offlineController.openSettingsDialog() } },
+                                hasOfflineCache = scopedStatuses.isNotEmpty(),
+                                onLogoutWithClearOffline = { performLogout(clearOfflineCache = true) },
                             )
                         }
                         EinkRoute.OfflineShelf -> {
@@ -542,6 +546,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                                     onBack = { popRouteOrHome() },
                                     onRetryConnect = null,
                                     onOpenBookOffline = { m -> openOfflineManifest(shelfScope, origin, isLocalMode, m) },
+                                    coversReleased = coversReleasedForBackground,
                                 )
                             } else {
                                 popRouteOrHome()
@@ -588,7 +593,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                                 onOpenJumpDialog = { showJumpDialog = true },
                                 onDismissJumpDialog = { showJumpDialog = false },
                                 onJumpPage = { target -> jumpToPage(target) },
-                                onRetry = { loadCurrentRoute(silent = false) },
+                                onRetry = { replayPendingProgressAsync(); loadCurrentRoute(silent = false) },
                                 coversReleased = coversReleasedForBackground,
                                 coverSessionEpoch = coverSessionEpoch,
                                 measureKey = activeMeasureKey,
@@ -648,7 +653,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                                 onDismissLibraryPicker = { showLibraryPicker = false },
                                 onPreviousPage = { turnToPreviousPage() },
                                 onNextPage = { turnToNextPage() },
-                                onRetry = { loadCurrentRoute(silent = false) },
+                                onRetry = { replayPendingProgressAsync(); loadCurrentRoute(silent = false) },
                                 onBackSubPage = { popRouteOrHome() },
                                 onOpenSettings = { pushRoute(EinkRoute.Settings) },
                                 onSelectTab = { tab -> selectMainTab(tab) },
@@ -991,82 +996,71 @@ class EinkBookshelfActivity : AppCompatActivity() {
         retry?.invoke()
     }
 
-    private fun handleLogout() {
+    private fun prepareAccountTransition(origin: ServerOrigin?, userId: String, message: String) {
+        accountTransitionInProgress = true
+        offlineController.unbindAndClearLastScope(origin, isLocalMode, userId)
+        loadJob?.cancel(); epubJob?.cancel(); authJob?.cancel()
+        showSearchDialog = false; showJumpDialog = false; showLibraryPicker = false
+        epubDialogBook = null; pendingTofuError = null; lastTofuRetryAction = null
+        stage = EinkAppStage.Checking(message = message, allowSwitchServer = false)
+    }
+
+    private fun finalizeAccountReset() {
+        lastAuthenticatedUserId = ""; offloadCapabilities = null
+        shelfPrefs = shelfPrefs.copy(pinnedUserId = "", pinnedUsername = "")
+        loadJob?.cancel(); epubJob?.cancel()
+        clearLoadedDataInMemory(); coverLoader.evictMemoryForReader()
+        routeEntries = listOf(newRouteEntry(EinkRoute.Home()))
+        pendingMeasureLoadEntryId = 0L; authError = null
+    }
+
+    private fun handleLogout() = performLogout(clearOfflineCache = false)
+
+    private fun performLogout(clearOfflineCache: Boolean) {
         val origin = currentOrigin ?: return
         val userId = shelfPrefs.pinnedUserId
-        loadJob?.cancel()
-        epubJob?.cancel()
-        authJob?.cancel()
-        showSearchDialog = false
-        showJumpDialog = false
-        showLibraryPicker = false
-        epubDialogBook = null
-        pendingTofuError = null
-        lastTofuRetryAction = null
-        stage = EinkAppStage.Checking(message = AppStrings.tr("正在退出登录…"), allowSwitchServer = false)
+        val activeScope = offlineController.activeScopeKey(origin, isLocalMode, userId)
+        prepareAccountTransition(origin, userId, AppStrings.tr("正在退出登录…"))
         authJob = lifecycleScope.launch {
-            flushProgressBeforeAccountChange(origin, userId)
-            runCatchingCancellable {
-                withTimeoutOrNull(3000L) { ensureApi(origin).logout() }
+            try {
+                flushProgressBeforeAccountChange(origin, userId)
+                runCatchingCancellable { withTimeoutOrNull(3000L) { ensureApi(origin).logout() } }
+                if (clearOfflineCache && activeScope != null) {
+                    withContext(Dispatchers.IO) { offlineController.manager.clearScope(activeScope.scopeHash) }
+                }
+                PlatformCookieStore.clearOrigin(origin)
+                reinjectLocalGuardCookieIfNeeded(origin)
+                EinkShelfPrefs.clearPinnedIdentity(this@EinkBookshelfActivity, origin.url)
+                finalizeAccountReset()
+                stage = EinkAppStage.Login(originUrl = origin.url)
+            } finally {
+                accountTransitionInProgress = false
             }
-            PlatformCookieStore.clearOrigin(origin)
-            reinjectLocalGuardCookieIfNeeded(origin)
-            EinkShelfPrefs.clearPinnedIdentity(this@EinkBookshelfActivity, origin.url)
-            lastAuthenticatedUserId = ""
-            offloadCapabilities = null
-            shelfPrefs = shelfPrefs.copy(pinnedUserId = "", pinnedUsername = "")
-            loadJob?.cancel()
-            epubJob?.cancel()
-            clearLoadedDataInMemory()
-            coverLoader.evictMemoryForReader()
-            routeEntries = listOf(newRouteEntry(EinkRoute.Home()))
-            pendingMeasureLoadEntryId = 0L
-            authError = null
-            stage = EinkAppStage.Login(originUrl = origin.url)
         }
     }
 
     private fun handleSwitchServer() {
         val origin = currentOrigin
         val userId = shelfPrefs.pinnedUserId
-        loadJob?.cancel()
-        epubJob?.cancel()
-        authJob?.cancel()
-        showSearchDialog = false
-        showJumpDialog = false
-        showLibraryPicker = false
-        epubDialogBook = null
-        pendingTofuError = null
-        lastTofuRetryAction = null
-        stage = EinkAppStage.Checking(message = AppStrings.tr("正在切换服务器…"), allowSwitchServer = false)
+        prepareAccountTransition(origin, userId, AppStrings.tr("正在切换服务器…"))
         authJob = lifecycleScope.launch {
-            if (origin != null) {
-                flushProgressBeforeAccountChange(origin, userId)
-                runCatchingCancellable {
-                    withTimeoutOrNull(3000L) { ensureApi(origin).logout() }
-                }
-                PlatformCookieStore.clearOrigin(origin)
-                reinjectLocalGuardCookieIfNeeded(origin)
-                EinkShelfPrefs.clearPinnedIdentity(this@EinkBookshelfActivity, origin.url)
-            }
-            lastAuthenticatedUserId = ""
-            offloadCapabilities = null
-            shelfPrefs = shelfPrefs.copy(pinnedUserId = "", pinnedUsername = "")
-            loadJob?.cancel()
-            epubJob?.cancel()
-            clearLoadedDataInMemory()
-            coverLoader.evictMemoryForReader()
-            routeEntries = listOf(newRouteEntry(EinkRoute.Home()))
-            pendingMeasureLoadEntryId = 0L
-            authError = null
-            stage = if (isLocalMode) {
+            try {
                 if (origin != null) {
-                    EinkAppStage.Login(originUrl = origin.url)
-                } else {
-                    EinkAppStage.Checking(message = AppStrings.tr("正在启动本机内嵌书库…"), allowSwitchServer = false)
+                    flushProgressBeforeAccountChange(origin, userId)
+                    runCatchingCancellable { withTimeoutOrNull(3000L) { ensureApi(origin).logout() } }
+                    PlatformCookieStore.clearOrigin(origin)
+                    reinjectLocalGuardCookieIfNeeded(origin)
+                    EinkShelfPrefs.clearPinnedIdentity(this@EinkBookshelfActivity, origin.url)
                 }
-            } else {
-                EinkAppStage.ServerSetup(initialUrl = origin?.url ?: bootstrapPrefs.remoteUrl())
+                finalizeAccountReset()
+                stage = if (isLocalMode) {
+                    if (origin != null) EinkAppStage.Login(originUrl = origin.url)
+                    else EinkAppStage.Checking(message = AppStrings.tr("正在启动本机内嵌书库…"), allowSwitchServer = false)
+                } else {
+                    EinkAppStage.ServerSetup(initialUrl = origin?.url ?: bootstrapPrefs.remoteUrl())
+                }
+            } finally {
+                accountTransitionInProgress = false
             }
         }
     }
@@ -1121,6 +1115,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
 
     private fun handleUnauthorized() {
         val origin = currentOrigin ?: return
+        offlineController.manager.pauseAll()
         loadJob?.cancel()
         epubJob?.cancel()
         epubDialogBook = null
@@ -1440,6 +1435,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
         val requestEpoch = entry.layoutEpoch
         pendingMeasureLoadEntryId = 0L
 
+        val hadPageError = pageError != null
         loadJob?.cancel()
         if (!silent) {
             pageLoading = true
@@ -1629,8 +1625,15 @@ class EinkBookshelfActivity : AppCompatActivity() {
                     EinkRoute.Settings, EinkRoute.OfflineShelf -> Unit
                 }
                 if (!isRequestStillActive()) return@launch
+                if (bookPageItems.isNotEmpty()) {
+                    offlineController.syncRemoteBookReadStates(origin, isLocalMode, shelfPrefs.pinnedUserId, bookPageItems)
+                }
+                if (detailBooks.isNotEmpty() && route is EinkRoute.SeriesDetail) {
+                    offlineController.syncRemoteBookReadStates(origin, isLocalMode, shelfPrefs.pinnedUserId, detailBooks)
+                }
                 pageError = null
                 pageLoading = false
+                if (hadPageError) replayPendingProgressAsync()
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: EinkUnauthorizedException) {
@@ -1841,6 +1844,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
             page = page,
             incognito = incognito,
             einkMode = true,
+            userId = shelfPrefs.pinnedUserId.takeIf { it.isNotBlank() },
         )
         if (!launched) {
             coversReleasedForBackground = false
@@ -1892,7 +1896,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
         }
 
     private fun resolveColdStartOfflineAction(): (() -> Unit)? {
-        if (stage is EinkAppStage.Shelf || stage is EinkAppStage.OfflineShelf) return null
+        if (accountTransitionInProgress || stage is EinkAppStage.Shelf || stage is EinkAppStage.OfflineShelf) return null
         val rec = offlineController.findColdStartOfflineScope(
             currentOriginUrl = currentOrigin?.url ?: if (isLocalMode) "" else bootstrapPrefs.remoteUrl(),
             isLocal = isLocalMode,

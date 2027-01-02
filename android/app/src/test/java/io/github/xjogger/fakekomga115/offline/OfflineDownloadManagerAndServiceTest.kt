@@ -1,6 +1,7 @@
 package io.github.xjogger.fakekomga115.offline
 
 import android.content.Context
+import android.content.Intent
 import io.github.xjogger.fakekomga115.shell.EndpointSession
 import io.github.xjogger.fakekomga115.shell.PlatformCookieStore
 import io.github.xjogger.fakekomga115.shell.ServerOrigin
@@ -10,6 +11,11 @@ import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import okio.BufferedSource
+import okio.Source
+import okio.Timeout
+import okio.buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -28,6 +34,8 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.File
 import java.util.Collections
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 @RunWith(RobolectricTestRunner::class)
@@ -296,6 +304,7 @@ class OfflineDownloadManagerAndServiceTest {
     fun android15ServiceOnTimeoutGracefullyPausesWithFgsTimeoutAndStopsSelf() {
         val app = RuntimeEnvironment.getApplication()
         val manager = OfflineDownloadManager.getInstance(app)
+        manager.bindScope(scope, endpoint, startService = false)
         val manifest = OfflineBookManifest(
             scopeHash = scope.scopeHash,
             serverOrigin = scope.serverOrigin,
@@ -310,7 +319,6 @@ class OfflineDownloadManagerAndServiceTest {
             updatedAtMs = 1_700_000_000_000L,
         )
         manager.store.writeManifest(manifest)
-        manager.bindScope(scope, endpoint)
 
         val controller = Robolectric.buildService(OfflineDownloadService::class.java).create()
         val service = controller.get()
@@ -324,12 +332,12 @@ class OfflineDownloadManagerAndServiceTest {
     }
 
     @Test
-    fun autoDeleteCompletedDeletesVolumeOnlyWhenEnabledAndCompleted() {
+    fun autoDeleteCompletedDeletesVolumeOnlyWhenEnabledAndManifestReadCompleted() {
         val store = OfflineComicStore(File(tempFolder.root, "sandbox-autodel"))
         val prefs = OfflinePrefs(RuntimeEnvironment.getApplication())
         val manager = OfflineDownloadManager(store = store, prefs = prefs, sleepFn = {})
 
-        val completedBook = OfflineBookManifest(
+        val unreadManifest = OfflineBookManifest(
             scopeHash = scope.scopeHash,
             serverOrigin = scope.serverOrigin,
             userId = scope.userId,
@@ -340,22 +348,394 @@ class OfflineDownloadManagerAndServiceTest {
             status = OfflineDownloadStatus.COMPLETED,
             totalPages = 10,
             downloadedPages = 10,
+            readCompleted = false,
             updatedAtMs = 1000L,
         )
-        store.writeManifest(completedBook)
+        store.writeManifest(unreadManifest)
 
         // Default autoDeleteCompleted = false -> must retain.
         assertFalse(manager.onBookReadingSessionClosed(scope.scopeHash, "b-done", readCompleted = true))
         assertNotNull(store.readManifest(scope.scopeHash, "b-done"))
 
-        // Enable autoDeleteCompleted -> still retains if not completed.
+        // Enable autoDeleteCompleted -> still retains when manifest.readCompleted is false (e.g. incognito).
         manager.setAutoDeleteCompleted(true)
+        assertFalse(manager.onBookReadingSessionClosed(scope.scopeHash, "b-done", readCompleted = true))
+        assertNotNull(store.readManifest(scope.scopeHash, "b-done"))
+
+        // Mark persisted manifest readCompleted = true -> retains if caller passes readCompleted = false.
+        store.updateReadingProgress(scope.scopeHash, "b-done", page = 10, completed = true)
         assertFalse(manager.onBookReadingSessionClosed(scope.scopeHash, "b-done", readCompleted = false))
         assertNotNull(store.readManifest(scope.scopeHash, "b-done"))
 
-        // Completed + enabled -> deletes offline volume cleanly.
+        // Enabled + persisted readCompleted == true + caller readCompleted == true -> deletes cleanly.
         assertTrue(manager.onBookReadingSessionClosed(scope.scopeHash, "b-done", readCompleted = true))
         assertNull(store.readManifest(scope.scopeHash, "b-done"))
+    }
+
+    @Test
+    fun unbindScopePausesAndPreventsAccountBFromExecutingAccountAQueue() = runBlocking {
+        val store = OfflineComicStore(
+            rootDir = File(tempFolder.root, "sandbox-unbind"),
+            freeSpaceProvider = { 4L * 1024L * 1024L * 1024L },
+        )
+        val prefs = OfflinePrefs(RuntimeEnvironment.getApplication())
+        prefs.save(OfflineSettings(wifiOnly = false))
+        val scopeA = OfflineScopeKey.from(origin, "user-A")
+        val scopeB = OfflineScopeKey.from(origin, "user-B")
+        val seenBookHeaders = Collections.synchronizedList(mutableListOf<Pair<String, String>>())
+
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            seenBookHeaders.add(req.url.encodedPath to req.header("X-FK115-User-Id").orEmpty())
+            val body = when {
+                req.url.encodedPath.endsWith("/pages") -> """[{"number":1,"width":400,"height":600}]""".toByteArray()
+                req.url.encodedPath.contains("/pages/") -> jpegStub
+                else -> ByteArray(0)
+            }
+            val mime = if (req.url.encodedPath.endsWith("/pages")) "application/json" else "image/jpeg"
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(body.toResponseBody(mime.toMediaType()))
+                .build()
+        }.build()
+
+        var netState = OfflineNetworkState.DISCONNECTED
+        val manager = OfflineDownloadManager(
+            store = store,
+            prefs = prefs,
+            httpClientProvider = { client },
+            networkStateProvider = { netState },
+            sleepFn = {},
+        )
+
+        // User A enqueues a book while disconnected, then logs out -> unbindScope.
+        manager.enqueueBooks(scopeA, endpoint, listOf(OfflineDownloadRequest("book-a", "s-a", "SA", "Vol A")), startService = false)
+        manager.unbindScope(scopeA.scopeHash)
+        assertEquals("", manager.currentScopeHash())
+        assertEquals(OfflineDownloadStatus.PAUSED, store.readManifest(scopeA.scopeHash, "book-a")?.status)
+
+        // User B logs in online and enqueues book-b -> User A's book MUST NEVER be requested!
+        netState = OfflineNetworkState.UNMETERED_WIFI
+        manager.enqueueBooks(scopeB, endpoint, listOf(OfflineDownloadRequest("book-b", "s-b", "SB", "Vol B")), startService = false)
+        manager.awaitIdleForTest()
+
+        assertEquals(OfflineDownloadStatus.COMPLETED, store.readManifest(scopeB.scopeHash, "book-b")?.status)
+        assertEquals(OfflineDownloadStatus.PAUSED, store.readManifest(scopeA.scopeHash, "book-a")?.status)
+        assertTrue("No requests for user-A may fire after unbindScope", seenBookHeaders.none { it.second == "user-A" })
+        assertTrue("No requests for book-a may fire after unbindScope", seenBookHeaders.none { it.first.contains("book-a") })
+    }
+
+    @Test
+    fun midDownloadLowStorageCascadesPauseToRemainingQueuedBooksAndResumeAllWakesOrphanQueued() = runBlocking {
+        val freeBytes = AtomicLong(4L * 1024L * 1024L * 1024L)
+        val store = OfflineComicStore(
+            rootDir = File(tempFolder.root, "sandbox-cascade"),
+            freeSpaceProvider = { freeBytes.get() },
+        )
+        val prefs = OfflinePrefs(RuntimeEnvironment.getApplication())
+        prefs.save(OfflineSettings(minFreeStorageMb = 512, wifiOnly = false))
+
+        val pagesFetched = AtomicInteger(0)
+        val client = mockHttpClient { path, _ ->
+            when {
+                path == "/api/v1/books/b-1/pages" ->
+                    200 to ("""[{"number":1,"width":400,"height":600},{"number":2,"width":400,"height":600},{"number":3,"width":400,"height":600},{"number":4,"width":400,"height":600},{"number":5,"width":400,"height":600}]""".toByteArray() to "application/json")
+                path.startsWith("/api/v1/books/b-1/pages/") -> {
+                    if (pagesFetched.incrementAndGet() >= 2) {
+                        freeBytes.set(100L * 1024L * 1024L) // Drop below 512 MiB floor mid-book!
+                    }
+                    200 to (jpegStub to "image/jpeg")
+                }
+                path == "/api/v1/books/b-2/pages" ->
+                    200 to ("""[{"number":1,"width":400,"height":600}]""".toByteArray() to "application/json")
+                path.startsWith("/api/v1/books/b-2/pages/") ->
+                    200 to (jpegStub to "image/jpeg")
+                else -> 404 to (ByteArray(0) to "text/plain")
+            }
+        }
+
+        val manager = OfflineDownloadManager(
+            store = store,
+            prefs = prefs,
+            httpClientProvider = { client },
+            networkStateProvider = { OfflineNetworkState.UNMETERED_WIFI },
+            sleepFn = {},
+            pageConcurrency = 1,
+        )
+
+        manager.enqueueBooks(
+            scope = scope,
+            endpoint = endpoint,
+            requests = listOf(
+                OfflineDownloadRequest("b-1", "s-1", "Series", "Vol 1", bookNumberSort = 1.0),
+                OfflineDownloadRequest("b-2", "s-1", "Series", "Vol 2", bookNumberSort = 2.0),
+            ),
+            startService = false,
+        )
+        manager.awaitIdleForTest()
+
+        // BOTH b-1 and b-2 must be PAUSED(LOW_STORAGE) with 0 lingering QUEUED books!
+        assertEquals(OfflineDownloadStatus.PAUSED, store.readManifest(scope.scopeHash, "b-1")?.status)
+        assertEquals(OfflinePauseReason.LOW_STORAGE, store.readManifest(scope.scopeHash, "b-1")?.pauseReason)
+        assertEquals(OfflineDownloadStatus.PAUSED, store.readManifest(scope.scopeHash, "b-2")?.status)
+        assertEquals(OfflinePauseReason.LOW_STORAGE, store.readManifest(scope.scopeHash, "b-2")?.pauseReason)
+        assertEquals(0, manager.queueState.value.queuedCount)
+
+        // Simulate orphaned QUEUED book left on disk + free space restored -> resumeAll wakes worker!
+        freeBytes.set(4L * 1024L * 1024L * 1024L)
+        store.deleteBook(scope.scopeHash, "b-1")
+        store.updateManifestIfExists(scope.scopeHash, "b-2") {
+            it.copy(status = OfflineDownloadStatus.QUEUED, pauseReason = OfflinePauseReason.NONE)
+        }
+        manager.resumeAll(scope, endpoint, startService = false)
+        manager.awaitIdleForTest()
+        assertEquals(OfflineDownloadStatus.COMPLETED, store.readManifest(scope.scopeHash, "b-2")?.status)
+    }
+
+    @Test
+    fun bindScopeNormalizesOrphanDownloadingAfterProcessRestart() {
+        val store = OfflineComicStore(File(tempFolder.root, "sandbox-orphan"))
+        val prefs = OfflinePrefs(RuntimeEnvironment.getApplication())
+        store.writeManifest(
+            OfflineBookManifest(
+                scopeHash = scope.scopeHash,
+                serverOrigin = scope.serverOrigin,
+                userId = scope.userId,
+                bookId = "b-orphan",
+                seriesId = "s-1",
+                seriesTitle = "Series",
+                bookTitle = "Orphan Vol",
+                status = OfflineDownloadStatus.DOWNLOADING,
+                updatedAtMs = 1000L,
+            ),
+        )
+        val manager = OfflineDownloadManager(store = store, prefs = prefs, sleepFn = {})
+        // Binding without endpoint (e.g., cold offline shelf) normalizes DOWNLOADING -> PAUSED(USER).
+        manager.bindScope(scope, endpoint = null, startService = false)
+        val normalized = store.readManifest(scope.scopeHash, "b-orphan")
+        assertEquals(OfflineDownloadStatus.PAUSED, normalized?.status)
+        assertEquals(OfflinePauseReason.USER, normalized?.pauseReason)
+
+        // Binding with endpoint under wifiOnly + METERED normalizes orphan DOWNLOADING -> PAUSED(WIFI_ONLY).
+        store.writeManifest(normalized!!.copy(status = OfflineDownloadStatus.DOWNLOADING, pauseReason = OfflinePauseReason.NONE))
+        prefs.save(OfflineSettings(wifiOnly = true))
+        val meteredManager = OfflineDownloadManager(
+            store = store,
+            prefs = prefs,
+            networkStateProvider = { OfflineNetworkState.METERED },
+            sleepFn = {},
+        )
+        meteredManager.bindScope(scope, endpoint = endpoint, startService = false)
+        assertEquals(OfflineDownloadStatus.PAUSED, store.readManifest(scope.scopeHash, "b-orphan")?.status)
+        assertEquals(OfflinePauseReason.WIFI_ONLY, store.readManifest(scope.scopeHash, "b-orphan")?.pauseReason)
+    }
+
+    @Test
+    fun processNetworkMonitorDistinguishesWifiOnlyVsNetworkLostAndSetWifiOnlyResumesOnCellular() = runBlocking {
+        val store = OfflineComicStore(
+            rootDir = File(tempFolder.root, "sandbox-netmon"),
+            freeSpaceProvider = { 4L * 1024L * 1024L * 1024L },
+        )
+        val prefs = OfflinePrefs(RuntimeEnvironment.getApplication())
+        prefs.save(OfflineSettings(wifiOnly = false))
+
+        val monitorActive = AtomicBoolean(false)
+        val hook = object : OfflineNetworkMonitorHook {
+            override fun setMonitoring(active: Boolean) {
+                monitorActive.set(active)
+            }
+        }
+        var netState = OfflineNetworkState.DISCONNECTED
+        val client = mockHttpClient { path, _ ->
+            when {
+                path.endsWith("/pages") -> 200 to ("""[{"number":1,"width":400,"height":600}]""".toByteArray() to "application/json")
+                path.contains("/pages/") -> 200 to (jpegStub to "image/jpeg")
+                else -> 404 to (ByteArray(0) to "text/plain")
+            }
+        }
+        val manager = OfflineDownloadManager(
+            store = store,
+            prefs = prefs,
+            httpClientProvider = { client },
+            networkStateProvider = { netState },
+            networkMonitorHook = hook,
+            sleepFn = {},
+        )
+
+        // 1. wifiOnly=false + DISCONNECTED -> PAUSED(NETWORK_LOST), process monitor registered.
+        manager.enqueueBooks(scope, endpoint, listOf(OfflineDownloadRequest("b-cell", "s-1", "S", "Vol Cell")), startService = false)
+        assertEquals(OfflinePauseReason.NETWORK_LOST, store.readManifest(scope.scopeHash, "b-cell")?.pauseReason)
+        assertTrue("Process-level network monitor must be active while awaiting reconnect", monitorActive.get())
+
+        // Reconnect to METERED cellular -> NETWORK_LOST auto-resumes!
+        netState = OfflineNetworkState.METERED
+        manager.onNetworkStateChanged(OfflineNetworkState.METERED, startService = false)
+        manager.awaitIdleForTest()
+        assertEquals(OfflineDownloadStatus.COMPLETED, store.readManifest(scope.scopeHash, "b-cell")?.status)
+        assertFalse("Process-level network monitor must unregister once queue settles", monitorActive.get())
+
+        // 2. wifiOnly=true + METERED -> PAUSED(WIFI_ONLY); turning wifiOnly=false auto-resumes immediately!
+        manager.setWifiOnly(true, startService = false)
+        manager.enqueueBooks(scope, endpoint, listOf(OfflineDownloadRequest("b-toggle", "s-1", "S", "Vol Toggle")), startService = false)
+        assertEquals(OfflinePauseReason.WIFI_ONLY, store.readManifest(scope.scopeHash, "b-toggle")?.pauseReason)
+        assertTrue(monitorActive.get())
+
+        manager.setWifiOnly(false, startService = false)
+        manager.awaitIdleForTest()
+        assertEquals(OfflineDownloadStatus.COMPLETED, store.readManifest(scope.scopeHash, "b-toggle")?.status)
+        assertFalse(monitorActive.get())
+    }
+
+    @Test
+    fun streamingEpubPrecheckAndMidStreamFloorPreventWritingPastStorageLimit() = runBlocking {
+        val freeBytes = AtomicLong(600L * 1024L * 1024L) // 600 MiB free vs 512 MiB floor -> 88 MiB headroom
+        val store = OfflineComicStore(
+            rootDir = File(tempFolder.root, "sandbox-epub-floor"),
+            freeSpaceProvider = { freeBytes.get() },
+        )
+        val prefs = OfflinePrefs(RuntimeEnvironment.getApplication())
+        prefs.save(OfflineSettings(minFreeStorageMb = 512, wifiOnly = false))
+
+        // Case 1: Content-Length = 200 MiB > 88 MiB headroom -> paused BEFORE streaming!
+        val precheckClient = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val body = object : okhttp3.ResponseBody() {
+                override fun contentType() = "application/epub+zip".toMediaType()
+                override fun contentLength() = 200L * 1024L * 1024L
+                override fun source(): BufferedSource = Buffer()
+            }
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK").body(body).build()
+        }.build()
+
+        val manager1 = OfflineDownloadManager(
+            store = store,
+            prefs = prefs,
+            httpClientProvider = { precheckClient },
+            networkStateProvider = { OfflineNetworkState.UNMETERED_WIFI },
+            sleepFn = {},
+        )
+        manager1.enqueueBooks(
+            scope, endpoint,
+            listOf(OfflineDownloadRequest("epub-big", "s-1", "Novel", "Big", mediaKind = OfflineMediaKind.EPUB_REFLOW)),
+            startService = false,
+        )
+        manager1.awaitIdleForTest()
+        assertEquals(OfflinePauseReason.LOW_STORAGE, store.readManifest(scope.scopeHash, "epub-big")?.pauseReason)
+        assertFalse(File(store.bookDir(scope.scopeHash, "epub-big"), "${OfflineComicStore.EPUB_FILE_NAME}.part").exists())
+
+        // Case 2: Unknown Content-Length (-1) drops below floor after 9 MiB -> mid-stream 8 MiB check pauses & deletes .part!
+        freeBytes.set(600L * 1024L * 1024L)
+        val streamClient = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val chunkedBody = object : okhttp3.ResponseBody() {
+                override fun contentType() = "application/epub+zip".toMediaType()
+                override fun contentLength() = -1L
+                override fun source(): BufferedSource = object : Source {
+                    private var emitted = 0L
+                    override fun read(sink: Buffer, byteCount: Long): Long {
+                        if (emitted >= 12L * 1024L * 1024L) return -1L
+                        val n = minOf(byteCount, 64L * 1024L)
+                        sink.write(ByteArray(n.toInt()))
+                        emitted += n
+                        if (emitted >= 8L * 1024L * 1024L) {
+                            freeBytes.set(400L * 1024L * 1024L) // Drop below 512 MiB floor mid-stream
+                        }
+                        return n
+                    }
+                    override fun timeout(): Timeout = Timeout.NONE
+                    override fun close() {}
+                }.buffer()
+            }
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK").body(chunkedBody).build()
+        }.build()
+
+        val manager2 = OfflineDownloadManager(
+            store = store,
+            prefs = prefs,
+            httpClientProvider = { streamClient },
+            networkStateProvider = { OfflineNetworkState.UNMETERED_WIFI },
+            sleepFn = {},
+        )
+        manager2.enqueueBooks(
+            scope, endpoint,
+            listOf(OfflineDownloadRequest("epub-chunked", "s-1", "Novel", "Chunked", mediaKind = OfflineMediaKind.EPUB_REFLOW)),
+            startService = false,
+        )
+        manager2.awaitIdleForTest()
+        assertEquals(OfflinePauseReason.LOW_STORAGE, store.readManifest(scope.scopeHash, "epub-chunked")?.pauseReason)
+        assertFalse(File(store.bookDir(scope.scopeHash, "epub-chunked"), "${OfflineComicStore.EPUB_FILE_NAME}.part").exists())
+    }
+
+    @Test
+    fun serviceDoesNotStopBeforeStartCommandAndCancelAllDeletesOnlyIncompleteBooks() {
+        val app = RuntimeEnvironment.getApplication()
+        val manager = OfflineDownloadManager.getInstance(app)
+        manager.store.writeManifest(
+            OfflineBookManifest(
+                scopeHash = scope.scopeHash, serverOrigin = scope.serverOrigin, userId = scope.userId,
+                bookId = "b-completed", seriesId = "s-1", seriesTitle = "S", bookTitle = "Done",
+                status = OfflineDownloadStatus.COMPLETED, totalPages = 1, downloadedPages = 1, updatedAtMs = 1000L,
+            ),
+        )
+        manager.store.writeManifest(
+            OfflineBookManifest(
+                scopeHash = scope.scopeHash, serverOrigin = scope.serverOrigin, userId = scope.userId,
+                bookId = "b-paused", seriesId = "s-1", seriesTitle = "S", bookTitle = "Paused",
+                status = OfflineDownloadStatus.PAUSED, pauseReason = OfflinePauseReason.USER, updatedAtMs = 1000L,
+            ),
+        )
+        manager.bindScope(scope, endpoint, startService = false)
+
+        val controller = Robolectric.buildService(OfflineDownloadService::class.java).create()
+        val service = controller.get()
+        // onCreate() must NOT prematurely stopSelf() before onStartCommand() runs.
+        assertFalse("Service must wait for onStartCommand before stopping", shadowOf(service).isStoppedBySelf)
+
+        // ACTION_CANCEL_ALL promotes safely and deletes incomplete entries while keeping COMPLETED books.
+        service.onStartCommand(Intent(app, OfflineDownloadService::class.java).setAction(OfflineDownloadService.ACTION_CANCEL_ALL), 0, 1)
+        assertTrue(shadowOf(service).isStoppedBySelf)
+        assertNotNull(manager.store.readManifest(scope.scopeHash, "b-completed"))
+        assertNull(manager.store.readManifest(scope.scopeHash, "b-paused"))
+        controller.destroy()
+    }
+
+    @Test
+    fun syncRemoteBookReadStatesUpdatesOfflineManifestsWhileSkippingPendingBooks() = runBlocking {
+        val store = OfflineComicStore(File(tempFolder.root, "sandbox-sync-read"))
+        val prefs = OfflinePrefs(RuntimeEnvironment.getApplication())
+        val manager = OfflineDownloadManager(store = store, prefs = prefs, sleepFn = {})
+        val b1 = OfflineBookManifest(
+            scopeHash = scope.scopeHash, serverOrigin = scope.serverOrigin, userId = scope.userId,
+            bookId = "b-remote-read", seriesId = "s-1", seriesTitle = "S", bookTitle = "V1",
+            status = OfflineDownloadStatus.COMPLETED, totalPages = 20, downloadedPages = 20,
+            lastReadPage = 2, readCompleted = false, updatedAtMs = 1000L,
+        )
+        val b2 = b1.copy(bookId = "b-local-pending", bookTitle = "V2", lastReadPage = 15, readCompleted = true)
+        store.writeManifest(b1)
+        store.writeManifest(b2)
+        manager.bindScope(scope, endpoint, startService = false)
+
+        manager.syncRemoteBookReadStates(
+            scopeHash = scope.scopeHash,
+            states = listOf(
+                OfflineRemoteBookReadState("b-remote-read", lastReadPage = 20, readCompleted = true),
+                OfflineRemoteBookReadState("b-local-pending", lastReadPage = 3, readCompleted = false),
+            ),
+            skipBookIds = setOf("b-local-pending"),
+        )
+        // Wait briefly for IO coroutine to flush.
+        val deadline = System.currentTimeMillis() + 3_000L
+        while (store.readManifest(scope.scopeHash, "b-remote-read")?.readCompleted != true && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20)
+        }
+        assertTrue(store.readManifest(scope.scopeHash, "b-remote-read")?.readCompleted == true)
+        assertEquals(20, store.readManifest(scope.scopeHash, "b-remote-read")?.lastReadPage)
+        // Pending local book must NOT be downgraded by stale server state.
+        assertTrue(store.readManifest(scope.scopeHash, "b-local-pending")?.readCompleted == true)
+        assertEquals(15, store.readManifest(scope.scopeHash, "b-local-pending")?.lastReadPage)
     }
 
     private fun mockHttpClient(

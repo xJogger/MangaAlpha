@@ -1,4 +1,4 @@
-// INVARIANT(§6.12)
+// INVARIANT(§6.17)
 
 package io.github.xjogger.fakekomga115.eink
 
@@ -407,7 +407,8 @@ internal fun EinkOfflineSettingsDialog(
                     EinkMonoButton(
                         label = ctr("全部继续"),
                         onClick = onResumeAll,
-                        enabled = queueSnapshot.pausedCount > 0 || queueSnapshot.failedCount > 0,
+                        enabled = queueSnapshot.pausedCount > 0 || queueSnapshot.failedCount > 0 ||
+                            (!queueSnapshot.isRunning && queueSnapshot.queuedCount > 0),
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -494,6 +495,7 @@ internal fun formatOfflineManifestStatusLine(manifest: OfflineBookManifest): Str
         OfflineDownloadStatus.QUEUED -> AppStrings.tr("等待下载…")
         OfflineDownloadStatus.PAUSED -> when (manifest.pauseReason) {
             OfflinePauseReason.WIFI_ONLY -> AppStrings.tr("已暂停（等待 Wi-Fi）")
+            OfflinePauseReason.NETWORK_LOST -> AppStrings.tr("已暂停（等待网络连接）")
             OfflinePauseReason.LOW_STORAGE -> AppStrings.tr("已暂停（存储空间不足）")
             OfflinePauseReason.FGS_TIMEOUT -> AppStrings.tr("已暂停（后台时长达上限）")
             else -> AppStrings.tr("已暂停")

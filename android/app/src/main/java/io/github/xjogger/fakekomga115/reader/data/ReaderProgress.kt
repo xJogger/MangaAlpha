@@ -745,17 +745,20 @@ internal class ReaderProgress(
     private val queueStore: ProgressQueueStore = MemoryProgressQueueStore(),
     nowMillis: () -> Long = System::currentTimeMillis,
     private val onLocalRecorded: ((bookId: String, page: Int, completed: Boolean) -> Unit)? = null,
+    private val offlineMode: Boolean = false,
 ) {
     constructor(
         context: Context,
         api: ReaderApi,
         incognito: Boolean,
         onLocalRecorded: ((bookId: String, page: Int, completed: Boolean) -> Unit)? = null,
+        offlineMode: Boolean = false,
     ) : this(
         api = api,
         incognito = incognito,
         queueStore = SharedPreferencesProgressQueueStore.forContext(context),
         onLocalRecorded = onLocalRecorded,
+        offlineMode = offlineMode,
     )
 
     private data class QueuedProgress(
@@ -958,6 +961,7 @@ internal class ReaderProgress(
                 confirmed = true,
             ),
         )
+        onLocalRecorded?.invoke(book.id, clampedPage, remoteCompleted)
     }
 
     fun keepLocalAfterConflict(
@@ -1043,6 +1047,7 @@ internal class ReaderProgress(
             ),
         )
         onLocalRecorded?.invoke(book.id, position.page, position.completed)
+        if (offlineMode) return
         debounce?.cancel()
         debounce = ReaderWrites.scope.launch {
             delay(450)
@@ -1052,7 +1057,7 @@ internal class ReaderProgress(
     }
 
     fun replayPersisted(force: Boolean = false): Job? {
-        if (incognito || !api.session.current()) return null
+        if (offlineMode || incognito || !api.session.current()) return null
         val uid = api.userId?.takeIf { it.isNotBlank() } ?: return null
         ensureClockSeeded(uid)
         if (!force && replayedUserId == uid && pending.isEmpty() && !queueStore.hasPending(originKey, uid)) {
@@ -1084,6 +1089,7 @@ internal class ReaderProgress(
     fun flush(): Job? {
         debounce?.cancel()
         debounce = null
+        if (offlineMode) return null
         writing?.takeIf { it.isActive }?.let { return it }
         if (pending.isEmpty()) return null
         // Keep the queue on Main. IO is asynchronous, so a newer page can replace a pending

@@ -336,7 +336,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             override val isEinkMode: Boolean get() = einkMode
             override val isClosing: Boolean get() = closing
             override val isDestroyed: Boolean get() = this@NativeReaderActivity.isDestroyed
-            override val isSessionCurrent: Boolean get() = api.session.current()
+            override val isSessionCurrent: Boolean get() = offlineMode || api.session.current()
             override val isStatusVisible: Boolean get() = status != null
             override val isHudVisible: Boolean get() = showChrome || colorTabVisible
             override val hasBlockingModal: Boolean
@@ -367,6 +367,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             override val activity: Activity get() = this@NativeReaderActivity
             override val readerScope: CoroutineScope get() = this@NativeReaderActivity.readerScope
             override val api: ReaderApi get() = this@NativeReaderActivity.api
+            override val isOfflineMode: Boolean get() = offlineMode
             override val isClosing: Boolean get() = closing
             override val openingBookId: String? get() = this@NativeReaderActivity.openingBookId
             override var status: ReaderStatus?
@@ -383,7 +384,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                 pageActionsTarget = null
                 pageFavoriteController.dismissSpreadChooser()
                 pageJumpOpen = false
-                progress?.flush()
+                if (!offlineMode) progress?.flush()
                 book = targetBook
                 pages = emptyList()
                 previous = null
@@ -394,6 +395,10 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                 refreshDetail = true
                 viewport.visibility = View.INVISIBLE
             }
+            override fun hasOfflineEpub(bookId: String): Boolean = bookLoader.hasOfflineEpub(bookId)
+            override suspend fun prepareOfflineEpub(bookId: String) = bookLoader.prepareOfflineEpub(bookId)
+            override suspend fun findNextSibling(targetBook: ReaderBook): ReaderBook? =
+                bookLoader.findSibling(targetBook, forward = true, activeOfflineBook = offlineMode || activeOfflineBook)
             override fun onApplyAppearance() { applyAppearance() }
             override fun onNextBookResolved(nextVolume: ReaderBook?) {
                 next = nextVolume
@@ -475,30 +480,35 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         ServerHttp.init(this)
         AppStrings.init(this)
         super.onCreate(savedInstanceState)
-        val origin = runCatching { ServerOrigin.parse(intent.getStringExtra("origin").orEmpty()) }.getOrNull()
-        val local = intent.getBooleanExtra("local", false)
+        offlineMode = intent.getBooleanExtra("offlineMode", false)
+        val rawOrigin = intent.getStringExtra("origin").orEmpty().trim()
+        val local = intent.getBooleanExtra("local", false) ||
+            (offlineMode && rawOrigin.equals("local", ignoreCase = true))
+        val origin = runCatching {
+            if (offlineMode && (local || rawOrigin.isEmpty())) ServerOrigin.parse(ServerHttp.LOOPBACK)
+            else ServerOrigin.parse(rawOrigin)
+        }.getOrNull()
         seriesId = intent.getStringExtra("seriesId").orEmpty()
         val bookId = savedInstanceState?.getString("bookId") ?: intent.getStringExtra("bookId").orEmpty()
         val session = origin?.let { ReaderPreferences.Session(it, local) }
-        if (session == null || session.key != intent.getStringExtra("sessionKey") ||
-            !session.current() || !validId(seriesId) || !validId(bookId)
-        ) {
+        val sessionOk = session != null && (offlineMode || (session.key == intent.getStringExtra("sessionKey") && session.current()))
+        if (!sessionOk || !validId(seriesId) || !validId(bookId)) {
             super.finish()
             return
         }
         einkMode = BuildConfig.IS_EINK_EDITION || intent.getBooleanExtra("einkMode", false)
         einkDarkMode = if (einkMode) runCatching { readEinkDarkModePref(this) }.getOrDefault(false) else false
-        offlineMode = intent.getBooleanExtra("offlineMode", false)
-        api = ReaderApi(session, AppBootstrapPrefs(this).deviceId())
+        api = ReaderApi(session!!, AppBootstrapPrefs(this).deviceId())
         ReaderPreferences.cachedIdentity(session)?.let { cached ->
             api.seedIdentity(cached.userId, cached.isAdmin, cached.rolesKnown)
         }
+        intent.getStringExtra("userId")?.takeIf { it.isNotBlank() }?.let(api::seedUserId)
         intent.getStringExtra("offlineUserId")?.takeIf { it.isNotBlank() }?.let(api::seedUserId)
         savedInstanceState?.getString("userId")?.let(api::seedUserId)
         incognito = intent.getBooleanExtra("incognito", false)
         refreshDetail = savedInstanceState?.getBoolean("refreshDetail", false) ?: false
         bookLoader = ReaderBookLoader(this, api, offlineMode, settingsController) { progress }
-        progress = ReaderProgress(this, api, incognito, onLocalRecorded = bookLoader::mirrorProgressToOfflineStore).apply {
+        progress = ReaderProgress(this, api, incognito, onLocalRecorded = bookLoader::mirrorProgressToOfflineStore, offlineMode = offlineMode).apply {
             savedInstanceState?.getString("changedProgress")?.let { raw ->
                 restoreSaved(parseSavedProgress(raw))
             }
@@ -514,7 +524,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         })
         createContent()
         try {
-            store = ReaderPageStore(cacheDir, api, offlinePageProvider = bookLoader::resolveOfflinePageFile)
+            store = ReaderPageStore(cacheDir, api, offlinePageProvider = bookLoader::resolveOfflinePageFile, offlineMode = offlineMode)
         } catch (_: IOException) {
             showError(AppStrings.tr("无法创建临时图片缓存。"))
             return
@@ -685,7 +695,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
                 val target = magnifierController.lastLongPressTargetForBubble
                 magnifierController.dismissBubblePopup()
                 if (target != null && !closing && status == null && pendingUnlock == null && sheet == null &&
-                    exportingPage?.isActive != true && pendingGallerySave == null && api.session.current()
+                    exportingPage?.isActive != true && pendingGallerySave == null && (offlineMode || api.session.current())
                 ) {
                     pageActionsTarget = target
                 }
@@ -952,10 +962,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
     private fun openBook(id: String, requestedPage: Int, requestedHalf: PageHalf = PageHalf.FULL) {
         if (closing) return
         val departingBook = book
-        val departingCompleted = pageFinished && pages.isNotEmpty() && page >= pages.size
-        if (departingBook != null && departingBook.id != id && departingCompleted) {
-            readerScope.launch(Dispatchers.IO) { bookLoader.handleVolumeClosed(departingBook.id, true) }
-        }
+        val departingCompleted = !incognito && !launchWeb && pageFinished && pages.isNotEmpty() && page >= pages.size
         dismissUnlock()
         dismissSheet()
         magnifierController.dismissFreeLoupe(releaseCache = true)
@@ -968,6 +975,9 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         pageFavoriteController.reset()
         epubController.reset()
         removeViewer()
+        if (departingBook != null && departingBook.id != id && departingCompleted) {
+            readerScope.launch(Dispatchers.IO) { bookLoader.handleVolumeClosed(departingBook.id, true) }
+        }
         if (openingBookId != id) {
             openingBookId = id
             sessionLowBandwidth = false
@@ -1913,7 +1923,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         super.onResume()
         resumed = true
         settingsController.syncEinkProbeBaselineStatus()
-        if (::api.isInitialized && !api.session.current()) {
+        if (::api.isInitialized && !offlineMode && !api.session.current()) {
             finish()
             return
         }
@@ -1974,7 +1984,7 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
             return
         }
         closing = true
-        if (!api.session.current()) {
+        if (!offlineMode && !api.session.current()) {
             viewport.visibility = View.INVISIBLE
             finishActivity()
             return
@@ -1996,15 +2006,17 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         epubController.cancel()
         stopFlash()
         val closingBookId = book?.id
-        val closingCompleted = pageFinished && pages.isNotEmpty() && page >= pages.size
+        val closingCompleted = !incognito && !launchWeb && pageFinished && pages.isNotEmpty() && page >= pages.size
+        // Tear down active tile decoders before deleting any completed offline files on disk.
+        removeViewer()
         readerScope.launch {
-            if (closingCompleted) {
-                withContext(Dispatchers.IO) { bookLoader.handleVolumeClosed(closingBookId, true) }
-            }
             if (!offlineMode) {
                 withTimeoutOrNull(6_500) { progress?.flush()?.join() }
             }
-            if (api.session.current()) {
+            if (closingCompleted) {
+                withContext(Dispatchers.IO) { bookLoader.handleVolumeClosed(closingBookId, true) }
+            }
+            if (offlineMode || api.session.current()) {
                 if (!offlineMode && progress?.hasPending == true) toast(AppStrings.tr("阅读进度暂未同步"), duringExit = true)
                 deliverResult()
             }
@@ -2088,14 +2100,17 @@ internal class NativeReaderActivity : AppCompatActivity(), ViewerEvents {
         private fun validId(id: String) = id.matches(Regex("[A-Za-z0-9_-]+"))
 
         @JvmStatic
+        @JvmOverloads
         fun launch(
             host: Activity, requestCode: Int, origin: String, local: Boolean, sessionKey: String,
             seriesId: String, bookId: String, page: Int, incognito: Boolean, einkMode: Boolean,
+            userId: String? = null,
         ): Boolean {
             val intent = Intent(host, NativeReaderActivity::class.java)
                 .putExtra("origin", origin).putExtra("local", local).putExtra("sessionKey", sessionKey)
                 .putExtra("seriesId", seriesId).putExtra("bookId", bookId).putExtra("page", page)
                 .putExtra("incognito", incognito).putExtra("einkMode", einkMode)
+            if (!userId.isNullOrBlank()) intent.putExtra("userId", userId)
             host.startActivityForResult(intent, requestCode)
             return true
         }

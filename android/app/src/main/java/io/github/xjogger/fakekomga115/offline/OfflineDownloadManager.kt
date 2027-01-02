@@ -1,12 +1,9 @@
-// INVARIANT(§6.12)
+// INVARIANT(§6.17)
 
 package io.github.xjogger.fakekomga115.offline
 
 import android.content.Context
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import io.github.xjogger.fakekomga115.i18n.AppStrings
-import io.github.xjogger.fakekomga115.shell.CellularNetworkGuard
 import io.github.xjogger.fakekomga115.shell.DownloadFileNameResolver
 import io.github.xjogger.fakekomga115.shell.EndpointSession
 import io.github.xjogger.fakekomga115.shell.ServerHttp
@@ -26,27 +23,17 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
-import okhttp3.CacheControl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
-import org.json.JSONObject
-import java.io.ByteArrayOutputStream
-import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
-
-enum class OfflineNetworkState {
-    DISCONNECTED,
-    METERED,
-    UNMETERED_WIFI,
-}
 
 /**
  * Shared process-wide offline comic download queue & lifecycle coordinator for both
@@ -61,7 +48,7 @@ enum class OfflineNetworkState {
 class OfflineDownloadManager internal constructor(
     val store: OfflineComicStore,
     val prefs: OfflinePrefs,
-    private val httpClientProvider: () -> OkHttpClient = { defaultDownloadClient },
+    private val httpClientProvider: () -> OkHttpClient = { OfflineHttpTransfer.defaultDownloadClient },
     private val networkStateProvider: () -> OfflineNetworkState = { OfflineNetworkState.UNMETERED_WIFI },
     private val startForegroundServiceFn: () -> Unit = {},
     private val clockNanos: () -> Long = System::nanoTime,
@@ -69,6 +56,7 @@ class OfflineDownloadManager internal constructor(
     private val sleepFn: suspend (Long) -> Unit = { delay(it) },
     private val pageConcurrency: Int = DEFAULT_PAGE_CONCURRENCY,
     private val onFrameEmitted: ((OfflineQueueSnapshot) -> Unit)? = null,
+    private var networkMonitorHook: OfflineNetworkMonitorHook? = null,
     scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
 ) {
     private data class ScopeRuntime(
@@ -77,18 +65,13 @@ class OfflineDownloadManager internal constructor(
         val deviceId: String,
     )
 
-    private class NonRetryableHttpException(
-        val statusCode: Int,
-        val errorCode: String,
-        message: String,
-    ) : IOException(message)
-
     private class PauseRequestedException(
         val reason: OfflinePauseReason,
     ) : CancellationException("Download paused: ${reason.name}")
 
     private val workerScope = scope
     private val stateLock = Any()
+    private val queueLoopMutex = Mutex()
     private val runtimes = LinkedHashMap<String, ScopeRuntime>()
     private var activeScopeHash: String = ""
     private var activeBookId: String? = null
@@ -101,15 +84,117 @@ class OfflineDownloadManager internal constructor(
     val settingsFlow: StateFlow<OfflineSettings>
         get() = prefs.settingsFlow
 
-    fun bindScope(scope: OfflineScopeKey, endpoint: EndpointSession? = null, deviceId: String = "") {
+    fun bindScope(
+        scope: OfflineScopeKey,
+        endpoint: EndpointSession? = null,
+        deviceId: String = "",
+        startService: Boolean = true,
+    ) {
         if (!scope.isValid) return
-        synchronized(stateLock) {
+        val (workerActive, hasRuntime) = synchronized(stateLock) {
             activeScopeHash = scope.scopeHash
             if (endpoint != null) {
                 runtimes[scope.scopeHash] = ScopeRuntime(scope, endpoint, deviceId)
             }
+            (workerJob?.isActive == true) to (runtimes[scope.scopeHash] != null)
+        }
+        var shouldStartWorker = false
+        if (!workerActive) {
+            val manifests = store.listManifests(scope.scopeHash)
+            val hasOrphanActive = manifests.any {
+                it.status == OfflineDownloadStatus.DOWNLOADING || it.status == OfflineDownloadStatus.QUEUED
+            }
+            if (hasOrphanActive) {
+                val now = wallClockMs()
+                val prePause = if (hasRuntime) checkEnvironmentPreconditions() else OfflinePauseReason.USER
+                if (prePause != null) {
+                    for (item in manifests) {
+                        if (item.status == OfflineDownloadStatus.DOWNLOADING || item.status == OfflineDownloadStatus.QUEUED) {
+                            store.updateManifestIfExists(scope.scopeHash, item.bookId) { latest ->
+                                if (latest.status == OfflineDownloadStatus.DOWNLOADING || latest.status == OfflineDownloadStatus.QUEUED) {
+                                    latest.copy(
+                                        status = OfflineDownloadStatus.PAUSED,
+                                        pauseReason = prePause,
+                                        errorMessage = "",
+                                        updatedAtMs = now.coerceAtLeast(latest.updatedAtMs),
+                                    )
+                                } else {
+                                    latest
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (item in manifests) {
+                        if (item.status == OfflineDownloadStatus.DOWNLOADING) {
+                            store.updateManifestIfExists(scope.scopeHash, item.bookId) { latest ->
+                                if (latest.status == OfflineDownloadStatus.DOWNLOADING) {
+                                    latest.copy(
+                                        status = OfflineDownloadStatus.QUEUED,
+                                        pauseReason = OfflinePauseReason.NONE,
+                                        errorMessage = "",
+                                        updatedAtMs = now.coerceAtLeast(latest.updatedAtMs),
+                                    )
+                                } else {
+                                    latest
+                                }
+                            }
+                        }
+                    }
+                    shouldStartWorker = true
+                }
+            }
         }
         emitSnapshot(scope.scopeHash, force = true)
+        syncNetworkMonitorRegistration()
+        if (shouldStartWorker) {
+            ensureWorkerRunning(startService = startService)
+        }
+    }
+
+    /**
+     * Unbinds [scopeHash] on explicit logout, server switch, or account change: pauses any
+     * active/queued books in that scope and removes its runtime credentials so another account
+     * can never inherit or trigger `409 USER_CONTEXT_MISMATCH` requests for it.
+     */
+    fun unbindScope(scopeHash: String) {
+        if (!OfflinePathSafety.isValidScopeHash(scopeHash)) return
+        val (jobToCancel, clearedActive) = synchronized(stateLock) {
+            runtimes.remove(scopeHash)
+            if (activeScopeHash == scopeHash) {
+                activeScopeHash = ""
+                activeBookId = null
+                val j = workerJob
+                workerJob = null
+                j to true
+            } else {
+                null to false
+            }
+        }
+        jobToCancel?.cancel(PauseRequestedException(OfflinePauseReason.USER))
+        val now = wallClockMs()
+        for (item in store.listManifests(scopeHash)) {
+            if (item.status == OfflineDownloadStatus.DOWNLOADING || item.status == OfflineDownloadStatus.QUEUED) {
+                store.updateManifestIfExists(scopeHash, item.bookId) { latest ->
+                    if (latest.status == OfflineDownloadStatus.DOWNLOADING || latest.status == OfflineDownloadStatus.QUEUED) {
+                        latest.copy(
+                            status = OfflineDownloadStatus.PAUSED,
+                            pauseReason = OfflinePauseReason.USER,
+                            errorMessage = "",
+                            updatedAtMs = now.coerceAtLeast(latest.updatedAtMs),
+                        )
+                    } else {
+                        latest
+                    }
+                }
+            }
+        }
+        if (clearedActive) {
+            val emptySnapshot = OfflineQueueSnapshot(updatedAtMs = now)
+            _queueState.value = emptySnapshot
+            onFrameEmitted?.invoke(emptySnapshot)
+        }
+        syncNetworkMonitorRegistration()
     }
 
     fun currentScopeHash(): String = synchronized(stateLock) { activeScopeHash }
@@ -155,8 +240,9 @@ class OfflineDownloadManager internal constructor(
         }
 
         val net = networkStateProvider()
-        val pausedByWifi = settings.wifiOnly && net != OfflineNetworkState.UNMETERED_WIFI
         val pausedByStorage = store.availableFreeStorageBytes() < settings.minFreeStorageBytes
+        val pausedByWifi = settings.wifiOnly && net != OfflineNetworkState.UNMETERED_WIFI
+        val pausedByNetwork = !settings.wifiOnly && net == OfflineNetworkState.DISCONNECTED
 
         for (req in requests) {
             if (!OfflinePathSafety.isValidId(req.bookId) || req.seriesId.isBlank()) continue
@@ -167,13 +253,13 @@ class OfflineDownloadManager internal constructor(
                 continue
             }
             val initialStatus = when {
-                pausedByStorage -> OfflineDownloadStatus.PAUSED
-                pausedByWifi -> OfflineDownloadStatus.PAUSED
+                pausedByStorage || pausedByWifi || pausedByNetwork -> OfflineDownloadStatus.PAUSED
                 else -> OfflineDownloadStatus.QUEUED
             }
             val initialReason = when {
                 pausedByStorage -> OfflinePauseReason.LOW_STORAGE
                 pausedByWifi -> OfflinePauseReason.WIFI_ONLY
+                pausedByNetwork -> OfflinePauseReason.NETWORK_LOST
                 else -> OfflinePauseReason.NONE
             }
             val manifest = OfflineBookManifest(
@@ -201,13 +287,15 @@ class OfflineDownloadManager internal constructor(
                 updatedAtMs = now,
                 epubFileName = existing?.epubFileName.orEmpty(),
                 epubDownloadPath = req.epubDownloadPath.ifBlank { existing?.epubDownloadPath.orEmpty() },
+                parentBookId = req.parentBookId.ifBlank { existing?.parentBookId.orEmpty() },
             )
             store.writeManifest(manifest)
             enqueued.add(manifest)
         }
 
         emitSnapshot(scope.scopeHash, force = true)
-        if (!pausedByStorage && !pausedByWifi && enqueued.isNotEmpty()) {
+        syncNetworkMonitorRegistration()
+        if (!pausedByStorage && !pausedByWifi && !pausedByNetwork && enqueued.isNotEmpty()) {
             ensureWorkerRunning(startService = startService)
         }
         return enqueued
@@ -215,18 +303,20 @@ class OfflineDownloadManager internal constructor(
 
     fun pauseBook(scopeHash: String, bookId: String, reason: OfflinePauseReason = OfflinePauseReason.USER) {
         if (!OfflinePathSafety.isValidScopeHash(scopeHash) || !OfflinePathSafety.isValidId(bookId)) return
-        val existing = store.readManifest(scopeHash, bookId) ?: return
-        if (existing.status == OfflineDownloadStatus.COMPLETED) return
-        val updated = existing.copy(
-            status = OfflineDownloadStatus.PAUSED,
-            pauseReason = reason,
-            errorMessage = "",
-            updatedAtMs = wallClockMs(),
-        )
-        store.writeManifest(updated)
+        val updated = store.updateManifestIfExists(scopeHash, bookId) { existing ->
+            if (existing.status == OfflineDownloadStatus.COMPLETED) existing
+            else existing.copy(
+                status = OfflineDownloadStatus.PAUSED,
+                pauseReason = reason,
+                errorMessage = "",
+                updatedAtMs = wallClockMs().coerceAtLeast(existing.updatedAtMs),
+            )
+        } ?: return
+        if (updated.status == OfflineDownloadStatus.COMPLETED) return
         val shouldCancel = synchronized(stateLock) {
             activeScopeHash == scopeHash && activeBookId == bookId
         }
+        syncNetworkMonitorRegistration()
         if (shouldCancel) {
             cancelActiveWorkerLockedAndRestart()
         } else {
@@ -246,17 +336,45 @@ class OfflineDownloadManager internal constructor(
         val now = wallClockMs()
         for (item in store.listManifests(scopeHash)) {
             if (item.status == OfflineDownloadStatus.DOWNLOADING || item.status == OfflineDownloadStatus.QUEUED) {
-                store.writeManifest(
-                    item.copy(
-                        status = OfflineDownloadStatus.PAUSED,
-                        pauseReason = reason,
-                        errorMessage = "",
-                        updatedAtMs = now,
-                    ),
-                )
+                store.updateManifestIfExists(scopeHash, item.bookId) { latest ->
+                    if (latest.status == OfflineDownloadStatus.DOWNLOADING || latest.status == OfflineDownloadStatus.QUEUED) {
+                        latest.copy(
+                            status = OfflineDownloadStatus.PAUSED,
+                            pauseReason = reason,
+                            errorMessage = "",
+                            updatedAtMs = now.coerceAtLeast(latest.updatedAtMs),
+                        )
+                    } else {
+                        latest
+                    }
+                }
             }
         }
         emitSnapshot(scopeHash, force = true)
+        syncNetworkMonitorRegistration()
+    }
+
+    /**
+     * Cancels active downloads and deletes all non-completed (queued/downloading/paused/failed)
+     * entries in [scopeHash], preserving already-completed offline comics.
+     */
+    fun cancelAllIncomplete(scopeHash: String = currentScopeHash()): OfflineCleanupResult {
+        if (!OfflinePathSafety.isValidScopeHash(scopeHash)) return OfflineCleanupResult(0, 0L)
+        val jobToCancel = synchronized(stateLock) {
+            if (activeScopeHash == scopeHash) {
+                val j = workerJob
+                workerJob = null
+                activeBookId = null
+                j
+            } else {
+                null
+            }
+        }
+        jobToCancel?.cancel()
+        val result = store.deleteIncompleteBooks(scopeHash)
+        emitSnapshot(scopeHash, force = true)
+        syncNetworkMonitorRegistration()
+        return result
     }
 
     /**
@@ -279,18 +397,23 @@ class OfflineDownloadManager internal constructor(
         for (scopeHash in targetScopes) {
             for (item in store.listManifests(scopeHash)) {
                 if (item.status == OfflineDownloadStatus.DOWNLOADING || item.status == OfflineDownloadStatus.QUEUED) {
-                    store.writeManifest(
-                        item.copy(
-                            status = OfflineDownloadStatus.PAUSED,
-                            pauseReason = OfflinePauseReason.FGS_TIMEOUT,
-                            errorMessage = "",
-                            updatedAtMs = now,
-                        ),
-                    )
+                    store.updateManifestIfExists(scopeHash, item.bookId) { latest ->
+                        if (latest.status == OfflineDownloadStatus.DOWNLOADING || latest.status == OfflineDownloadStatus.QUEUED) {
+                            latest.copy(
+                                status = OfflineDownloadStatus.PAUSED,
+                                pauseReason = OfflinePauseReason.FGS_TIMEOUT,
+                                errorMessage = "",
+                                updatedAtMs = now.coerceAtLeast(latest.updatedAtMs),
+                            )
+                        } else {
+                            latest
+                        }
+                    }
                 }
             }
             emitSnapshot(scopeHash, force = true)
         }
+        syncNetworkMonitorRegistration()
     }
 
     fun resumeBook(
@@ -305,17 +428,18 @@ class OfflineDownloadManager internal constructor(
             activeScopeHash = scope.scopeHash
             runtimes[scope.scopeHash] = ScopeRuntime(scope, endpoint, deviceId)
         }
-        val existing = store.readManifest(scope.scopeHash, bookId) ?: return
-        if (existing.status == OfflineDownloadStatus.COMPLETED) return
-        store.writeManifest(
-            existing.copy(
+        val updated = store.updateManifestIfExists(scope.scopeHash, bookId) { existing ->
+            if (existing.status == OfflineDownloadStatus.COMPLETED) existing
+            else existing.copy(
                 status = OfflineDownloadStatus.QUEUED,
                 pauseReason = OfflinePauseReason.NONE,
                 errorMessage = "",
-                updatedAtMs = wallClockMs(),
-            ),
-        )
+                updatedAtMs = wallClockMs().coerceAtLeast(existing.updatedAtMs),
+            )
+        } ?: return
+        if (updated.status == OfflineDownloadStatus.COMPLETED) return
         emitSnapshot(scope.scopeHash, force = true)
+        syncNetworkMonitorRegistration()
         ensureWorkerRunning(startService = startService)
     }
 
@@ -326,32 +450,53 @@ class OfflineDownloadManager internal constructor(
         onlyReason: OfflinePauseReason? = null,
         startService: Boolean = true,
     ): Int {
+        val reasons = onlyReason?.let { setOf(it) }
+        return resumeByReasons(scope, endpoint, deviceId, reasons, startService)
+    }
+
+    private fun resumeByReasons(
+        scope: OfflineScopeKey,
+        endpoint: EndpointSession,
+        deviceId: String = "",
+        onlyReasons: Set<OfflinePauseReason>? = null,
+        startService: Boolean = true,
+    ): Int {
         if (!scope.isValid) return 0
         synchronized(stateLock) {
             activeScopeHash = scope.scopeHash
             runtimes[scope.scopeHash] = ScopeRuntime(scope, endpoint, deviceId)
         }
         var count = 0
+        var hasQueued = false
         val now = wallClockMs()
         for (item in store.listManifests(scope.scopeHash)) {
+            if (item.status == OfflineDownloadStatus.QUEUED) {
+                hasQueued = true
+                continue
+            }
             val eligible = when {
-                onlyReason != null -> item.status == OfflineDownloadStatus.PAUSED && item.pauseReason == onlyReason
+                onlyReasons != null -> item.status == OfflineDownloadStatus.PAUSED && item.pauseReason in onlyReasons
                 else -> item.status == OfflineDownloadStatus.PAUSED || item.status == OfflineDownloadStatus.FAILED
             }
             if (eligible) {
-                store.writeManifest(
-                    item.copy(
+                val res = store.updateManifestIfExists(scope.scopeHash, item.bookId) { latest ->
+                    if (latest.status == OfflineDownloadStatus.COMPLETED) latest
+                    else latest.copy(
                         status = OfflineDownloadStatus.QUEUED,
                         pauseReason = OfflinePauseReason.NONE,
                         errorMessage = "",
-                        updatedAtMs = now,
-                    ),
-                )
-                count++
+                        updatedAtMs = now.coerceAtLeast(latest.updatedAtMs),
+                    )
+                }
+                if (res != null && res.status == OfflineDownloadStatus.QUEUED) {
+                    count++
+                    hasQueued = true
+                }
             }
         }
         emitSnapshot(scope.scopeHash, force = true)
-        if (count > 0) {
+        syncNetworkMonitorRegistration()
+        if (count > 0 || hasQueued) {
             ensureWorkerRunning(startService = startService)
         }
         return count
@@ -371,6 +516,7 @@ class OfflineDownloadManager internal constructor(
         }
         val freed = store.deleteBook(scopeHash, bookId)
         emitSnapshot(scopeHash, force = true)
+        syncNetworkMonitorRegistration()
         if (wasActive) {
             ensureWorkerRunning(startService = false)
         }
@@ -387,6 +533,7 @@ class OfflineDownloadManager internal constructor(
         }
         val result = store.deleteSeries(scopeHash, seriesId)
         emitSnapshot(scopeHash, force = true)
+        syncNetworkMonitorRegistration()
         return result
     }
 
@@ -400,21 +547,57 @@ class OfflineDownloadManager internal constructor(
         pauseAll(scopeHash, OfflinePauseReason.USER)
         val result = store.clearScope(scopeHash)
         emitSnapshot(scopeHash, force = true)
+        syncNetworkMonitorRegistration()
         return result
     }
 
     fun setQualityMode(mode: OfflineQualityMode): OfflineSettings =
         prefs.update { it.copy(qualityMode = mode) }
 
-    fun setWifiOnly(enabled: Boolean): OfflineSettings {
+    fun setWifiOnly(enabled: Boolean, startService: Boolean = true): OfflineSettings {
         val updated = prefs.update { it.copy(wifiOnly = enabled) }
         val net = networkStateProvider()
-        if (enabled && net != OfflineNetworkState.UNMETERED_WIFI) {
-            val scopeHash = currentScopeHash()
-            if (OfflinePathSafety.isValidScopeHash(scopeHash)) {
+        val scopeHash = currentScopeHash()
+        if (OfflinePathSafety.isValidScopeHash(scopeHash)) {
+            if (enabled && net != OfflineNetworkState.UNMETERED_WIFI) {
                 pauseAll(scopeHash, OfflinePauseReason.WIFI_ONLY)
+            } else if (!enabled) {
+                if (net == OfflineNetworkState.UNMETERED_WIFI || net == OfflineNetworkState.METERED) {
+                    val runtime = synchronized(stateLock) { runtimes[scopeHash] }
+                    if (runtime != null) {
+                        resumeByReasons(
+                            scope = runtime.scopeKey,
+                            endpoint = runtime.endpoint,
+                            deviceId = runtime.deviceId,
+                            onlyReasons = setOf(OfflinePauseReason.WIFI_ONLY, OfflinePauseReason.NETWORK_LOST),
+                            startService = startService,
+                        )
+                    }
+                } else {
+                    // Disconnected while turning off wifiOnly: reclassify WIFI_ONLY -> NETWORK_LOST
+                    // so returning to either cellular or Wi-Fi will auto-resume.
+                    val now = wallClockMs()
+                    var changed = false
+                    for (item in store.listManifests(scopeHash)) {
+                        if (item.status == OfflineDownloadStatus.PAUSED && item.pauseReason == OfflinePauseReason.WIFI_ONLY) {
+                            store.updateManifestIfExists(scopeHash, item.bookId) { latest ->
+                                if (latest.status == OfflineDownloadStatus.PAUSED && latest.pauseReason == OfflinePauseReason.WIFI_ONLY) {
+                                    latest.copy(
+                                        pauseReason = OfflinePauseReason.NETWORK_LOST,
+                                        updatedAtMs = now.coerceAtLeast(latest.updatedAtMs),
+                                    )
+                                } else {
+                                    latest
+                                }
+                            }
+                            changed = true
+                        }
+                    }
+                    if (changed) emitSnapshot(scopeHash, force = true)
+                }
             }
         }
+        syncNetworkMonitorRegistration()
         return updated
     }
 
@@ -426,41 +609,131 @@ class OfflineDownloadManager internal constructor(
 
     /**
      * Called when leaving a volume in `NativeReaderActivity`. If `autoDeleteCompleted` is enabled
-     * and the book is completed, deletes its offline cache cleanly.
+     * and the persisted manifest is marked `readCompleted == true`, deletes its offline cache cleanly.
      */
     fun onBookReadingSessionClosed(scopeHash: String, bookId: String, readCompleted: Boolean): Boolean {
         if (!readCompleted || !prefs.load().autoDeleteCompleted) return false
         if (!OfflinePathSafety.isValidScopeHash(scopeHash) || !OfflinePathSafety.isValidId(bookId)) return false
         val existing = store.readManifest(scopeHash, bookId) ?: return false
-        if (existing.status != OfflineDownloadStatus.COMPLETED) return false
+        if (existing.status != OfflineDownloadStatus.COMPLETED || !existing.readCompleted) return false
         store.deleteBook(scopeHash, bookId)
         emitSnapshot(scopeHash, force = true)
         return true
     }
 
     /**
-     * Invoked by [OfflineDownloadService] connectivity callback or tests when network status changes.
-     * - Under `wifiOnly`, switching to cellular/disconnected pauses active jobs with `WIFI_ONLY`.
-     * - Returning to unmetered Wi-Fi automatically resumes tasks paused with `WIFI_ONLY`.
+     * Mirrors remote book read states from online bookshelf responses into matching local offline
+     * manifests so cross-device completed books become eligible for "Clear Read Cache".
+     * Skips any book with unsent local offline progress in [skipBookIds].
+     */
+    fun syncRemoteBookReadStates(
+        scopeHash: String,
+        states: List<OfflineRemoteBookReadState>,
+        skipBookIds: Set<String> = emptySet(),
+    ) {
+        if (!OfflinePathSafety.isValidScopeHash(scopeHash) || states.isEmpty()) return
+        val snapshot = _queueState.value
+        val existingMap = if (snapshot.scopeHash == scopeHash) snapshot.statusMap() else null
+        val candidates = states.filter { state ->
+            if (state.bookId in skipBookIds) return@filter false
+            if (existingMap != null) {
+                val m = existingMap[state.bookId]
+                m != null && (m.readCompleted != state.readCompleted ||
+                    (state.lastReadPage > 0 && m.lastReadPage != state.lastReadPage))
+            } else {
+                true
+            }
+        }
+        if (candidates.isEmpty()) return
+        workerScope.launch {
+            var changed = false
+            for (state in candidates) {
+                val existing = store.readManifest(scopeHash, state.bookId) ?: continue
+                val targetPage = if (state.lastReadPage > 0) state.lastReadPage else existing.lastReadPage.coerceAtLeast(1)
+                if (existing.readCompleted != state.readCompleted || existing.lastReadPage != targetPage) {
+                    store.updateReadingProgress(scopeHash, state.bookId, targetPage, state.readCompleted)
+                    changed = true
+                }
+            }
+            if (changed && currentScopeHash() == scopeHash) {
+                emitSnapshot(scopeHash, force = true)
+            }
+        }
+    }
+
+    /**
+     * Invoked by process-wide connectivity callback or tests when network status changes.
+     * - Under `wifiOnly`, cellular/disconnected pauses active jobs with `WIFI_ONLY`.
+     * - Without `wifiOnly`, disconnected pauses active jobs with `NETWORK_LOST`.
+     * - Returning to unmetered Wi-Fi auto-resumes `WIFI_ONLY` and `NETWORK_LOST`.
+     * - Returning to metered cellular when `!wifiOnly` auto-resumes `NETWORK_LOST` (and `WIFI_ONLY`).
      */
     fun onNetworkStateChanged(newState: OfflineNetworkState, startService: Boolean = true) {
         val settings = prefs.load()
         val scopeHash = currentScopeHash()
-        if (!OfflinePathSafety.isValidScopeHash(scopeHash)) return
-        if (settings.wifiOnly && newState != OfflineNetworkState.UNMETERED_WIFI) {
-            pauseAll(scopeHash, OfflinePauseReason.WIFI_ONLY)
+        if (!OfflinePathSafety.isValidScopeHash(scopeHash)) {
+            syncNetworkMonitorRegistration()
             return
         }
-        if (newState == OfflineNetworkState.UNMETERED_WIFI) {
-            val runtime = synchronized(stateLock) { runtimes[scopeHash] } ?: return
-            resumeAll(
-                scope = runtime.scopeKey,
-                endpoint = runtime.endpoint,
-                deviceId = runtime.deviceId,
-                onlyReason = OfflinePauseReason.WIFI_ONLY,
-                startService = startService,
-            )
+        when {
+            newState == OfflineNetworkState.DISCONNECTED -> {
+                val reason = if (settings.wifiOnly) OfflinePauseReason.WIFI_ONLY else OfflinePauseReason.NETWORK_LOST
+                pauseAll(scopeHash, reason)
+            }
+            settings.wifiOnly && newState != OfflineNetworkState.UNMETERED_WIFI -> {
+                pauseAll(scopeHash, OfflinePauseReason.WIFI_ONLY)
+            }
+            newState == OfflineNetworkState.UNMETERED_WIFI -> {
+                val runtime = synchronized(stateLock) { runtimes[scopeHash] }
+                if (runtime != null) {
+                    resumeByReasons(
+                        scope = runtime.scopeKey,
+                        endpoint = runtime.endpoint,
+                        deviceId = runtime.deviceId,
+                        onlyReasons = setOf(OfflinePauseReason.WIFI_ONLY, OfflinePauseReason.NETWORK_LOST),
+                        startService = startService,
+                    )
+                }
+            }
+            newState == OfflineNetworkState.METERED && !settings.wifiOnly -> {
+                val runtime = synchronized(stateLock) { runtimes[scopeHash] }
+                if (runtime != null) {
+                    resumeByReasons(
+                        scope = runtime.scopeKey,
+                        endpoint = runtime.endpoint,
+                        deviceId = runtime.deviceId,
+                        onlyReasons = setOf(OfflinePauseReason.NETWORK_LOST, OfflinePauseReason.WIFI_ONLY),
+                        startService = startService,
+                    )
+                }
+            }
         }
+        syncNetworkMonitorRegistration()
+    }
+
+    internal fun releaseNetworkMonitor() {
+        runCatching { networkMonitorHook?.setMonitoring(false) }
+    }
+
+    private fun syncNetworkMonitorRegistration() {
+        val hook = networkMonitorHook ?: return
+        val boundHashes = synchronized(stateLock) { runtimes.keys.toList() }
+        var needsMonitor = false
+        for (hash in boundHashes) {
+            val items = store.listManifests(hash)
+            if (items.any {
+                    it.status == OfflineDownloadStatus.QUEUED ||
+                        it.status == OfflineDownloadStatus.DOWNLOADING ||
+                        (it.status == OfflineDownloadStatus.PAUSED &&
+                            (it.pauseReason == OfflinePauseReason.WIFI_ONLY ||
+                                it.pauseReason == OfflinePauseReason.NETWORK_LOST))
+                }
+            ) {
+                needsMonitor = true
+                break
+            }
+        }
+        runCatching { hook.setMonitoring(needsMonitor) }
     }
 
     /** Suspends until the active worker loop finishes (for deterministic tests). */
@@ -504,40 +777,46 @@ class OfflineDownloadManager internal constructor(
     }
 
     private suspend fun runQueueLoop() {
-        try {
-            while (true) {
-                coroutineContext.ensureActive()
-                val nextJob = pickNextQueuedBook() ?: break
-                val (runtime, manifest) = nextJob
-                val prePause = checkEnvironmentPreconditions()
-                if (prePause != null) {
-                    pauseRemainingQueue(runtime.scopeKey.scopeHash, prePause)
-                    break
-                }
-                synchronized(stateLock) {
-                    activeScopeHash = runtime.scopeKey.scopeHash
-                    activeBookId = manifest.bookId
-                }
-                try {
-                    processSingleBook(runtime, manifest)
-                } finally {
+        queueLoopMutex.withLock {
+            try {
+                while (true) {
+                    coroutineContext.ensureActive()
+                    val nextJob = pickNextQueuedBook() ?: break
+                    val (runtime, manifest) = nextJob
+                    val prePause = checkEnvironmentPreconditions()
+                    if (prePause != null) {
+                        pauseRemainingQueue(runtime.scopeKey.scopeHash, prePause)
+                        break
+                    }
                     synchronized(stateLock) {
-                        if (activeBookId == manifest.bookId) {
-                            activeBookId = null
+                        activeScopeHash = runtime.scopeKey.scopeHash
+                        activeBookId = manifest.bookId
+                    }
+                    try {
+                        processSingleBook(runtime, manifest)
+                    } catch (pause: PauseRequestedException) {
+                        pauseRemainingQueue(runtime.scopeKey.scopeHash, pause.reason)
+                        break
+                    } finally {
+                        synchronized(stateLock) {
+                            if (activeBookId == manifest.bookId) {
+                                activeBookId = null
+                            }
                         }
                     }
                 }
-            }
-        } finally {
-            val scopeHash = synchronized(stateLock) {
-                if (workerJob === coroutineContext[Job]) {
-                    workerJob = null
+            } finally {
+                val scopeHash = synchronized(stateLock) {
+                    if (workerJob === coroutineContext[Job]) {
+                        workerJob = null
+                    }
+                    activeBookId = null
+                    activeScopeHash
                 }
-                activeBookId = null
-                activeScopeHash
-            }
-            if (OfflinePathSafety.isValidScopeHash(scopeHash)) {
-                emitSnapshot(scopeHash, force = true)
+                if (OfflinePathSafety.isValidScopeHash(scopeHash)) {
+                    emitSnapshot(scopeHash, force = true)
+                }
+                syncNetworkMonitorRegistration()
             }
         }
     }
@@ -569,27 +848,41 @@ class OfflineDownloadManager internal constructor(
             return OfflinePauseReason.LOW_STORAGE
         }
         val net = networkStateProvider()
+        if (net == OfflineNetworkState.DISCONNECTED) {
+            return if (settings.wifiOnly) OfflinePauseReason.WIFI_ONLY else OfflinePauseReason.NETWORK_LOST
+        }
         if (settings.wifiOnly && net != OfflineNetworkState.UNMETERED_WIFI) {
             return OfflinePauseReason.WIFI_ONLY
         }
-        if (net == OfflineNetworkState.DISCONNECTED) {
-            return OfflinePauseReason.WIFI_ONLY
-        }
         return null
+    }
+
+    private fun ensureRoomForBytes(expectedLength: Long) {
+        if (expectedLength <= 0L) return
+        val minFloor = prefs.load().minFreeStorageBytes
+        val freeBytes = store.availableFreeStorageBytes()
+        if (freeBytes == Long.MAX_VALUE) return
+        if (freeBytes < minFloor || (freeBytes - minFloor) < expectedLength) {
+            throw PauseRequestedException(OfflinePauseReason.LOW_STORAGE)
+        }
     }
 
     private fun pauseRemainingQueue(scopeHash: String, reason: OfflinePauseReason) {
         val now = wallClockMs()
         for (item in store.listManifests(scopeHash)) {
             if (item.status == OfflineDownloadStatus.DOWNLOADING || item.status == OfflineDownloadStatus.QUEUED) {
-                store.writeManifest(
-                    item.copy(
-                        status = OfflineDownloadStatus.PAUSED,
-                        pauseReason = reason,
-                        errorMessage = "",
-                        updatedAtMs = now,
-                    ),
-                )
+                store.updateManifestIfExists(scopeHash, item.bookId) { latest ->
+                    if (latest.status == OfflineDownloadStatus.DOWNLOADING || latest.status == OfflineDownloadStatus.QUEUED) {
+                        latest.copy(
+                            status = OfflineDownloadStatus.PAUSED,
+                            pauseReason = reason,
+                            errorMessage = "",
+                            updatedAtMs = now.coerceAtLeast(latest.updatedAtMs),
+                        )
+                    } else {
+                        latest
+                    }
+                }
             }
         }
         emitSnapshot(scopeHash, force = true)
@@ -597,13 +890,19 @@ class OfflineDownloadManager internal constructor(
 
     private suspend fun processSingleBook(runtime: ScopeRuntime, initialManifest: OfflineBookManifest) {
         val scopeHash = runtime.scopeKey.scopeHash
-        var manifest = initialManifest.copy(
-            status = OfflineDownloadStatus.DOWNLOADING,
-            pauseReason = OfflinePauseReason.NONE,
-            errorMessage = "",
-            updatedAtMs = wallClockMs(),
-        )
-        store.writeManifest(manifest)
+        val manifest = store.updateManifestIfExists(scopeHash, initialManifest.bookId) { existing ->
+            if (existing.status == OfflineDownloadStatus.COMPLETED || existing.status == OfflineDownloadStatus.PAUSED) {
+                existing
+            } else {
+                existing.copy(
+                    status = OfflineDownloadStatus.DOWNLOADING,
+                    pauseReason = OfflinePauseReason.NONE,
+                    errorMessage = "",
+                    updatedAtMs = wallClockMs().coerceAtLeast(existing.updatedAtMs),
+                )
+            }
+        } ?: return
+        if (manifest.status != OfflineDownloadStatus.DOWNLOADING) return
         // Guarantee first frame emission on book start.
         emitSnapshot(scopeHash, force = true)
 
@@ -615,37 +914,41 @@ class OfflineDownloadManager internal constructor(
             }
             downloadComicPages(runtime, manifest)
         } catch (pause: PauseRequestedException) {
-            val latest = store.readManifest(scopeHash, manifest.bookId) ?: manifest
-            if (latest.status != OfflineDownloadStatus.COMPLETED) {
-                store.writeManifest(
+            store.updateManifestIfExists(scopeHash, manifest.bookId) { latest ->
+                if (latest.status == OfflineDownloadStatus.DOWNLOADING || latest.status == OfflineDownloadStatus.QUEUED) {
                     latest.copy(
                         status = OfflineDownloadStatus.PAUSED,
                         pauseReason = pause.reason,
                         bytesOnDisk = store.recomputeBookBytesOnDisk(scopeHash, manifest.bookId),
-                        updatedAtMs = wallClockMs(),
-                    ),
-                )
+                        updatedAtMs = wallClockMs().coerceAtLeast(latest.updatedAtMs),
+                    )
+                } else {
+                    latest
+                }
             }
             emitSnapshot(scopeHash, force = true)
             throw pause
         } catch (ce: CancellationException) {
             throw ce
         } catch (error: Throwable) {
-            val latest = store.readManifest(scopeHash, manifest.bookId) ?: manifest
             val message = when (error) {
                 is TofuCertificateUntrustedException -> AppStrings.tr("服务器证书尚未受信任，请重新连接后核对证书")
-                is NonRetryableHttpException -> error.message ?: AppStrings.trf("下载失败（HTTP %d）", error.statusCode)
+                is OfflineNonRetryableHttpException -> error.message ?: AppStrings.trf("下载失败（HTTP %d）", error.statusCode)
                 else -> error.message?.takeIf { it.isNotBlank() } ?: AppStrings.tr("请检查网络连接后重试")
             }
-            store.writeManifest(
-                latest.copy(
-                    status = OfflineDownloadStatus.FAILED,
-                    pauseReason = OfflinePauseReason.NONE,
-                    errorMessage = message,
-                    bytesOnDisk = store.recomputeBookBytesOnDisk(scopeHash, manifest.bookId),
-                    updatedAtMs = wallClockMs(),
-                ),
-            )
+            store.updateManifestIfExists(scopeHash, manifest.bookId) { latest ->
+                if (latest.status == OfflineDownloadStatus.DOWNLOADING) {
+                    latest.copy(
+                        status = OfflineDownloadStatus.FAILED,
+                        pauseReason = OfflinePauseReason.NONE,
+                        errorMessage = message,
+                        bytesOnDisk = store.recomputeBookBytesOnDisk(scopeHash, manifest.bookId),
+                        updatedAtMs = wallClockMs().coerceAtLeast(latest.updatedAtMs),
+                    )
+                } else {
+                    latest
+                }
+            }
             // Guarantee terminal frame on failure.
             emitSnapshot(scopeHash, force = true)
         }
@@ -656,10 +959,14 @@ class OfflineDownloadManager internal constructor(
         var manifest = startManifest
         val pagesFetch = try {
             fetchPagesListWithRetry(runtime, manifest.bookId)
-        } catch (httpErr: NonRetryableHttpException) {
+        } catch (httpErr: OfflineNonRetryableHttpException) {
             if (httpErr.statusCode == 422 && httpErr.errorCode.equals("EPUB_REFLOW_UNSUPPORTED", ignoreCase = true)) {
-                manifest = manifest.copy(mediaKind = OfflineMediaKind.EPUB_REFLOW, updatedAtMs = wallClockMs())
-                store.writeManifest(manifest)
+                manifest = store.updateManifestIfDownloading(scopeHash, manifest.bookId) { latest ->
+                    latest.copy(
+                        mediaKind = OfflineMediaKind.EPUB_REFLOW,
+                        updatedAtMs = wallClockMs().coerceAtLeast(latest.updatedAtMs),
+                    )
+                } ?: throw CancellationException("Book no longer downloading")
                 downloadReflowEpub(runtime, manifest)
                 return
             }
@@ -686,20 +993,20 @@ class OfflineDownloadManager internal constructor(
         }
 
         val totalPages = pageSpecs.size
-        manifest = manifest.copy(
-            totalPages = totalPages,
-            downloadedPages = completedRecords.size,
-            readingDirection = directionHint.ifBlank { manifest.readingDirection },
-            bytesOnDisk = store.recomputeBookBytesOnDisk(scopeHash, manifest.bookId),
-            updatedAtMs = wallClockMs(),
-        )
-        store.writeManifest(manifest)
+        val initialBytes = store.recomputeBookBytesOnDisk(scopeHash, manifest.bookId)
+        manifest = store.updateManifestIfDownloading(scopeHash, manifest.bookId) { latest ->
+            latest.copy(
+                totalPages = totalPages,
+                downloadedPages = completedRecords.size,
+                readingDirection = directionHint.ifBlank { latest.readingDirection },
+                bytesOnDisk = initialBytes,
+                updatedAtMs = wallClockMs().coerceAtLeast(latest.updatedAtMs),
+            )
+        } ?: throw CancellationException("Book no longer downloading")
         emitSnapshot(scopeHash, force = true)
 
         val missingSpecs = pageSpecs.filter { !completedRecords.containsKey(it.number) }
-        val completedCounter = AtomicInteger(completedRecords.size)
         val pagesSinceStorageCheck = AtomicInteger(0)
-        val totalBytesCounter = AtomicLong(manifest.bytesOnDisk)
         val semaphore = Semaphore(pageConcurrency.coerceIn(1, MAX_PAGE_CONCURRENCY))
 
         coroutineScope {
@@ -716,18 +1023,9 @@ class OfflineDownloadManager internal constructor(
                             spec = spec,
                             qualityMode = manifest.qualityMode,
                         )
-                        val doneCount = synchronized(recordsLock) {
+                        synchronized(recordsLock) {
                             completedRecords[record.number] = record
-                            completedRecords.size
                         }
-                        completedCounter.set(doneCount)
-                        val newBytes = totalBytesCounter.addAndGet(record.sizeBytes)
-                        val updated = manifest.copy(
-                            downloadedPages = doneCount,
-                            bytesOnDisk = newBytes,
-                            updatedAtMs = wallClockMs(),
-                        )
-                        store.writeManifest(updated)
                         emitSnapshot(scopeHash, force = false)
                     }
                 }
@@ -735,12 +1033,13 @@ class OfflineDownloadManager internal constructor(
             tasks.awaitAll()
         }
 
+        coroutineContext.ensureActive()
         val orderedRecords = ArrayList<OfflinePageRecord>(pageSpecs.size)
         for (spec in pageSpecs) {
             val rec = completedRecords[spec.number] ?: throw IOException(AppStrings.tr("下载的文件不完整"))
             orderedRecords.add(rec)
         }
-        store.writePagesIndex(
+        val wroteIndex = store.writePagesIndexIfDownloading(
             scopeHash,
             OfflinePagesIndex(
                 bookId = manifest.bookId,
@@ -748,19 +1047,19 @@ class OfflineDownloadManager internal constructor(
                 pages = orderedRecords,
             ),
         )
+        if (!wroteIndex) throw CancellationException("Book no longer downloading")
 
         // Fallback cover from page 1 if server thumbnail was unavailable.
         val coverTarget = store.coverFile(scopeHash, manifest.bookId, manifest.coverFile)
         if (!coverTarget.isFile || coverTarget.length() <= 0L) {
             val firstPageFile = runCatching { store.pageFile(scopeHash, manifest.bookId, orderedRecords.first()) }.getOrNull()
             if (firstPageFile != null && firstPageFile.isFile && firstPageFile.length() in 1L..MAX_FALLBACK_COVER_BYTES) {
-                runCatching { store.writeCoverBytes(scopeHash, manifest.bookId, firstPageFile.readBytes()) }
+                runCatching { store.writeCoverBytesIfExists(scopeHash, manifest.bookId, firstPageFile.readBytes()) }
             }
         }
 
         val finalBytes = store.recomputeBookBytesOnDisk(scopeHash, manifest.bookId)
-        val latest = store.readManifest(scopeHash, manifest.bookId) ?: manifest
-        store.writeManifest(
+        store.updateManifestIfDownloading(scopeHash, manifest.bookId) { latest ->
             latest.copy(
                 totalPages = totalPages,
                 downloadedPages = totalPages,
@@ -769,9 +1068,9 @@ class OfflineDownloadManager internal constructor(
                 pauseReason = OfflinePauseReason.NONE,
                 errorMessage = "",
                 readingDirection = directionHint.ifBlank { latest.readingDirection },
-                updatedAtMs = wallClockMs(),
-            ),
-        )
+                updatedAtMs = wallClockMs().coerceAtLeast(latest.updatedAtMs),
+            )
+        } ?: throw CancellationException("Book no longer downloading")
         // Guarantee terminal frame on completion.
         emitSnapshot(scopeHash, force = true)
     }
@@ -785,7 +1084,8 @@ class OfflineDownloadManager internal constructor(
                 bookId = startManifest.bookId,
                 explicitDownloadPath = startManifest.epubDownloadPath,
             )
-            val partFile = store.createEpubPartFile(scopeHash, startManifest.bookId)
+            val partFile = store.createEpubPartFileIfDownloading(scopeHash, startManifest.bookId)
+                ?: throw CancellationException("Book no longer downloading")
             var resolvedName = ""
             try {
                 executeWithRetry {
@@ -797,17 +1097,22 @@ class OfflineDownloadManager internal constructor(
                         ServerHttp.acceptCookies(runtime.endpoint, url, response.headers.toMultimap())
                         val status = response.code
                         if (status !in 200..299) {
-                            throw classifyHttpFailure(status, response.body?.let { readBoundedUtf8(it.byteStream(), 8192) }.orEmpty())
+                            throw OfflineHttpTransfer.classifyHttpFailure(
+                                status,
+                                response.body?.let { OfflineHttpTransfer.readBoundedUtf8(it.byteStream(), 8192) }.orEmpty(),
+                            )
                         }
                         val body = response.body ?: throw IOException(AppStrings.tr("服务端未返回文件内容"))
                         val expectedLength = body.contentLength()
                         if (expectedLength > MAX_EPUB_BYTES) throw IOException(AppStrings.tr("下载文件体积超出限制"))
+                        ensureRoomForBytes(expectedLength)
                         val disposition = response.header("Content-Disposition")
                         resolvedName = DownloadFileNameResolver.resolveEpubFileName(
                             disposition,
                             startManifest.bookTitle.ifBlank { startManifest.bookId },
                         )
                         var written = 0L
+                        var bytesSinceStorageCheck = 0L
                         body.byteStream().use { input ->
                             FileOutputStream(partFile).buffered().use { output ->
                                 val buf = ByteArray(STREAM_BUFFER_BYTES)
@@ -817,6 +1122,11 @@ class OfflineDownloadManager internal constructor(
                                     if (n == -1) break
                                     written += n
                                     if (written > MAX_EPUB_BYTES) throw IOException(AppStrings.tr("下载文件体积超出限制"))
+                                    bytesSinceStorageCheck += n
+                                    if (bytesSinceStorageCheck >= STREAM_STORAGE_CHECK_INTERVAL_BYTES) {
+                                        bytesSinceStorageCheck = 0L
+                                        checkEnvironmentPreconditions()?.let { throw PauseRequestedException(it) }
+                                    }
                                     output.write(buf, 0, n)
                                 }
                                 output.flush()
@@ -830,30 +1140,21 @@ class OfflineDownloadManager internal constructor(
                         }
                     }
                 }
-                store.commitEpubPartFile(scopeHash, startManifest.bookId, partFile)
+                coroutineContext.ensureActive()
+                store.commitEpubAndCompleteIfDownloading(
+                    scopeHash = scopeHash,
+                    bookId = startManifest.bookId,
+                    partFile = partFile,
+                    epubFileName = resolvedName,
+                    nowMs = wallClockMs(),
+                ) ?: throw CancellationException("Book no longer downloading")
             } catch (t: Throwable) {
                 runCatching { partFile.delete() }
                 throw t
             }
-            val finalBytes = store.recomputeBookBytesOnDisk(scopeHash, startManifest.bookId)
-            val latest = store.readManifest(scopeHash, startManifest.bookId) ?: startManifest
-            store.writeManifest(
-                latest.copy(
-                    mediaKind = OfflineMediaKind.EPUB_REFLOW,
-                    totalPages = 1,
-                    downloadedPages = 1,
-                    bytesOnDisk = finalBytes,
-                    status = OfflineDownloadStatus.COMPLETED,
-                    pauseReason = OfflinePauseReason.NONE,
-                    errorMessage = "",
-                    epubFileName = resolvedName.ifBlank { "${startManifest.bookId}.epub" },
-                    updatedAtMs = wallClockMs(),
-                ),
-            )
         } else {
             val finalBytes = store.recomputeBookBytesOnDisk(scopeHash, startManifest.bookId)
-            val latest = store.readManifest(scopeHash, startManifest.bookId) ?: startManifest
-            store.writeManifest(
+            store.updateManifestIfDownloading(scopeHash, startManifest.bookId) { latest ->
                 latest.copy(
                     mediaKind = OfflineMediaKind.EPUB_REFLOW,
                     totalPages = 1,
@@ -862,9 +1163,9 @@ class OfflineDownloadManager internal constructor(
                     status = OfflineDownloadStatus.COMPLETED,
                     pauseReason = OfflinePauseReason.NONE,
                     errorMessage = "",
-                    updatedAtMs = wallClockMs(),
-                ),
-            )
+                    updatedAtMs = wallClockMs().coerceAtLeast(latest.updatedAtMs),
+                )
+            } ?: throw CancellationException("Book no longer downloading")
         }
         emitSnapshot(scopeHash, force = true)
     }
@@ -887,7 +1188,7 @@ class OfflineDownloadManager internal constructor(
             val status = response.code
             val raw = response.body?.let { ServerHttp.readText(it.byteStream(), MAX_JSON_BYTES) }.orEmpty()
             if (status !in 200..299) {
-                throw classifyHttpFailure(status, raw)
+                throw OfflineHttpTransfer.classifyHttpFailure(status, raw)
             }
             val directionHint = response.header("X-FK115-Reading-Direction").orEmpty().trim()
             val array = JSONArray(raw)
@@ -918,7 +1219,8 @@ class OfflineDownloadManager internal constructor(
     ): OfflinePageRecord = executeWithRetry {
         val url = OfflineBatchPlanner.buildPageImageUrl(runtime.endpoint.origin, bookId, spec.number, qualityMode)
         val scopeHash = runtime.scopeKey.scopeHash
-        val partFile = store.createPagePartFile(scopeHash, bookId, spec.number)
+        val partFile = store.createPagePartFileIfDownloading(scopeHash, bookId, spec.number)
+            ?: throw CancellationException("Book no longer downloading")
         try {
             val (ext, mime, writtenBytes) = httpClientProvider()
                 .newCall(buildAuthedGetRequest(runtime, url, accept = "image/*, application/octet-stream"))
@@ -926,16 +1228,18 @@ class OfflineDownloadManager internal constructor(
                     ServerHttp.acceptCookies(runtime.endpoint, url, response.headers.toMultimap())
                     val status = response.code
                     if (status !in 200..299) {
-                        val errSnippet = response.body?.let { readBoundedUtf8(it.byteStream(), 8192) }.orEmpty()
-                        throw classifyHttpFailure(status, errSnippet)
+                        val errSnippet = response.body?.let { OfflineHttpTransfer.readBoundedUtf8(it.byteStream(), 8192) }.orEmpty()
+                        throw OfflineHttpTransfer.classifyHttpFailure(status, errSnippet)
                     }
                     val body = response.body ?: throw IOException(AppStrings.tr("服务端未返回文件内容"))
                     val expectedLen = body.contentLength()
                     if (expectedLen > MAX_PAGE_BYTES) throw IOException(AppStrings.tr("下载文件体积超出限制"))
+                    ensureRoomForBytes(expectedLen)
                     val contentType = response.header("Content-Type")
                     val header = ByteArray(16)
                     var headerRead = 0
                     var totalWritten = 0L
+                    var bytesSinceStorageCheck = 0L
 
                     body.byteStream().use { input ->
                         FileOutputStream(partFile).buffered().use { output ->
@@ -951,6 +1255,11 @@ class OfflineDownloadManager internal constructor(
                                 }
                                 totalWritten += count
                                 if (totalWritten > MAX_PAGE_BYTES) throw IOException(AppStrings.tr("下载文件体积超出限制"))
+                                bytesSinceStorageCheck += count
+                                if (bytesSinceStorageCheck >= STREAM_STORAGE_CHECK_INTERVAL_BYTES) {
+                                    bytesSinceStorageCheck = 0L
+                                    checkEnvironmentPreconditions()?.let { throw PauseRequestedException(it) }
+                                }
                                 output.write(buf, 0, count)
                             }
                             output.flush()
@@ -969,15 +1278,20 @@ class OfflineDownloadManager internal constructor(
                     )
                     Triple(resolvedExt, resolvedMime, totalWritten)
                 }
-            val finalFile = store.commitPagePartFile(scopeHash, bookId, spec.number, ext, partFile)
-            OfflinePageRecord(
-                number = spec.number,
-                fileName = finalFile.name,
+            coroutineContext.ensureActive()
+            val committed = store.commitPageAndUpdateProgressIfDownloading(
+                scopeHash = scopeHash,
+                bookId = bookId,
+                pageNumber = spec.number,
+                extension = ext,
+                partFile = partFile,
                 mediaType = mime,
                 width = spec.width,
                 height = spec.height,
-                sizeBytes = writtenBytes,
-            )
+                writtenBytes = writtenBytes,
+                nowMs = wallClockMs(),
+            ) ?: throw CancellationException("Book no longer downloading")
+            committed.first
         } catch (t: Throwable) {
             runCatching { partFile.delete() }
             throw t
@@ -997,11 +1311,11 @@ class OfflineDownloadManager internal constructor(
                 httpClientProvider().newCall(buildAuthedGetRequest(runtime, url, accept = "image/*")).executeCancellable { resp ->
                     if (resp.code != 200) return@executeCancellable null
                     val body = resp.body ?: return@executeCancellable null
-                    readBoundedBytes(body.byteStream(), MAX_FALLBACK_COVER_BYTES)
+                    OfflineHttpTransfer.readBoundedBytes(body.byteStream(), MAX_FALLBACK_COVER_BYTES)
                 }
             }.getOrNull()
             if (bytes != null && bytes.isNotEmpty()) {
-                runCatching { store.writeCoverBytes(scopeHash, manifest.bookId, bytes) }
+                runCatching { store.writeCoverBytesIfExists(scopeHash, manifest.bookId, bytes) }
                 return
             }
         }
@@ -1015,7 +1329,7 @@ class OfflineDownloadManager internal constructor(
                 return block()
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (nonRetry: NonRetryableHttpException) {
+            } catch (nonRetry: OfflineNonRetryableHttpException) {
                 throw nonRetry
             } catch (tofu: TofuCertificateUntrustedException) {
                 throw tofu
@@ -1029,57 +1343,14 @@ class OfflineDownloadManager internal constructor(
         }
     }
 
-    private fun buildAuthedGetRequest(runtime: ScopeRuntime, url: String, accept: String): Request {
-        if (!runtime.endpoint.origin.contains(url)) {
-            throw IOException(AppStrings.tr("下载地址与当前服务器不一致"))
-        }
-        val builder = Request.Builder()
-            .url(url)
-            .cacheControl(CacheControl.FORCE_NETWORK)
-            .header("Accept", accept)
-            .header("X-FK115-UI", "1")
-        val cookie = ServerHttp.cookies(runtime.endpoint, url)
-        if (cookie.isNotEmpty()) {
-            builder.header("Cookie", cookie)
-        }
-        val cleanDevice = runtime.deviceId.trim()
-        if (cleanDevice.isNotEmpty()) {
-            builder.header(ServerHttp.DEVICE_ID_HEADER, cleanDevice)
-        }
-        val cleanUser = runtime.scopeKey.userId.trim()
-        if (cleanUser.isNotEmpty()) {
-            builder.header("X-FK115-User-Id", cleanUser)
-        }
-        return builder.get().build()
-    }
-
-    private fun classifyHttpFailure(status: Int, rawBody: String): IOException {
-        var code = ""
-        var serverMsg = ""
-        val trimmed = rawBody.trim()
-        if (trimmed.startsWith("{")) {
-            runCatching {
-                val obj = JSONObject(trimmed)
-                code = obj.optString("code").trim().ifEmpty { obj.optString("error").trim() }
-                serverMsg = obj.optString("message").trim()
-            }
-        }
-        val msg = serverMsg.ifBlank {
-            when (status) {
-                401 -> AppStrings.tr("未登录或会话已失效，请返回书架登录后重试")
-                403 -> AppStrings.tr("当前账号没有操作权限。")
-                404 -> AppStrings.tr("要下载的文件不存在")
-                409 -> AppStrings.tr("登录账号已变更，请返回书架刷新后重试")
-                423 -> AppStrings.tr("此卷需要解压密码。")
-                else -> AppStrings.trf("下载失败（HTTP %d）", status)
-            }
-        }
-        return if (status in 400..499 && status != 408 && status != 429) {
-            NonRetryableHttpException(status, code, msg)
-        } else {
-            IOException(msg)
-        }
-    }
+    private fun buildAuthedGetRequest(runtime: ScopeRuntime, url: String, accept: String): Request =
+        OfflineHttpTransfer.buildAuthedGetRequest(
+            endpoint = runtime.endpoint,
+            userId = runtime.scopeKey.userId,
+            deviceId = runtime.deviceId,
+            url = url,
+            accept = accept,
+        )
 
     private fun emitSnapshot(scopeHash: String, force: Boolean) {
         if (!OfflinePathSafety.isValidScopeHash(scopeHash)) return
@@ -1110,27 +1381,11 @@ class OfflineDownloadManager internal constructor(
         onFrameEmitted?.invoke(snapshot)
     }
 
-    private fun readBoundedUtf8(input: java.io.InputStream, maxBytes: Int): String {
-        val bytes = readBoundedBytes(input, maxBytes) ?: return ""
-        return String(bytes, Charsets.UTF_8)
-    }
-
-    private fun readBoundedBytes(input: java.io.InputStream, maxBytes: Int): ByteArray? = input.use { src ->
-        val out = ByteArrayOutputStream()
-        val buf = ByteArray(4096)
-        while (true) {
-            val n = src.read(buf)
-            if (n == -1) break
-            if (out.size() + n > maxBytes) return null
-            out.write(buf, 0, n)
-        }
-        out.toByteArray()
-    }
-
     companion object {
         const val DEFAULT_PAGE_CONCURRENCY = 2
         const val MAX_PAGE_CONCURRENCY = 2
         const val STORAGE_CHECK_INTERVAL_PAGES = 4
+        const val STREAM_STORAGE_CHECK_INTERVAL_BYTES = 8L * 1024L * 1024L
         const val MIN_PROGRESS_EMIT_INTERVAL_MS = 100L
         const val MIN_PROGRESS_EMIT_INTERVAL_NS = MIN_PROGRESS_EMIT_INTERVAL_MS * 1_000_000L
         private const val STREAM_BUFFER_BYTES = 32 * 1024
@@ -1139,16 +1394,6 @@ class OfflineDownloadManager internal constructor(
         private const val MAX_EPUB_BYTES = 1024L * 1024L * 1024L
         private const val MAX_FALLBACK_COVER_BYTES = 8 * 1024 * 1024
         internal val RETRY_DELAYS_MS = longArrayOf(500L, 1500L, 3000L)
-
-        private val defaultDownloadClient: OkHttpClient by lazy {
-            ServerHttp.client().newBuilder()
-                .connectTimeout(15, TimeUnit.SECONDS)
-                .readTimeout(90, TimeUnit.SECONDS)
-                .callTimeout(5, TimeUnit.MINUTES)
-                .followRedirects(false)
-                .followSslRedirects(false)
-                .build()
-        }
 
         @Volatile
         private var sharedInstance: OfflineDownloadManager? = null
@@ -1162,27 +1407,24 @@ class OfflineDownloadManager internal constructor(
                 sharedInstance ?: OfflineDownloadManager(
                     store = OfflineComicStore(appCtx),
                     prefs = OfflinePrefs(appCtx),
-                    networkStateProvider = { queryNetworkState(appCtx) },
+                    networkStateProvider = { OfflineNetworkMonitor.queryState(appCtx) },
                     startForegroundServiceFn = { OfflineDownloadService.startIfNeeded(appCtx) },
-                ).also { sharedInstance = it }
+                ).also { mgr ->
+                    mgr.networkMonitorHook = OfflineNetworkMonitor.createAndroidMonitor(appCtx) { state ->
+                        mgr.onNetworkStateChanged(state)
+                    }
+                    sharedInstance = mgr
+                }
             }
         }
 
         @JvmStatic
-        fun queryNetworkState(context: Context): OfflineNetworkState {
-            val appCtx = context.applicationContext ?: context
-            val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                ?: return OfflineNetworkState.UNMETERED_WIFI
-            val network = cm.activeNetwork ?: return OfflineNetworkState.DISCONNECTED
-            val caps = cm.getNetworkCapabilities(network) ?: return OfflineNetworkState.DISCONNECTED
-            val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            if (!hasInternet) return OfflineNetworkState.DISCONNECTED
-            val isMetered = CellularNetworkGuard.isMetered(appCtx)
-            return if (isMetered) OfflineNetworkState.METERED else OfflineNetworkState.UNMETERED_WIFI
-        }
+        fun queryNetworkState(context: Context): OfflineNetworkState =
+            OfflineNetworkMonitor.queryState(context)
 
         internal fun resetInstanceForTest() {
             synchronized(this) {
+                sharedInstance?.releaseNetworkMonitor()
                 sharedInstance = null
             }
         }
