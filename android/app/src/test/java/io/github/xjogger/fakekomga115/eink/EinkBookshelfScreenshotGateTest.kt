@@ -1302,11 +1302,14 @@ class EinkBookshelfScreenshotGateTest {
             subPageGuard++
             assertNoScrollableNodes()
             var lastTop = -1f
+            var lastLeft = -1f
             for (label in expectedDisplayOrder) {
                 if (compose.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty()) {
-                    val top = compose.onNodeWithText(label).assertFullyDisplayed().fetchSemanticsNode().boundsInRoot.top
-                    assertTrue("Display item '$label' out of order (top=$top <= $lastTop)", top > lastTop)
-                    lastTop = top
+                    val b = compose.onNodeWithText(label).assertFullyDisplayed().fetchSemanticsNode().boundsInRoot
+                    val ordered = b.top > lastTop || (b.top == lastTop && b.left > lastLeft)
+                    assertTrue("Display item '$label' out of order (top=${b.top}, left=${b.left} vs lastTop=$lastTop, lastLeft=$lastLeft)", ordered)
+                    lastTop = b.top
+                    lastLeft = b.left
                     seenDisplay.add(label)
                 }
             }
