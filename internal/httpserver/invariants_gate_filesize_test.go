@@ -30,11 +30,6 @@ var legacyGoFileLineCeilings = map[string]int{
 	"internal/database/metadata.go":        2395,
 	"internal/archive/epub.go":             2378,
 	"internal/database/migrations.go":      2309,
-
-	// Test files (> 2,500 lines)
-	"cmd/canaryprep/main_test.go":               3907,
-	"internal/httpserver/kobo_test.go":          3207,
-	"internal/database/union_writeback_test.go": 2843,
 }
 
 func countGoFileLines(raw []byte) int {
