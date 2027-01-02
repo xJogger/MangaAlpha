@@ -1,17 +1,11 @@
 {
   "schema_version": 1,
   "seals": {
-    "android/app/src/main/java/io/github/xjogger/fakekomga115/reader/ui/ReaderAppBars.kt": {
-      "file_count": 1,
-      "kind": "file",
-      "prod_sha256": "c22db7d465ba1d0b89a0a388338958bb3f6471ab9e82990701f01f7256141226",
-      "reason": "Declarative reader chrome bars and chapter navigators (with pure B&W e-ink/standard page-favorite star toggle) using theme tokens only, zero hidden invariants"
-    },
     "android/app/src/main/java/io/github/xjogger/fakekomga115/reader/ui/ReaderOverlays.kt": {
       "file_count": 1,
       "kind": "file",
-      "prod_sha256": "86ea0dbf8f97663c0c6645b55bc493c8137475b5408e7f159f5afff7dbe1ddb6",
-      "reason": "Declarative reader overlay and EPUB card UI using theme colorScheme tokens, zero cross-layer state coupling"
+      "prod_sha256": "6da01d2e145255c0a09933fed60649ec8583b30ff289d97eaf30a41bec7762f5",
+      "reason": "Declarative reader overlay and EPUB card UI using theme colorScheme and LocalEinkPaletteTokens only, zero cross-layer state coupling"
     },
     "android/app/src/main/java/io/github/xjogger/fakekomga115/reader/ui/ReaderSettingsSheet.kt": {
       "file_count": 1,

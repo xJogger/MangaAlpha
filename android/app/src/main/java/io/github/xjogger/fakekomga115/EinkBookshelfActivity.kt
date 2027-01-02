@@ -60,6 +60,7 @@ import io.github.xjogger.fakekomga115.eink.EinkUnauthorizedException
 import io.github.xjogger.fakekomga115.eink.EinkVersionsResponse
 import io.github.xjogger.fakekomga115.eink.FlavorEinkHostBridge
 import io.github.xjogger.fakekomga115.offline.OfflineBookManifest
+import io.github.xjogger.fakekomga115.offline.OfflineDownloadStatus
 import io.github.xjogger.fakekomga115.offline.OfflineMediaKind
 import io.github.xjogger.fakekomga115.offline.OfflineScopeKey
 import java.io.Closeable
@@ -234,9 +235,9 @@ class EinkBookshelfActivity : AppCompatActivity() {
             EinkMonoTheme(
                 textScale = shelfPrefs.textScale,
                 darkMode = shelfPrefs.darkMode,
-            ) {
-                RenderRootContent()
-            }
+                highContrastMono = shelfPrefs.highContrastMono,
+                bottomBarStyle = shelfPrefs.bottomBarStyle,
+            ) { RenderRootContent() }
         }
 
         if (isLocalMode) {
@@ -663,6 +664,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
                                 measureKey = activeMeasureKey,
                                 onToggleDarkMode = { handlePrefsChange(shelfPrefs.copy(darkMode = !shelfPrefs.darkMode)) },
                                 onOpenOfflineShelf = shelfScope?.let { { pushRoute(EinkRoute.OfflineShelf) } },
+                                offlineCompletedCount = scopedStatuses.values.count { it.status == OfflineDownloadStatus.COMPLETED },
                             )
                         }
                     }
@@ -1119,9 +1121,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
         loadJob?.cancel()
         epubJob?.cancel()
         epubDialogBook = null
-        showSearchDialog = false
-        showJumpDialog = false
-        showLibraryPicker = false
+        clearTransientDialogs()
         pageLoading = false
         pendingMeasureLoadEntryId = 0L
         authError = null
@@ -1139,17 +1139,16 @@ class EinkBookshelfActivity : AppCompatActivity() {
     }
 
     private fun handlePrefsChange(updated: EinkShelfPrefs) {
-        val prevDensity = shelfPrefs.gridDensity
-        val prevScale = shelfPrefs.textScale
-        val prevDarkMode = shelfPrefs.darkMode
+        val prev = shelfPrefs
         shelfPrefs = updated.sanitized()
         val originUrl = currentOrigin?.url ?: bootstrapPrefs.remoteUrl()
         EinkShelfPrefs.save(this, shelfPrefs, originUrl)
-        if (prevDarkMode != shelfPrefs.darkMode) {
-            applyEinkSystemBars(shelfPrefs.darkMode)
-        }
-        if (prevDensity != shelfPrefs.gridDensity || prevScale != shelfPrefs.textScale) {
-            // Only real gridDensity/textScale or screen-config changes increment layoutEpoch;
+        if (prev.darkMode != shelfPrefs.darkMode) applyEinkSystemBars(shelfPrefs.darkMode)
+        if (prev.gridDensity != shelfPrefs.gridDensity ||
+            prev.textScale != shelfPrefs.textScale ||
+            prev.bottomBarStyle != shelfPrefs.bottomBarStyle
+        ) {
+            // Only real geometry-affecting display pref changes increment layoutEpoch;
             // pure route push/pop never invalidates lower stack layers.
             layoutEpoch++
             if (loadJob?.isActive == true) {
@@ -1269,40 +1268,41 @@ class EinkBookshelfActivity : AppCompatActivity() {
     }
 
     private fun selectMainTab(tab: EinkMainTab) {
-        val current = currentRoute()
+        if (tab == EinkMainTab.SETTINGS) {
+            if (currentRoute() != EinkRoute.Settings) pushRoute(EinkRoute.Settings)
+            return
+        }
         val next = when (tab) {
             EinkMainTab.HOME -> EinkRoute.Home()
             EinkMainTab.LIBRARIES -> EinkRoute.Libraries(mergeBangumi = shelfPrefs.mergeBangumi)
             EinkMainTab.COLLECTIONS -> EinkRoute.Collections()
             EinkMainTab.READLISTS -> EinkRoute.ReadLists()
             EinkMainTab.HISTORY -> EinkRoute.History()
+            EinkMainTab.SETTINGS -> EinkRoute.Settings
         }
-        if (current == next) return
-        resetToRoute(next)
+        if (currentRoute() != next) resetToRoute(next)
+    }
+
+    private fun clearTransientDialogs() {
+        showSearchDialog = false; showJumpDialog = false; showLibraryPicker = false
     }
 
     private fun resetToRoute(route: EinkRoute) {
-        showSearchDialog = false
-        showJumpDialog = false
-        showLibraryPicker = false
+        clearTransientDialogs()
         routeEntries = listOf(newRouteEntry(route))
         noteNavigationForAutoRefresh()
         triggerLoadOrDeferForCurrentEntry()
     }
 
     private fun pushRoute(route: EinkRoute) {
-        showSearchDialog = false
-        showJumpDialog = false
-        showLibraryPicker = false
+        clearTransientDialogs()
         routeEntries = routeEntries + newRouteEntry(route)
         noteNavigationForAutoRefresh()
         triggerLoadOrDeferForCurrentEntry()
     }
 
     private fun replaceTopRoute(route: EinkRoute) {
-        showSearchDialog = false
-        showJumpDialog = false
-        showLibraryPicker = false
+        clearTransientDialogs()
         val updated = routeEntries.toMutableList()
         if (updated.isEmpty()) {
             updated.add(newRouteEntry(route))
@@ -1321,9 +1321,7 @@ class EinkBookshelfActivity : AppCompatActivity() {
     }
 
     private fun popRouteOrHome() {
-        showSearchDialog = false
-        showJumpDialog = false
-        showLibraryPicker = false
+        clearTransientDialogs()
         routeEntries = if (routeEntries.size > 1) {
             routeEntries.dropLast(1)
         } else {

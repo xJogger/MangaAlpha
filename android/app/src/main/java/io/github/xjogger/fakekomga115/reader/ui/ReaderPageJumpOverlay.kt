@@ -37,6 +37,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import io.github.xjogger.fakekomga115.eink.LocalEinkPaletteTokens
 import io.github.xjogger.fakekomga115.i18n.ctr
 import io.github.xjogger.fakekomga115.i18n.ctrf
 
@@ -56,6 +57,7 @@ internal fun ReaderPageJumpOverlay(
         }
     }
     val colors = MaterialTheme.colorScheme
+    val tokens = LocalEinkPaletteTokens.current
     val jumpTitle = ctr("跳转页码")
     val closeJumpLabel = ctr("关闭跳页")
     val pageFieldDesc = ctr("页码")
@@ -70,18 +72,19 @@ internal fun ReaderPageJumpOverlay(
             contentAlignment = Alignment.Center,
         ) {
             Surface(
-                modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth().border(1.dp, colors.outline)
+                modifier = Modifier.widthIn(max = 320.dp).fillMaxWidth().border(1.dp, tokens.borderStrong, tokens.subtleShape)
                     .semantics { paneTitle = jumpTitle },
+                shape = tokens.subtleShape,
                 color = colors.surface,
                 contentColor = colors.onSurface,
             ) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(jumpTitle, style = MaterialTheme.typography.titleMedium)
-                    Text(ctrf("请输入 1–%d 页", total), style = MaterialTheme.typography.labelMedium)
+                    Text(ctrf("请输入 1–%d 页", total), style = MaterialTheme.typography.labelMedium, color = tokens.inkMuted)
                     BasicTextField(
                         value = input,
                         onValueChange = { input = it.filter { digit -> digit in '0'..'9' }.take(10) },
-                        modifier = Modifier.fillMaxWidth().border(1.dp, colors.outline).padding(6.dp)
+                        modifier = Modifier.fillMaxWidth().border(1.dp, tokens.borderSubtle, tokens.subtleShape).padding(6.dp)
                             .semantics { contentDescription = pageFieldDesc },
                         textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
                         singleLine = true,

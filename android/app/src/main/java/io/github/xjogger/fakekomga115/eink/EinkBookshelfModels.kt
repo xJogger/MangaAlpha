@@ -11,6 +11,7 @@ internal enum class EinkMainTab(val label: String) {
     COLLECTIONS("收藏"),
     READLISTS("列表"),
     HISTORY("历史"),
+    SETTINGS("设置"),
 }
 
 internal enum class EinkHomeView(val label: String) {
@@ -131,7 +132,8 @@ internal fun EinkRoute.mainTab(): EinkMainTab? = when (this) {
     is EinkRoute.Collections, is EinkRoute.CollectionDetail -> EinkMainTab.COLLECTIONS
     is EinkRoute.ReadLists, is EinkRoute.ReadListDetail -> EinkMainTab.READLISTS
     is EinkRoute.History -> EinkMainTab.HISTORY
-    is EinkRoute.SeriesDetail, EinkRoute.Settings, EinkRoute.OfflineShelf -> null
+    EinkRoute.Settings -> EinkMainTab.SETTINGS
+    is EinkRoute.SeriesDetail, EinkRoute.OfflineShelf -> null
 }
 
 internal fun EinkRoute.withPage(nextPage: Int): EinkRoute {

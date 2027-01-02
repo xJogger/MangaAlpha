@@ -59,6 +59,15 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
+import io.github.xjogger.fakekomga115.eink.EinkBottomBarStyle
+import io.github.xjogger.fakekomga115.eink.EinkGrayscaleColorScheme
+import io.github.xjogger.fakekomga115.eink.EinkGrayscaleDarkColorScheme
+import io.github.xjogger.fakekomga115.eink.EinkShelfPrefs
+import io.github.xjogger.fakekomga115.eink.LocalEinkBottomBarStyle
+import io.github.xjogger.fakekomga115.eink.LocalEinkDarkMode
+import io.github.xjogger.fakekomga115.eink.LocalEinkHighContrastMono
+import io.github.xjogger.fakekomga115.eink.LocalEinkPaletteTokens
+import io.github.xjogger.fakekomga115.eink.resolveEinkPaletteTokens
 import io.github.xjogger.fakekomga115.i18n.AppStrings
 import io.github.xjogger.fakekomga115.i18n.LocalAppLanguage
 import io.github.xjogger.fakekomga115.i18n.ctr
@@ -182,6 +191,9 @@ internal val ReaderEinkDarkColors = darkColorScheme(
     errorContainer = Color.Black, onErrorContainer = Color.White, scrim = Color.Black,
 )
 
+internal val ReaderEinkGrayscaleColors = EinkGrayscaleColorScheme
+internal val ReaderEinkGrayscaleDarkColors = EinkGrayscaleDarkColorScheme
+
 internal val LocalReaderEinkMode = compositionLocalOf { false }
 
 internal val LocalReaderEinkDarkMode = compositionLocalOf { false }
@@ -221,6 +233,8 @@ internal fun ReaderChromeVisibility(
 internal fun ReaderTheme(
     einkMode: Boolean = false,
     einkDarkMode: Boolean? = null,
+    einkHighContrastMono: Boolean? = null,
+    einkBottomBarStyle: EinkBottomBarStyle? = null,
     content: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
@@ -229,7 +243,21 @@ internal fun ReaderTheme(
             if (einkMode) runCatching { readEinkDarkModePref(context) }.getOrDefault(false) else false,
         )
     }
-    if (einkMode && einkDarkMode == null) {
+    var persistedHighContrast by remember(context, einkMode) {
+        mutableStateOf(
+            if (einkMode) runCatching { EinkShelfPrefs.isHighContrastMono(context) }.getOrDefault(false) else false,
+        )
+    }
+    var persistedBottomBarStyle by remember(context, einkMode) {
+        mutableStateOf(
+            if (einkMode) {
+                runCatching { EinkShelfPrefs.loadBottomBarStyle(context) }.getOrDefault(EinkBottomBarStyle.ICON_TEXT)
+            } else {
+                EinkBottomBarStyle.ICON_TEXT
+            },
+        )
+    }
+    if (einkMode && (einkDarkMode == null || einkHighContrastMono == null || einkBottomBarStyle == null)) {
         DisposableEffect(context) {
             val prefs = runCatching {
                 val appCtx = context.applicationContext ?: context
@@ -237,10 +265,18 @@ internal fun ReaderTheme(
             }.getOrNull()
             if (prefs != null) {
                 persistedEinkDark = prefs.getBoolean(EINK_SHELF_KEY_DARK_MODE, false)
+                persistedHighContrast = prefs.getBoolean(EinkShelfPrefs.KEY_HIGH_CONTRAST_MONO, false)
+                persistedBottomBarStyle = EinkBottomBarStyle.fromWire(prefs.getString(EinkShelfPrefs.KEY_BOTTOM_BAR_STYLE, null))
             }
             val listener = SharedPreferences.OnSharedPreferenceChangeListener { sp, key ->
                 if (key == null || key == EINK_SHELF_KEY_DARK_MODE) {
                     persistedEinkDark = sp.getBoolean(EINK_SHELF_KEY_DARK_MODE, false)
+                }
+                if (key == null || key == EinkShelfPrefs.KEY_HIGH_CONTRAST_MONO) {
+                    persistedHighContrast = sp.getBoolean(EinkShelfPrefs.KEY_HIGH_CONTRAST_MONO, false)
+                }
+                if (key == null || key == EinkShelfPrefs.KEY_BOTTOM_BAR_STYLE) {
+                    persistedBottomBarStyle = EinkBottomBarStyle.fromWire(sp.getString(EinkShelfPrefs.KEY_BOTTOM_BAR_STYLE, null))
                 }
             }
             prefs?.registerOnSharedPreferenceChangeListener(listener)
@@ -250,13 +286,19 @@ internal fun ReaderTheme(
         }
     }
     val resolvedEinkDark = einkMode && (einkDarkMode ?: persistedEinkDark)
+    val resolvedHighContrast = einkMode && (einkHighContrastMono ?: persistedHighContrast)
+    val resolvedBarStyle = einkBottomBarStyle ?: persistedBottomBarStyle
     val isDark = if (einkMode) resolvedEinkDark else isSystemInDarkTheme()
     val colors = when {
-        resolvedEinkDark -> ReaderEinkDarkColors
-        einkMode -> ReaderEinkColors
+        einkMode && resolvedHighContrast && resolvedEinkDark -> ReaderEinkDarkColors
+        einkMode && resolvedHighContrast -> ReaderEinkColors
+        einkMode && resolvedEinkDark -> ReaderEinkGrayscaleDarkColors
+        einkMode -> ReaderEinkGrayscaleColors
         isDark -> ReaderMihonDarkColors
         else -> ReaderMihonLightColors
     }
+    val tokens = resolveEinkPaletteTokens(darkMode = resolvedEinkDark, highContrastMono = resolvedHighContrast)
+    val quickSheetHost = remember(einkMode) { if (einkMode) EinkReaderQuickSheetHostState() else null }
     CompositionLocalProvider(
         LocalReaderEinkMode provides einkMode,
         LocalReaderEinkDarkMode provides resolvedEinkDark,
@@ -264,11 +306,25 @@ internal fun ReaderTheme(
         ReaderTheme(colors, isDark) {
             if (einkMode) {
                 CompositionLocalProvider(
+                    LocalEinkDarkMode provides resolvedEinkDark,
+                    LocalEinkHighContrastMono provides resolvedHighContrast,
+                    LocalEinkPaletteTokens provides tokens,
+                    LocalEinkBottomBarStyle provides resolvedBarStyle,
+                    LocalEinkReaderQuickSheetHost provides quickSheetHost,
                     LocalIndication provides if (resolvedEinkDark) EinkDarkControlIndication else EinkControlIndication,
                     LocalRippleConfiguration provides null,
                     LocalOverscrollConfiguration provides null,
-                    content = content,
-                )
+                ) {
+                    content()
+                    val activeSheet = quickSheetHost?.activeSheet
+                    if (activeSheet != null) {
+                        EinkReaderQuickSheetOverlay(
+                            kind = activeSheet,
+                            actions = quickSheetHost.activeActions,
+                            onDismiss = quickSheetHost::dismiss,
+                        )
+                    }
+                }
             } else {
                 content()
             }

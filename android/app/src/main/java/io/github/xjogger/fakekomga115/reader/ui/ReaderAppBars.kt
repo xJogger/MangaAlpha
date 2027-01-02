@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// INVARIANT(§6.12)
 // Reader bars and chapter navigation adapted from Mihon v0.21.3 (Mihon Open Source Project).
 package io.github.xjogger.fakekomga115.reader.ui
 
@@ -7,8 +8,12 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,8 +23,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsIgnoringVisibility
 import androidx.compose.foundation.layout.only
@@ -55,7 +62,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathParser
@@ -64,7 +70,9 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -76,6 +84,10 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.xjogger.fakekomga115.eink.EinkBottomBarStyle
+import io.github.xjogger.fakekomga115.eink.EinkIcons
+import io.github.xjogger.fakekomga115.eink.LocalEinkBottomBarStyle
+import io.github.xjogger.fakekomga115.eink.LocalEinkPaletteTokens
 import io.github.xjogger.fakekomga115.i18n.ctr
 import io.github.xjogger.fakekomga115.i18n.ctrf
 import io.github.xjogger.fakekomga115.reader.model.MagnifierMode
@@ -198,7 +210,9 @@ internal fun ReaderTopBar(
                         }
                     }
                 }
-                if (einkMode) HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outline)
+                if (einkMode) {
+                    HorizontalDivider(thickness = 1.dp, color = LocalEinkPaletteTokens.current.divider)
+                }
             }
         }
     }
@@ -225,11 +239,12 @@ private fun ReaderTopBarPageFavoriteButton(
         ) {
             if (active) {
                 val colors = MaterialTheme.colorScheme
+                val shape = LocalEinkPaletteTokens.current.subtleShape
                 Box(
                     modifier = Modifier
                         .size(26.dp)
-                        .background(colors.primary)
-                        .border(1.dp, colors.outline),
+                        .background(colors.primary, shape)
+                        .border(1.dp, colors.outline, shape),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
@@ -279,6 +294,8 @@ internal fun ReaderBottomBar(
     bubbleEnabled: Boolean = false,
     onToggleBubble: (() -> Unit)? = null,
     magnifierMode: MagnifierMode? = null,
+    quickSheetActions: EinkReaderQuickSheetActions? = null,
+    bottomBarStyle: EinkBottomBarStyle? = null,
 ) {
     val einkMode = LocalReaderEinkMode.current
     val effectiveMagnifierActive = if (magnifierMode != null) magnifierMode != MagnifierMode.OFF else bubbleEnabled
@@ -288,13 +305,27 @@ internal fun ReaderBottomBar(
         MagnifierMode.OFF -> ctr("已关闭")
         null -> if (bubbleEnabled) ctr("已开启") else ctr("已关闭")
     }
+    if (einkMode) {
+        EinkReaderBottomBar(
+            cropBorders = cropBorders,
+            onMode = onMode,
+            onOrientation = onOrientation,
+            onCrop = onCrop,
+            onSettings = onSettings,
+            bubbleActive = effectiveMagnifierActive,
+            magnifierStateDesc = magnifierStateDesc,
+            onToggleBubble = onToggleBubble,
+            quickSheetActions = quickSheetActions,
+            barStyle = bottomBarStyle ?: LocalEinkBottomBarStyle.current,
+        )
+        return
+    }
     val magnifierIcon = when {
-        einkMode -> if (effectiveMagnifierActive) ReaderIcons.BubbleZoom else ReaderIcons.BubbleZoomOff
         magnifierMode == MagnifierMode.FREE_LOUPE -> ReaderAppBarExtraIcons.LoupeZoom
         effectiveMagnifierActive -> ReaderIcons.BubbleZoom
         else -> ReaderIcons.BubbleZoomOff
     }
-    val magnifierContentDesc = if (!einkMode && magnifierMode == MagnifierMode.FREE_LOUPE) {
+    val magnifierContentDesc = if (magnifierMode == MagnifierMode.FREE_LOUPE) {
         ctr("普通局部放大镜")
     } else {
         ctr("气泡放大")
@@ -304,14 +335,10 @@ internal fun ReaderBottomBar(
         contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
         Column {
-            if (einkMode) HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outline)
             Row(
                 modifier = Modifier.fillMaxWidth().windowInsetsPadding(
                     readerNavigationBarInsets().union(
-                        WindowInsets.displayCutout.only(
-                            if (einkMode) WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom
-                            else WindowInsetsSides.Horizontal,
-                        ),
+                        WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal),
                     ),
                 ).height(56.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
@@ -319,13 +346,10 @@ internal fun ReaderBottomBar(
             ) {
                 ChromeButton(ReaderIcons.ReadingMode, ctr("阅读模式"), onMode)
                 ChromeButton(ReaderIcons.ScreenRotation, ctr("屏幕旋转"), onOrientation)
-                val interactions = rememberEinkControlInteractions()
                 val cropStateDesc = if (cropBorders) ctr("已开启") else ctr("已关闭")
                 IconButton(
                     onClick = onCrop,
-                    modifier = Modifier.einkControlIndication(interactions)
-                        .semantics { stateDescription = cropStateDesc },
-                    interactionSource = interactions,
+                    modifier = Modifier.semantics { stateDescription = cropStateDesc },
                 ) {
                     Icon(
                         if (cropBorders) ReaderIcons.CropBorders else ReaderIcons.CropBordersOff,
@@ -334,40 +358,224 @@ internal fun ReaderBottomBar(
                     )
                 }
                 if (onToggleBubble != null) {
-                    val bubbleInteractions = rememberEinkControlInteractions()
                     IconButton(
                         onClick = onToggleBubble,
-                        modifier = Modifier.einkControlIndication(bubbleInteractions)
-                            .semantics { stateDescription = magnifierStateDesc },
-                        interactionSource = bubbleInteractions,
+                        modifier = Modifier.semantics { stateDescription = magnifierStateDesc },
                     ) {
-                        if (einkMode && effectiveMagnifierActive) {
-                            val colors = MaterialTheme.colorScheme
-                            Box(
-                                modifier = Modifier
-                                    .size(26.dp)
-                                    .background(colors.primary)
-                                    .border(1.dp, colors.outline),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    ReaderIcons.BubbleZoom,
-                                    contentDescription = ctr("气泡放大"),
-                                    tint = colors.onPrimary,
-                                    modifier = Modifier.size(22.dp),
-                                )
-                            }
-                        } else {
-                            Icon(
-                                magnifierIcon,
-                                contentDescription = magnifierContentDesc,
-                                tint = if (effectiveMagnifierActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                            )
-                        }
+                        Icon(
+                            magnifierIcon,
+                            contentDescription = magnifierContentDesc,
+                            tint = if (effectiveMagnifierActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                        )
                     }
                 }
                 ChromeButton(ReaderIcons.Settings, ctr("阅读设置"), onSettings)
             }
+        }
+    }
+}
+
+/**
+ * K1 e-ink reader 5-key bottom bar:
+ * - Supports `icon_text` (default) and `icon_only` modes synced with `EinkShelfPrefs`.
+ * - Every key supports short tap (direct action) and long press (`combinedClickable`) to open
+ *   its corresponding lightweight `EinkModalSheet` semantic quick panel.
+ * - Strictly excludes duplicate frontlight controls.
+ */
+@Composable
+private fun EinkReaderBottomBar(
+    cropBorders: Boolean,
+    onMode: () -> Unit,
+    onOrientation: () -> Unit,
+    onCrop: () -> Unit,
+    onSettings: () -> Unit,
+    bubbleActive: Boolean,
+    magnifierStateDesc: String,
+    onToggleBubble: (() -> Unit)?,
+    quickSheetActions: EinkReaderQuickSheetActions?,
+    barStyle: EinkBottomBarStyle,
+) {
+    val tokens = LocalEinkPaletteTokens.current
+    val quickSheetHost = LocalEinkReaderQuickSheetHost.current
+    val view = LocalView.current
+    val resolvedActions = remember(quickSheetActions, cropBorders, onMode, onOrientation, onCrop, onSettings) {
+        (quickSheetActions ?: EinkReaderQuickSheetActions()).copy(
+            cropBorders = quickSheetActions?.cropBorders ?: cropBorders,
+            onToggleCrop = quickSheetActions?.onToggleCrop ?: onCrop,
+            onOpenModeFallback = quickSheetActions?.onOpenModeFallback ?: onMode,
+            onOpenOrientationFallback = quickSheetActions?.onOpenOrientationFallback ?: onOrientation,
+            onOpenFullSettings = quickSheetActions?.onOpenFullSettings ?: onSettings,
+        )
+    }
+    val cropStateDesc = if (cropBorders) ctr("已开启") else ctr("已关闭")
+
+    Surface(
+        color = tokens.surface,
+        contentColor = tokens.ink,
+        modifier = Modifier.testTag("eink_reader_bottom_bar"),
+    ) {
+        Column {
+            HorizontalDivider(thickness = 1.dp, color = tokens.divider)
+            Row(
+                modifier = Modifier.fillMaxWidth().windowInsetsPadding(
+                    readerNavigationBarInsets().union(
+                        WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom),
+                    ),
+                ).height(56.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                EinkReaderBottomBarKey(
+                    icon = ReaderIcons.ReadingMode,
+                    contentDesc = ctr("阅读模式"),
+                    shortLabel = ctr("模式"),
+                    barStyle = barStyle,
+                    active = false,
+                    onClick = onMode,
+                    onLongClick = { quickSheetHost?.open(EinkReaderQuickSheetKind.READING_MODE, resolvedActions) },
+                    modifier = Modifier.weight(1f).testTag("eink_reader_key_mode"),
+                )
+                EinkReaderBottomBarKey(
+                    icon = ReaderIcons.ScreenRotation,
+                    contentDesc = ctr("屏幕旋转"),
+                    shortLabel = ctr("旋转"),
+                    barStyle = barStyle,
+                    active = false,
+                    onClick = onOrientation,
+                    onLongClick = { quickSheetHost?.open(EinkReaderQuickSheetKind.ROTATION, resolvedActions) },
+                    modifier = Modifier.weight(1f).testTag("eink_reader_key_rotation"),
+                )
+                EinkReaderBottomBarKey(
+                    icon = if (cropBorders) ReaderIcons.CropBorders else ReaderIcons.CropBordersOff,
+                    contentDesc = ctr("自动裁切白边"),
+                    shortLabel = ctr("裁边"),
+                    barStyle = barStyle,
+                    active = cropBorders,
+                    stateDesc = cropStateDesc,
+                    onClick = onCrop,
+                    onLongClick = { quickSheetHost?.open(EinkReaderQuickSheetKind.CONTRAST_LEVELS, resolvedActions) },
+                    modifier = Modifier.weight(1f).testTag("eink_reader_key_crop"),
+                )
+                if (onToggleBubble != null) {
+                    EinkReaderBottomBarKey(
+                        icon = if (bubbleActive) ReaderIcons.BubbleZoom else ReaderIcons.BubbleZoomOff,
+                        contentDesc = ctr("气泡放大"),
+                        shortLabel = ctr("气泡"),
+                        barStyle = barStyle,
+                        active = bubbleActive,
+                        activeInvertedBox = bubbleActive,
+                        stateDesc = magnifierStateDesc,
+                        onClick = onToggleBubble,
+                        onLongClick = { quickSheetHost?.open(EinkReaderQuickSheetKind.FULL_REFRESH, resolvedActions) },
+                        modifier = Modifier.weight(1f).testTag("eink_reader_key_bubble"),
+                    )
+                } else {
+                    EinkReaderBottomBarKey(
+                        icon = EinkIcons.FullRefresh,
+                        contentDesc = ctr("全刷"),
+                        shortLabel = ctr("全刷"),
+                        barStyle = barStyle,
+                        active = false,
+                        onClick = {
+                            runCatching { EinkRefreshHelper.process.refresh(view) }
+                            resolvedActions.onFullRefresh?.invoke()
+                        },
+                        onLongClick = { quickSheetHost?.open(EinkReaderQuickSheetKind.FULL_REFRESH, resolvedActions) },
+                        modifier = Modifier.weight(1f).testTag("eink_reader_key_refresh"),
+                    )
+                }
+                EinkReaderBottomBarKey(
+                    icon = ReaderIcons.Settings,
+                    contentDesc = ctr("阅读设置"),
+                    shortLabel = ctr("设置"),
+                    barStyle = barStyle,
+                    active = false,
+                    onClick = onSettings,
+                    onLongClick = { quickSheetHost?.open(EinkReaderQuickSheetKind.QUICK_TOOLS, resolvedActions) },
+                    modifier = Modifier.weight(1f).testTag("eink_reader_key_settings"),
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun EinkReaderBottomBarKey(
+    icon: ImageVector,
+    contentDesc: String,
+    shortLabel: String,
+    barStyle: EinkBottomBarStyle,
+    active: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    activeInvertedBox: Boolean = false,
+    stateDesc: String? = null,
+) {
+    val tokens = LocalEinkPaletteTokens.current
+    val interactions = rememberEinkControlInteractions()
+    val longPressDesc = ctr("长按展开快捷面板")
+    val isIconOnly = barStyle == EinkBottomBarStyle.ICON_ONLY
+    val fg = if (active || tokens.highContrastMono) tokens.ink else tokens.inkSecondary
+    Column(
+        modifier = modifier
+            .fillMaxHeight()
+            .einkControlIndication(interactions)
+            .combinedClickable(
+                interactionSource = interactions,
+                indication = null,
+                role = Role.Button,
+                onClickLabel = contentDesc,
+                onLongClickLabel = longPressDesc,
+                onClick = onClick,
+                onLongClick = onLongClick,
+            )
+            .semantics {
+                if (stateDesc != null) stateDescription = stateDesc
+            }
+            .padding(horizontal = 2.dp, vertical = 2.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        if (activeInvertedBox) {
+            val shape = tokens.subtleShape
+            Box(
+                modifier = Modifier
+                    .size(26.dp)
+                    .background(tokens.accentBg, shape)
+                    .border(1.dp, tokens.borderStrong, shape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = contentDesc,
+                    tint = tokens.accentInk,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+        } else {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDesc,
+                tint = fg,
+                modifier = Modifier.size(if (isIconOnly) 24.dp else 20.dp),
+            )
+        }
+        if (!isIconOnly) {
+            Text(
+                text = shortLabel,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 10.sp,
+                    lineHeight = 12.sp,
+                    fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                ),
+                color = if (active) tokens.ink else tokens.inkMuted,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Clip,
+                textAlign = TextAlign.Center,
+            )
         }
     }
 }
@@ -399,6 +607,7 @@ internal fun ChapterNavigator(
     halfNumber: Int? = null,
 ) {
     val einkMode = LocalReaderEinkMode.current
+    val tokens = LocalEinkPaletteTokens.current
     PageNavigationState(page, total, onSeek) { shown, change, seek ->
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
             Row(
@@ -409,22 +618,31 @@ internal fun ChapterNavigator(
                 VolumeButton(rightToLeft, if (rightToLeft) canNext else canPrevious, onVolume, pointsForward = false)
                 Surface(
                     modifier = Modifier.weight(1f),
-                    shape = if (einkMode) RectangleShape else RoundedCornerShape(24.dp),
-                    color = readerChromeBackgroundColor(),
+                    shape = if (einkMode) tokens.pillShape else RoundedCornerShape(24.dp),
+                    color = if (einkMode) {
+                        if (tokens.highContrastMono) tokens.surface else tokens.surfaceSubtle
+                    } else {
+                        readerChromeBackgroundColor()
+                    },
                     contentColor = MaterialTheme.colorScheme.onSurface,
+                    border = if (einkMode) BorderStroke(1.dp, tokens.borderSubtle) else null,
                 ) {
                     CompositionLocalProvider(
                         LocalLayoutDirection provides if (rightToLeft) LayoutDirection.Rtl else LayoutDirection.Ltr,
                     ) {
                         Row(
-                            Modifier.padding(horizontal = 8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(if (einkMode) 4.dp else 0.dp),
+                            Modifier.padding(horizontal = if (einkMode) 4.dp else 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(if (einkMode) 2.dp else 0.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             if (einkMode) {
-                                EinkPageStep(-1, page, total, onSeek)
-                                EinkButton(ctrf("第 %1\$s / %2\$d 页", readerPageLabel(page, halfNumber), total), Modifier.weight(1f), onClick = onJump)
-                                EinkPageStep(1, page, total, onSeek)
+                                EinkCompactPageStep(-1, page, total, onSeek)
+                                EinkCompactJumpLabel(
+                                    label = ctrf("第 %1\$s / %2\$d 页", readerPageLabel(page, halfNumber), total),
+                                    modifier = Modifier.weight(1f),
+                                    onClick = onJump,
+                                )
+                                EinkCompactPageStep(1, page, total, onSeek)
                             } else {
                                 NavigatorNumber(shown, total, halfNumber.takeIf { shown == page })
                                 PageNavigationSlider(shown, total, change, seek, Modifier.weight(1f))
@@ -452,21 +670,26 @@ internal fun VerticalChapterNavigator(
     halfNumber: Int? = null,
 ) {
     if (LocalReaderEinkMode.current) {
+        val tokens = LocalEinkPaletteTokens.current
         Column(
             modifier, horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
             VolumeButton(false, canPrevious, onVolume, size = 36.dp)
-            val colors = MaterialTheme.colorScheme
-            Surface(color = colors.surface, contentColor = colors.onSurface) {
+            Surface(
+                color = tokens.surface,
+                contentColor = tokens.ink,
+                shape = tokens.pillShape,
+                border = BorderStroke(1.dp, tokens.borderSubtle),
+            ) {
                 Column(
-                    Modifier.widthIn(min = 54.dp).padding(2.dp),
+                    Modifier.widthIn(min = 54.dp).padding(horizontal = 4.dp, vertical = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    EinkPageStep(-1, page, total, onSeek)
-                    EinkButton("${readerPageLabel(page, halfNumber)}/$total", onClick = onJump)
-                    EinkPageStep(1, page, total, onSeek)
+                    EinkCompactPageStep(-1, page, total, onSeek)
+                    EinkCompactJumpLabel("${readerPageLabel(page, halfNumber)}/$total", onClick = onJump)
+                    EinkCompactPageStep(1, page, total, onSeek)
                 }
             }
             VolumeButton(true, canNext, onVolume, size = 36.dp)
@@ -513,9 +736,55 @@ internal fun VerticalChapterNavigator(
 }
 
 @Composable
-private fun EinkPageStep(delta: Int, page: Int, total: Int, onSeek: (Int) -> Unit) {
+private fun EinkCompactPageStep(delta: Int, page: Int, total: Int, onSeek: (Int) -> Unit) {
     val target = page + delta
-    EinkButton(if (delta > 0) "+1" else "-1", enabled = target in 1..total) { onSeek(target) }
+    val enabled = target in 1..total
+    val tokens = LocalEinkPaletteTokens.current
+    Box(
+        modifier = Modifier
+            .widthIn(min = 38.dp)
+            .heightIn(min = 34.dp)
+            .clickable(enabled = enabled, role = Role.Button) { onSeek(target) }
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = if (delta > 0) "+1" else "-1",
+            style = MaterialTheme.typography.labelLarge.copy(
+                fontWeight = if (enabled) FontWeight.Bold else FontWeight.Normal,
+            ),
+            color = if (enabled) tokens.ink else tokens.inkMuted,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun EinkCompactJumpLabel(
+    label: String,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val tokens = LocalEinkPaletteTokens.current
+    Box(
+        modifier = modifier
+            .heightIn(min = 34.dp)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontWeight = FontWeight.Bold,
+                fontFeatureSettings = "tnum",
+            ),
+            color = tokens.ink,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+        )
+    }
 }
 
 @Composable

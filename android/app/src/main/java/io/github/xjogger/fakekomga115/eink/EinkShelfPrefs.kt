@@ -1,3 +1,5 @@
+// INVARIANT(§6.12)
+
 package io.github.xjogger.fakekomga115.eink
 
 import android.content.Context
@@ -9,6 +11,20 @@ import io.github.xjogger.fakekomga115.reader.model.EinkOffloadConfig
 import io.github.xjogger.fakekomga115.shell.TofuCertStore
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+
+internal enum class EinkBottomBarStyle(val wireValue: String, val label: String) {
+    ICON_TEXT("icon_text", "图标 + 文字"),
+    ICON_ONLY("icon_only", "仅图标");
+
+    companion object {
+        fun fromWire(raw: String?): EinkBottomBarStyle {
+            val clean = raw?.trim().orEmpty()
+            return entries.firstOrNull {
+                it.wireValue.equals(clean, ignoreCase = true) || it.name.equals(clean, ignoreCase = true)
+            } ?: ICON_TEXT
+        }
+    }
+}
 
 internal enum class EinkGridDensity(val columns: Int, val label: String) {
     LARGE(2, "大图（2 列）"),
@@ -40,6 +56,8 @@ internal data class EinkShelfPrefs(
     val autoFullRefreshEveryPages: Int = DEFAULT_AUTO_FULL_REFRESH_PAGES,
     val mergeBangumi: Boolean = false,
     val darkMode: Boolean = false,
+    val highContrastMono: Boolean = false,
+    val bottomBarStyle: EinkBottomBarStyle = EinkBottomBarStyle.ICON_TEXT,
     val offloadConfig: EinkOffloadConfig = EinkOffloadConfig.DEFAULT,
     val pinnedUserId: String = "",
     val pinnedUsername: String = "",
@@ -59,9 +77,11 @@ internal data class EinkShelfPrefs(
         private const val KEY_TEXT_SCALE = "text_scale"
         private const val KEY_VOLUME_KEYS_PAGE_TURN = "volume_keys_page_turn"
         private const val KEY_INVERT_VOLUME_KEYS = "invert_volume_keys"
-        private const val KEY_AUTO_FULL_REFRESH_PAGES = "auto_full_refresh_every_pages"
+        const val KEY_AUTO_FULL_REFRESH_PAGES = "auto_full_refresh_every_pages"
         private const val KEY_MERGE_BANGUMI = "merge_bangumi"
         const val KEY_DARK_MODE = EINK_SHELF_KEY_DARK_MODE
+        const val KEY_HIGH_CONTRAST_MONO = "high_contrast_mono"
+        const val KEY_BOTTOM_BAR_STYLE = "bottom_bar_style"
         const val KEY_OFFLOAD_CONFIG = EINK_SHELF_KEY_OFFLOAD_CONFIG
         private const val PREFIX_PINNED_USER_ID = "pinned_user_id_"
         private const val PREFIX_PINNED_USERNAME = "pinned_username_"
@@ -76,6 +96,27 @@ internal data class EinkShelfPrefs(
 
         fun setDarkMode(context: Context, darkMode: Boolean) {
             prefs(context).edit().putBoolean(KEY_DARK_MODE, darkMode).apply()
+        }
+
+        fun isHighContrastMono(context: Context): Boolean =
+            prefs(context).getBoolean(KEY_HIGH_CONTRAST_MONO, false)
+
+        fun setHighContrastMono(context: Context, enabled: Boolean) {
+            prefs(context).edit().putBoolean(KEY_HIGH_CONTRAST_MONO, enabled).apply()
+        }
+
+        fun loadBottomBarStyle(context: Context): EinkBottomBarStyle =
+            EinkBottomBarStyle.fromWire(prefs(context).getString(KEY_BOTTOM_BAR_STYLE, null))
+
+        fun setBottomBarStyle(context: Context, style: EinkBottomBarStyle) {
+            prefs(context).edit().putString(KEY_BOTTOM_BAR_STYLE, style.wireValue).apply()
+        }
+
+        fun getAutoFullRefreshEveryPages(context: Context): Int =
+            prefs(context).getInt(KEY_AUTO_FULL_REFRESH_PAGES, DEFAULT_AUTO_FULL_REFRESH_PAGES).coerceAtLeast(0)
+
+        fun setAutoFullRefreshEveryPages(context: Context, pages: Int) {
+            prefs(context).edit().putInt(KEY_AUTO_FULL_REFRESH_PAGES, pages.coerceAtLeast(0)).apply()
         }
 
         fun loadOffloadConfig(context: Context): EinkOffloadConfig =
@@ -114,6 +155,8 @@ internal data class EinkShelfPrefs(
                 ).coerceAtLeast(0),
                 mergeBangumi = sp.getBoolean(KEY_MERGE_BANGUMI, false),
                 darkMode = sp.getBoolean(KEY_DARK_MODE, false),
+                highContrastMono = sp.getBoolean(KEY_HIGH_CONTRAST_MONO, false),
+                bottomBarStyle = EinkBottomBarStyle.fromWire(sp.getString(KEY_BOTTOM_BAR_STYLE, null)),
                 offloadConfig = offload,
                 pinnedUserId = pinnedUserId,
                 pinnedUsername = pinnedUsername,
@@ -130,6 +173,8 @@ internal data class EinkShelfPrefs(
                 .putInt(KEY_AUTO_FULL_REFRESH_PAGES, clean.autoFullRefreshEveryPages)
                 .putBoolean(KEY_MERGE_BANGUMI, clean.mergeBangumi)
                 .putBoolean(KEY_DARK_MODE, clean.darkMode)
+                .putBoolean(KEY_HIGH_CONTRAST_MONO, clean.highContrastMono)
+                .putString(KEY_BOTTOM_BAR_STYLE, clean.bottomBarStyle.wireValue)
                 .putString(KEY_OFFLOAD_CONFIG, clean.offloadConfig.toJson().toString())
             val originSuffix = originKeySuffix(originUrl)
             if (originSuffix != null) {

@@ -1,3 +1,5 @@
+// INVARIANT(§6.12)
+
 package io.github.xjogger.fakekomga115.eink
 
 import android.view.WindowManager
@@ -19,6 +21,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LocalContentColor
@@ -38,6 +42,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.node.DelegatableNode
@@ -60,7 +66,211 @@ import io.github.xjogger.fakekomga115.i18n.LocalAppLanguage
 import kotlinx.coroutines.launch
 
 /**
- * Pure monochrome (#000000 / #FFFFFF) color scheme for zero-greyscale e-ink UI.
+ * Semantic 16-level e-ink grayscale & high-contrast binary palette tokens aligned 1:1 with
+ * `koplugin/ui/theme_tokens.lua`. Every color is strictly achromatic (`R == G == B`, `alpha == 1f`).
+ */
+internal data class EinkPaletteTokens(
+    val isDark: Boolean,
+    val highContrastMono: Boolean,
+    val surface: Color,
+    val background: Color,
+    val surfaceSubtle: Color,
+    val surfaceTint: Color,
+    val divider: Color,
+    val borderSubtle: Color,
+    val borderStrong: Color,
+    val inkMuted: Color,
+    val inkSecondary: Color,
+    val ink: Color,
+    val accentBg: Color,
+    val accentInk: Color,
+    val subtleRadius: Dp,
+    val pillRadius: Dp,
+    val activeIndicatorHeight: Dp,
+) {
+    val subtleShape: Shape
+        get() = if (subtleRadius > 0.dp) RoundedCornerShape(subtleRadius) else RectangleShape
+
+    val pillShape: Shape
+        get() = if (pillRadius > 0.dp) RoundedCornerShape(pillRadius) else RectangleShape
+}
+
+internal val EinkGrayscaleDayTokens = EinkPaletteTokens(
+    isDark = false,
+    highContrastMono = false,
+    surface = Color(0xFFFFFFFF),
+    background = Color(0xFFFFFFFF),
+    surfaceSubtle = Color(0xFFEEEEEE),
+    surfaceTint = Color(0xFFDDDDDD),
+    divider = Color(0xFFDDDDDD),
+    borderSubtle = Color(0xFFBBBBBB),
+    borderStrong = Color(0xFF000000),
+    inkMuted = Color(0xFF555555),
+    inkSecondary = Color(0xFF222222),
+    ink = Color(0xFF000000),
+    accentBg = Color(0xFF000000),
+    accentInk = Color(0xFFFFFFFF),
+    subtleRadius = 4.dp,
+    pillRadius = 10.dp,
+    activeIndicatorHeight = 3.dp,
+)
+
+internal val EinkGrayscaleNightTokens = EinkPaletteTokens(
+    isDark = true,
+    highContrastMono = false,
+    surface = Color(0xFF000000),
+    background = Color(0xFF000000),
+    surfaceSubtle = Color(0xFF111111),
+    surfaceTint = Color(0xFF222222),
+    divider = Color(0xFF333333),
+    borderSubtle = Color(0xFF555555),
+    borderStrong = Color(0xFFFFFFFF),
+    inkMuted = Color(0xFFAAAAAA),
+    inkSecondary = Color(0xFFDDDDDD),
+    ink = Color(0xFFFFFFFF),
+    accentBg = Color(0xFFFFFFFF),
+    accentInk = Color(0xFF000000),
+    subtleRadius = 4.dp,
+    pillRadius = 10.dp,
+    activeIndicatorHeight = 3.dp,
+)
+
+internal val EinkHighContrastDayTokens = EinkPaletteTokens(
+    isDark = false,
+    highContrastMono = true,
+    surface = Color.White,
+    background = Color.White,
+    surfaceSubtle = Color.White,
+    surfaceTint = Color.White,
+    divider = Color.Black,
+    borderSubtle = Color.Black,
+    borderStrong = Color.Black,
+    inkMuted = Color.Black,
+    inkSecondary = Color.Black,
+    ink = Color.Black,
+    accentBg = Color.Black,
+    accentInk = Color.White,
+    subtleRadius = 0.dp,
+    pillRadius = 0.dp,
+    activeIndicatorHeight = 3.dp,
+)
+
+internal val EinkHighContrastNightTokens = EinkPaletteTokens(
+    isDark = true,
+    highContrastMono = true,
+    surface = Color.Black,
+    background = Color.Black,
+    surfaceSubtle = Color.Black,
+    surfaceTint = Color.Black,
+    divider = Color.White,
+    borderSubtle = Color.White,
+    borderStrong = Color.White,
+    inkMuted = Color.White,
+    inkSecondary = Color.White,
+    ink = Color.White,
+    accentBg = Color.White,
+    accentInk = Color.Black,
+    subtleRadius = 0.dp,
+    pillRadius = 0.dp,
+    activeIndicatorHeight = 3.dp,
+)
+
+internal fun resolveEinkPaletteTokens(
+    darkMode: Boolean,
+    highContrastMono: Boolean,
+): EinkPaletteTokens = when {
+    highContrastMono && darkMode -> EinkHighContrastNightTokens
+    highContrastMono -> EinkHighContrastDayTokens
+    darkMode -> EinkGrayscaleNightTokens
+    else -> EinkGrayscaleDayTokens
+}
+
+/**
+ * 16-level achromatic day color scheme (`R == G == B`, `alpha == 1f`).
+ */
+internal val EinkGrayscaleColorScheme = lightColorScheme(
+    primary = EinkGrayscaleDayTokens.accentBg,
+    onPrimary = EinkGrayscaleDayTokens.accentInk,
+    primaryContainer = EinkGrayscaleDayTokens.accentBg,
+    onPrimaryContainer = EinkGrayscaleDayTokens.accentInk,
+    inversePrimary = EinkGrayscaleDayTokens.surface,
+    secondary = EinkGrayscaleDayTokens.inkSecondary,
+    onSecondary = EinkGrayscaleDayTokens.surface,
+    secondaryContainer = EinkGrayscaleDayTokens.surfaceSubtle,
+    onSecondaryContainer = EinkGrayscaleDayTokens.ink,
+    tertiary = EinkGrayscaleDayTokens.inkSecondary,
+    onTertiary = EinkGrayscaleDayTokens.surface,
+    tertiaryContainer = EinkGrayscaleDayTokens.surfaceTint,
+    onTertiaryContainer = EinkGrayscaleDayTokens.ink,
+    background = EinkGrayscaleDayTokens.background,
+    onBackground = EinkGrayscaleDayTokens.ink,
+    surface = EinkGrayscaleDayTokens.surface,
+    onSurface = EinkGrayscaleDayTokens.ink,
+    surfaceVariant = EinkGrayscaleDayTokens.surfaceSubtle,
+    onSurfaceVariant = EinkGrayscaleDayTokens.inkMuted,
+    surfaceTint = EinkGrayscaleDayTokens.surfaceTint,
+    surfaceBright = EinkGrayscaleDayTokens.surface,
+    surfaceDim = EinkGrayscaleDayTokens.surfaceSubtle,
+    surfaceContainerLowest = EinkGrayscaleDayTokens.surface,
+    surfaceContainerLow = EinkGrayscaleDayTokens.surfaceSubtle,
+    surfaceContainer = EinkGrayscaleDayTokens.surfaceTint,
+    surfaceContainerHigh = EinkGrayscaleDayTokens.surface,
+    surfaceContainerHighest = EinkGrayscaleDayTokens.surfaceSubtle,
+    inverseSurface = EinkGrayscaleDayTokens.accentBg,
+    inverseOnSurface = EinkGrayscaleDayTokens.accentInk,
+    outline = EinkGrayscaleDayTokens.borderStrong,
+    outlineVariant = EinkGrayscaleDayTokens.borderSubtle,
+    error = EinkGrayscaleDayTokens.ink,
+    onError = EinkGrayscaleDayTokens.surface,
+    errorContainer = EinkGrayscaleDayTokens.surfaceSubtle,
+    onErrorContainer = EinkGrayscaleDayTokens.ink,
+    scrim = EinkGrayscaleDayTokens.surface,
+)
+
+/**
+ * 16-level achromatic night color scheme (`R == G == B`, `alpha == 1f`).
+ */
+internal val EinkGrayscaleDarkColorScheme = darkColorScheme(
+    primary = EinkGrayscaleNightTokens.accentBg,
+    onPrimary = EinkGrayscaleNightTokens.accentInk,
+    primaryContainer = EinkGrayscaleNightTokens.accentBg,
+    onPrimaryContainer = EinkGrayscaleNightTokens.accentInk,
+    inversePrimary = EinkGrayscaleNightTokens.surface,
+    secondary = EinkGrayscaleNightTokens.inkSecondary,
+    onSecondary = EinkGrayscaleNightTokens.surface,
+    secondaryContainer = EinkGrayscaleNightTokens.surfaceSubtle,
+    onSecondaryContainer = EinkGrayscaleNightTokens.ink,
+    tertiary = EinkGrayscaleNightTokens.inkSecondary,
+    onTertiary = EinkGrayscaleNightTokens.surface,
+    tertiaryContainer = EinkGrayscaleNightTokens.surfaceTint,
+    onTertiaryContainer = EinkGrayscaleNightTokens.ink,
+    background = EinkGrayscaleNightTokens.background,
+    onBackground = EinkGrayscaleNightTokens.ink,
+    surface = EinkGrayscaleNightTokens.surface,
+    onSurface = EinkGrayscaleNightTokens.ink,
+    surfaceVariant = EinkGrayscaleNightTokens.surfaceSubtle,
+    onSurfaceVariant = EinkGrayscaleNightTokens.inkMuted,
+    surfaceTint = EinkGrayscaleNightTokens.surfaceTint,
+    surfaceBright = EinkGrayscaleNightTokens.surfaceSubtle,
+    surfaceDim = EinkGrayscaleNightTokens.surface,
+    surfaceContainerLowest = EinkGrayscaleNightTokens.surface,
+    surfaceContainerLow = EinkGrayscaleNightTokens.surfaceSubtle,
+    surfaceContainer = EinkGrayscaleNightTokens.surfaceTint,
+    surfaceContainerHigh = EinkGrayscaleNightTokens.surface,
+    surfaceContainerHighest = EinkGrayscaleNightTokens.surfaceSubtle,
+    inverseSurface = EinkGrayscaleNightTokens.accentBg,
+    inverseOnSurface = EinkGrayscaleNightTokens.accentInk,
+    outline = EinkGrayscaleNightTokens.borderStrong,
+    outlineVariant = EinkGrayscaleNightTokens.borderSubtle,
+    error = EinkGrayscaleNightTokens.ink,
+    onError = EinkGrayscaleNightTokens.surface,
+    errorContainer = EinkGrayscaleNightTokens.surfaceSubtle,
+    onErrorContainer = EinkGrayscaleNightTokens.ink,
+    scrim = EinkGrayscaleNightTokens.surface,
+)
+
+/**
+ * Pure monochrome (#000000 / #FFFFFF) color scheme for high-contrast fast-refresh e-ink mode.
  */
 internal val EinkMonoColorScheme = lightColorScheme(
     primary = Color.Black,
@@ -102,7 +312,7 @@ internal val EinkMonoColorScheme = lightColorScheme(
 )
 
 /**
- * Pure monochrome dark (#000000 background / #FFFFFF foreground) color scheme (Decision D1).
+ * Pure monochrome dark (#000000 background / #FFFFFF foreground) color scheme for high-contrast mode.
  * Strictly zero greyscale, zero alpha, zero chroma; inverted buttons use pure white bg / black text.
  */
 internal val EinkMonoDarkColorScheme = darkColorScheme(
@@ -144,7 +354,20 @@ internal val EinkMonoDarkColorScheme = darkColorScheme(
     scrim = Color.Black,
 )
 
+internal fun resolveEinkColorScheme(
+    darkMode: Boolean,
+    highContrastMono: Boolean,
+): ColorScheme = when {
+    highContrastMono && darkMode -> EinkMonoDarkColorScheme
+    highContrastMono -> EinkMonoColorScheme
+    darkMode -> EinkGrayscaleDarkColorScheme
+    else -> EinkGrayscaleColorScheme
+}
+
 internal val LocalEinkDarkMode = compositionLocalOf { false }
+internal val LocalEinkHighContrastMono = compositionLocalOf { false }
+internal val LocalEinkPaletteTokens = compositionLocalOf { EinkGrayscaleDayTokens }
+internal val LocalEinkBottomBarStyle = compositionLocalOf { EinkBottomBarStyle.ICON_TEXT }
 
 /**
  * Zero-ripple, zero-animation press/focus indication that draws a crisp 2dp monochrome inner frame.
@@ -207,9 +430,12 @@ private fun createBorderIndicationNode(
 internal fun EinkMonoTheme(
     textScale: EinkTextScale = EinkTextScale.NORMAL,
     darkMode: Boolean = false,
+    highContrastMono: Boolean = false,
+    bottomBarStyle: EinkBottomBarStyle = EinkBottomBarStyle.ICON_TEXT,
     content: @Composable () -> Unit,
 ) {
-    val colors = if (darkMode) EinkMonoDarkColorScheme else EinkMonoColorScheme
+    val tokens = resolveEinkPaletteTokens(darkMode = darkMode, highContrastMono = highContrastMono)
+    val colors = resolveEinkColorScheme(darkMode = darkMode, highContrastMono = highContrastMono)
     val indication = if (darkMode) EinkSolidWhiteBorderIndication else EinkSolidBorderIndication
     val currentLang by AppStrings.languageFlow.collectAsState()
     val baseDensity = LocalDensity.current
@@ -221,6 +447,9 @@ internal fun EinkMonoTheme(
         CompositionLocalProvider(
             LocalAppLanguage provides currentLang,
             LocalEinkDarkMode provides darkMode,
+            LocalEinkHighContrastMono provides highContrastMono,
+            LocalEinkPaletteTokens provides tokens,
+            LocalEinkBottomBarStyle provides bottomBarStyle,
             LocalDensity provides scaledDensity,
             LocalIndication provides indication,
             LocalRippleConfiguration provides null,
@@ -232,8 +461,9 @@ internal fun EinkMonoTheme(
 }
 
 /**
- * Pure monochrome double-bordered e-ink dialog with zero dim scrim and zero window animation.
- * Outer 2dp outline border + 4dp background inset + inner 1dp outline border.
+ * E-ink modal dialog with zero dim scrim and zero window animation.
+ * High-contrast mode uses classic double-border square frame; default 16-level grayscale uses a
+ * subtle 4dp rounded border with hairline header divider.
  */
 @Composable
 internal fun EinkDialog(
@@ -242,7 +472,7 @@ internal fun EinkDialog(
     properties: DialogProperties = DialogProperties(usePlatformDefaultWidth = false),
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val colors = MaterialTheme.colorScheme
+    val tokens = LocalEinkPaletteTokens.current
     val darkMode = LocalEinkDarkMode.current
     Dialog(onDismissRequest = onDismissRequest, properties = properties) {
         val view = LocalView.current
@@ -258,23 +488,32 @@ internal fun EinkDialog(
                 }
             }
         }
-        Box(
-            modifier = Modifier
+        val frameModifier = if (tokens.highContrastMono) {
+            Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 20.dp)
-                .background(colors.background)
-                .border(2.dp, colors.outline)
+                .background(tokens.background)
+                .border(2.dp, tokens.borderStrong)
                 .padding(4.dp)
-                .border(1.dp, colors.outline)
-                .background(colors.background)
-                .padding(16.dp),
-        ) {
+                .border(1.dp, tokens.borderStrong)
+                .background(tokens.background)
+                .padding(16.dp)
+        } else {
+            val shape = tokens.subtleShape
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .background(tokens.background, shape)
+                .border(1.dp, tokens.borderStrong, shape)
+                .padding(16.dp)
+        }
+        Box(modifier = frameModifier) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 if (!title.isNullOrBlank()) {
                     Text(
                         text = title,
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        color = colors.onBackground,
+                        color = tokens.ink,
                         modifier = Modifier.padding(bottom = 10.dp),
                     )
                     EinkDivider(modifier = Modifier.padding(bottom = 12.dp))
@@ -293,17 +532,32 @@ internal fun EinkMonoButton(
     enabled: Boolean = true,
     filled: Boolean = false,
 ) {
-    val colors = MaterialTheme.colorScheme
-    val bg = if (filled && enabled) colors.primary else colors.background
-    val fg = if (filled && enabled) colors.onPrimary else colors.onBackground
-    val borderWidth = if (enabled) 2.dp else 1.dp
+    val tokens = LocalEinkPaletteTokens.current
+    val shape = tokens.subtleShape
+    val bg = when {
+        filled && enabled -> tokens.accentBg
+        enabled && !tokens.highContrastMono -> tokens.surfaceSubtle
+        else -> tokens.surface
+    }
+    val fg = when {
+        filled && enabled -> tokens.accentInk
+        !enabled -> tokens.inkMuted
+        else -> tokens.ink
+    }
+    val borderWidth = if (tokens.highContrastMono && enabled) 2.dp else 1.dp
+    val borderColor = when {
+        filled && enabled -> tokens.accentBg
+        !enabled && !tokens.highContrastMono -> tokens.divider
+        tokens.highContrastMono -> tokens.borderStrong
+        else -> tokens.borderSubtle
+    }
     Box(
         modifier = modifier
-            .heightIn(min = 44.dp)
-            .background(bg)
-            .border(borderWidth, colors.outline)
+            .heightIn(min = 40.dp)
+            .background(bg, shape)
+            .border(borderWidth, borderColor, shape)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .padding(horizontal = 12.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -325,16 +579,31 @@ internal fun EinkMonoChip(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
 ) {
-    val colors = MaterialTheme.colorScheme
-    val bg = if (selected) colors.primary else colors.background
-    val fg = if (selected) colors.onPrimary else colors.onBackground
+    val tokens = LocalEinkPaletteTokens.current
+    val shape = tokens.pillShape
+    val bg = when {
+        selected -> tokens.accentBg
+        !tokens.highContrastMono -> tokens.surfaceSubtle
+        else -> tokens.surface
+    }
+    val fg = when {
+        selected -> tokens.accentInk
+        !enabled -> tokens.inkMuted
+        else -> tokens.ink
+    }
+    val borderWidth = if (selected && tokens.highContrastMono) 2.dp else 1.dp
+    val borderColor = when {
+        selected -> tokens.borderStrong
+        tokens.highContrastMono -> tokens.borderStrong
+        else -> tokens.borderSubtle
+    }
     Box(
         modifier = modifier
-            .heightIn(min = 38.dp)
-            .background(bg)
-            .border(if (selected) 2.dp else 1.dp, colors.outline)
+            .heightIn(min = 36.dp)
+            .background(bg, shape)
+            .border(borderWidth, borderColor, shape)
             .selectable(selected = selected, enabled = enabled, role = Role.RadioButton, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(horizontal = 10.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -356,6 +625,6 @@ internal fun EinkDivider(
     HorizontalDivider(
         modifier = modifier.fillMaxWidth(),
         thickness = thickness,
-        color = MaterialTheme.colorScheme.outline,
+        color = LocalEinkPaletteTokens.current.divider,
     )
 }

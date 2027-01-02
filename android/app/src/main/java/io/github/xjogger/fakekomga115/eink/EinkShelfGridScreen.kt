@@ -13,13 +13,11 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -273,10 +271,11 @@ internal fun EinkCoverImage(
         }
     }
 
+    val tokens = LocalEinkPaletteTokens.current
     Box(
         modifier = modifier
-            .background(colors.surface)
-            .border(1.dp, colors.outline),
+            .background(tokens.surface, tokens.subtleShape)
+            .border(1.dp, tokens.borderSubtle, tokens.subtleShape),
         contentAlignment = Alignment.Center,
     ) {
         val active = if (coversReleased) null else bitmapState.value
@@ -428,65 +427,6 @@ internal fun EinkStaticGrid(
                     }
                 }
             }
-        }
-    }
-}
-
-@Composable
-internal fun EinkPagerBar(
-    currentPage: Int,
-    totalPages: Int,
-    totalElements: Long,
-    loading: Boolean,
-    onPrevious: () -> Unit,
-    onNext: () -> Unit,
-    onOpenJumpDialog: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = MaterialTheme.colorScheme
-    val safeTotalPages = totalPages.coerceAtLeast(1)
-    val safePage = currentPage.coerceIn(0, safeTotalPages - 1)
-    Column(modifier = modifier.fillMaxWidth().background(colors.background)) {
-        EinkDivider(thickness = 1.dp)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            EinkMonoButton(
-                label = ctr("上一页"),
-                onClick = onPrevious,
-                enabled = !loading && safePage > 0,
-            )
-            Box(
-                modifier = Modifier
-                    .border(1.dp, colors.outline)
-                    .background(colors.surface)
-                    .clickable(enabled = !loading && safeTotalPages > 1, role = Role.Button, onClick = onOpenJumpDialog)
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = if (safeTotalPages > 1) {
-                        ctrf("第 %1\$d / %2\$d 页 [跳页]", safePage + 1, safeTotalPages)
-                    } else {
-                        ctrf("第 %1\$d / %2\$d 页", safePage + 1, safeTotalPages)
-                    },
-                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                    color = colors.onSurface,
-                    maxLines = 1,
-                )
-            }
-            EinkMonoButton(
-                label = ctr("下一页"),
-                onClick = onNext,
-                enabled = !loading && safePage + 1 < safeTotalPages,
-            )
-        }
-        if (totalElements < 0L) {
-            Spacer(modifier = Modifier.height(0.dp))
         }
     }
 }
@@ -715,70 +655,6 @@ internal fun EinkLibraryPickerDialog(
 }
 
 @Composable
-internal fun EinkBottomNavBar(
-    activeTab: EinkMainTab,
-    onSelectTab: (EinkMainTab) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = MaterialTheme.colorScheme
-    Column(modifier = modifier.fillMaxWidth().background(colors.background)) {
-        EinkDivider(thickness = 2.dp)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(50.dp),
-        ) {
-            val tabs = EinkMainTab.entries
-            for (index in tabs.indices) {
-                val tab = tabs[index]
-                val selected = tab == activeTab
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .background(if (selected) colors.primary else colors.surface)
-                        .selectable(
-                            selected = selected,
-                            role = Role.Tab,
-                            onClick = { onSelectTab(tab) },
-                        ),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(3.dp)
-                            .background(if (selected) colors.primary else colors.surface),
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = ctr(tab.label),
-                            style = MaterialTheme.typography.labelLarge.copy(
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                            ),
-                            color = if (selected) colors.onPrimary else colors.onSurface,
-                            maxLines = 1,
-                        )
-                    }
-                }
-                if (index < tabs.size - 1) {
-                    Box(
-                        modifier = Modifier
-                            .width(1.dp)
-                            .fillMaxHeight()
-                            .background(colors.outline),
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
 internal fun EinkShelfGridScreen(
     route: EinkRoute,
     origin: ServerOrigin,
@@ -821,8 +697,10 @@ internal fun EinkShelfGridScreen(
     measureKey: Any = route,
     onToggleDarkMode: (() -> Unit)? = null,
     onOpenOfflineShelf: (() -> Unit)? = null,
+    offlineCompletedCount: Int = 0,
 ) {
     val colors = MaterialTheme.colorScheme
+    val tokens = LocalEinkPaletteTokens.current
     val activeTab = route.mainTab() ?: EinkMainTab.HOME
     val activeSearch = when (route) {
         is EinkRoute.Home -> route.search
@@ -841,7 +719,7 @@ internal fun EinkShelfGridScreen(
             .fillMaxSize()
             .background(colors.background),
     ) {
-        // Section 1: Fixed Top Bar
+        // Section 1: Fixed Top Bar (K1 lightweight capsules, zero frontlight button)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -849,74 +727,18 @@ internal fun EinkShelfGridScreen(
                 .padding(horizontal = 10.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(
-                    modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    when (route) {
-                        is EinkRoute.Home -> {
-                            for (homeView in EinkHomeView.entries) {
-                                EinkMonoChip(
-                                    label = ctr(homeView.label),
-                                    selected = route.view == homeView,
-                                    onClick = { onSelectHomeView(homeView) },
-                                )
-                            }
-                        }
-                        is EinkRoute.CollectionDetail, is EinkRoute.ReadListDetail -> {
-                            EinkMonoButton(label = "←", onClick = onBackSubPage)
-                            Text(
-                                text = headerTitle,
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                color = colors.onBackground,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        else -> {
-                            Text(
-                                text = headerTitle,
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                color = colors.onBackground,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    if (onOpenOfflineShelf != null) {
-                        EinkMonoButton(
-                            label = ctr("离线"),
-                            onClick = onOpenOfflineShelf,
-                        )
-                    }
-                    if (onToggleDarkMode != null) {
-                        EinkMonoButton(
-                            label = if (prefs.darkMode) ctr("日间") else ctr("夜间"),
-                            onClick = onToggleDarkMode,
-                        )
-                    }
-                    EinkMonoButton(
-                        label = if (activeSearch.isNotBlank()) ctr("搜索*") else ctr("搜索"),
-                        onClick = onOpenSearchDialog,
-                        filled = activeSearch.isNotBlank(),
-                    )
-                    EinkMonoButton(
-                        label = if (!availableUpdateVersion.isNullOrBlank()) ctr("设置·新") else ctr("设置"),
-                        onClick = onOpenSettings,
-                    )
-                }
-            }
+            EinkShelfTopBar(
+                route = route,
+                headerTitle = headerTitle,
+                activeSearch = activeSearch,
+                darkMode = prefs.darkMode,
+                offlineCompletedCount = offlineCompletedCount,
+                onSelectHomeView = onSelectHomeView,
+                onBackSubPage = onBackSubPage,
+                onOpenSearchDialog = onOpenSearchDialog,
+                onToggleDarkMode = onToggleDarkMode,
+                onOpenOfflineShelf = onOpenOfflineShelf,
+            )
 
             // Library controls bar
             if (route is EinkRoute.Libraries) {
@@ -985,7 +807,8 @@ internal fun EinkShelfGridScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .border(1.dp, colors.outline)
+                        .background(tokens.surfaceSubtle, tokens.subtleShape)
+                        .border(1.dp, tokens.borderSubtle, tokens.subtleShape)
                         .padding(horizontal = 8.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -1098,7 +921,7 @@ internal fun EinkShelfGridScreen(
             }
         }
 
-        // Section 3: Bottom Pager Bar
+        // Section 3: Compact Frameless Bottom Pager Bar
         EinkPagerBar(
             currentPage = currentPage,
             totalPages = totalPages,
@@ -1107,12 +930,18 @@ internal fun EinkShelfGridScreen(
             onPrevious = onPreviousPage,
             onNext = onNextPage,
             onOpenJumpDialog = onOpenJumpDialog,
+            onFirstPage = { onJumpPage(0) },
+            onLastPage = { onJumpPage((totalPages - 1).coerceAtLeast(0)) },
         )
 
-        // Section 4: 5 Bottom Tabs
+        // Section 4: 6 Bottom Tabs (Home | Library | Saved | Lists | History | Settings)
         EinkBottomNavBar(
             activeTab = activeTab,
-            onSelectTab = onSelectTab,
+            onSelectTab = { tab ->
+                if (tab == EinkMainTab.SETTINGS) onOpenSettings() else onSelectTab(tab)
+            },
+            style = prefs.bottomBarStyle,
+            hasUpdateBadge = !availableUpdateVersion.isNullOrBlank(),
         )
     }
 

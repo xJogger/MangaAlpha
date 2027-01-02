@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -31,6 +32,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -39,6 +41,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
+import io.github.xjogger.fakekomga115.eink.LocalEinkPaletteTokens
 import io.github.xjogger.fakekomga115.i18n.ctr
 import io.github.xjogger.fakekomga115.i18n.ctrf
 import kotlin.math.roundToInt
@@ -55,9 +58,15 @@ internal fun EinkModalSheet(
     compactHeader: (@Composable () -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
+    val tokens = LocalEinkPaletteTokens.current
     val isEinkDark = LocalReaderEinkDarkMode.current
-    // Enforce zero translucent scrim in e-ink dark mode (Decision D1: pure #000000/#FFFFFF, zero alpha).
+    // Enforce zero translucent scrim in e-ink mode (zero grey dim overlay over manga page).
     val effectiveScrim = if (isEinkDark) Color.Transparent else scrim
+    val sheetShape = if (tokens.highContrastMono) {
+        RectangleShape
+    } else {
+        RoundedCornerShape(topStart = tokens.subtleRadius, topEnd = tokens.subtleRadius)
+    }
     BackHandler(onBack = onDismiss)
     Box(Modifier.fillMaxSize()) {
         Box(
@@ -73,8 +82,9 @@ internal fun EinkModalSheet(
             val useCompactHeader = maxHeight < 210.dp && compactHeader != null
             Surface(
                 Modifier.fillMaxWidth()
-                    .then(if (isEinkDark) Modifier.border(1.dp, colors.outline) else Modifier)
+                    .then(if (isEinkDark) Modifier.border(1.dp, tokens.borderSubtle, sheetShape) else Modifier)
                     .semantics { paneTitle = title },
+                shape = sheetShape,
                 color = colors.surface,
                 contentColor = colors.onSurface,
             ) {
@@ -82,7 +92,7 @@ internal fun EinkModalSheet(
                     colorPreview,
                     title = {
                         Column {
-                            HorizontalDivider(color = colors.outline)
+                            HorizontalDivider(color = tokens.divider)
                             if (useCompactHeader) {
                                 compactHeader?.invoke()
                             } else {
@@ -185,9 +195,9 @@ private data class Probe(val index: Int)
 
 @Composable
 private fun EinkSheetFooter(page: Int, total: Int, onPage: (Int) -> Unit) {
-    val colors = MaterialTheme.colorScheme
+    val tokens = LocalEinkPaletteTokens.current
     Column {
-        HorizontalDivider(color = colors.outline)
+        HorizontalDivider(color = tokens.divider)
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -197,7 +207,7 @@ private fun EinkSheetFooter(page: Int, total: Int, onPage: (Int) -> Unit) {
             Text(
                 ctrf("第 %1\$d / %2\$d 页", page, total), Modifier.weight(1f),
                 style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center,
-                color = colors.onSurface,
+                color = tokens.ink,
             )
             EinkButton(ctr("下一页"), enabled = page < total) { onPage(page + 1) }
         }
@@ -212,20 +222,32 @@ internal fun EinkButton(
     selected: Boolean? = null,
     onClick: () -> Unit,
 ) {
-    val colors = MaterialTheme.colorScheme
+    val tokens = LocalEinkPaletteTokens.current
+    val shape = tokens.subtleShape
     val inverted = selected == true
+    val bg = when {
+        inverted -> tokens.accentBg
+        enabled && !tokens.highContrastMono -> tokens.surfaceSubtle
+        else -> tokens.surface
+    }
+    val fg = when {
+        inverted -> tokens.accentInk
+        !enabled -> tokens.inkMuted
+        else -> tokens.ink
+    }
+    val borderColor = if (inverted || tokens.highContrastMono) tokens.borderStrong else tokens.borderSubtle
     val action = if (selected == null) Modifier.clickable(enabled = enabled, role = Role.Button, onClick = onClick)
     else Modifier.selectable(selected, enabled = enabled, role = Role.RadioButton, onClick = onClick)
     Box(
         modifier.heightIn(min = 32.dp)
-            .background(if (inverted) colors.primary else colors.surface)
-            .then(if (enabled) Modifier.border(1.dp, colors.outline) else Modifier)
+            .background(bg, shape)
+            .then(if (enabled) Modifier.border(1.dp, borderColor, shape) else Modifier)
             .then(action).padding(horizontal = 6.dp, vertical = 3.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             label, style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center,
-            color = if (inverted) colors.onPrimary else colors.onSurface,
+            color = fg,
         )
     }
 }

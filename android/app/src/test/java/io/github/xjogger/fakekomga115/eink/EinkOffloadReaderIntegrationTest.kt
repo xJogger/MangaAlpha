@@ -1072,7 +1072,7 @@ class EinkOffloadReaderIntegrationTest {
         var clearedOverride = 0
 
         compose.setContent {
-            ReaderTheme(einkMode = true, einkDarkMode = darkMode) {
+            ReaderTheme(einkMode = true, einkDarkMode = darkMode, einkHighContrastMono = true) {
                 val bg = if (darkMode) Color.Black else Color.White
                 Box(Modifier.size(600.dp, 800.dp).background(bg)) {
                     ReaderSettingsSheet(
@@ -1674,7 +1674,7 @@ class EinkOffloadReaderIntegrationTest {
 
         try {
             compose.setContent {
-                ReaderTheme(einkMode = true, einkDarkMode = true) {
+                ReaderTheme(einkMode = true, einkDarkMode = true, einkHighContrastMono = true) {
                     Box(Modifier.size(600.dp, 800.dp).background(Color.Black)) {
                         when (scene) {
                             "chrome" -> {

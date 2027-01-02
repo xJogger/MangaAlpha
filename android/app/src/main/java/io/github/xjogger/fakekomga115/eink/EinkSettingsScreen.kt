@@ -587,15 +587,23 @@ internal fun EinkSettingsScreen(
                 }
 
                 EinkSettingsPage.DISPLAY -> {
-                    val displaySpacing = if (FlavorEinkHostBridge.SUPPORTS_STANDARD_MODE_SWITCH) 6.dp else 8.dp
+                    val displaySpacing = 6.dp
                     val displayBlocks = buildList<@Composable () -> Unit> {
-                        // D-1: UI Theme (pure black & white dark mode)
+                        // D-1: UI Theme (day/night dark mode)
                         add {
                             EinkToggleRow(
                                 label = ctr("黑夜模式（纯黑底白字）"),
                                 subtitle = ctr("仅改变界面底色与文字，漫画画面是否反色由阅读器内独立控制"),
                                 checked = prefs.darkMode,
                                 onToggle = { onPrefsChange(prefs.copy(darkMode = !prefs.darkMode)) },
+                            )
+                        }
+                        // D-1b: High-Contrast Pure B&W mode for fast-refresh e-ink panels (default OFF = 16-level grayscale)
+                        add {
+                            EinkToggleRow(
+                                label = ctr("高对比纯黑白（适合极速快刷）"),
+                                checked = prefs.highContrastMono,
+                                onToggle = { onPrefsChange(prefs.copy(highContrastMono = !prefs.highContrastMono)) },
                             )
                         }
                         // D-6: Grid density
@@ -715,6 +723,35 @@ internal fun EinkSettingsScreen(
                                             )
                                         }
                                     }
+                                }
+                            }
+                        }
+                        // Bottom bar icon/label display style (synced to both bookshelf & e-ink reader)
+                        add {
+                            val tokens = LocalEinkPaletteTokens.current
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(tokens.surface, tokens.subtleShape)
+                                    .border(1.dp, tokens.borderSubtle, tokens.subtleShape)
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = ctr("底栏显示模式"),
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = tokens.ink,
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                for (barStyle in EinkBottomBarStyle.entries) {
+                                    EinkMonoChip(
+                                        label = ctr(barStyle.label),
+                                        selected = prefs.bottomBarStyle == barStyle,
+                                        onClick = { onPrefsChange(prefs.copy(bottomBarStyle = barStyle)) },
+                                    )
                                 }
                             }
                         }

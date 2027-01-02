@@ -81,6 +81,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
+import io.github.xjogger.fakekomga115.eink.LocalEinkPaletteTokens
 import io.github.xjogger.fakekomga115.i18n.LocalAppLanguage
 import io.github.xjogger.fakekomga115.i18n.ctr
 import io.github.xjogger.fakekomga115.i18n.ctrf
@@ -380,6 +381,8 @@ internal fun ReaderEpubUnsupportedCard(
 ) {
     val colors = MaterialTheme.colorScheme
     val einkMode = LocalReaderEinkMode.current
+    val tokens = LocalEinkPaletteTokens.current
+    val einkShape = tokens.subtleShape
     val hasSkip = onSkipNextVolume != null
     val hasDownload = notice.canDownload && onDownloadOrOpenEpub != null
     val cardModifier = modifier
@@ -389,8 +392,8 @@ internal fun ReaderEpubUnsupportedCard(
         .semantics { liveRegion = LiveRegionMode.Polite }
     Card(
         modifier = cardModifier,
-        shape = if (einkMode) RectangleShape else CardDefaults.shape,
-        border = if (einkMode) BorderStroke(1.5.dp, colors.outline) else null,
+        shape = if (einkMode) einkShape else CardDefaults.shape,
+        border = if (einkMode) BorderStroke(if (tokens.highContrastMono) 1.5.dp else 1.dp, tokens.borderSubtle) else null,
         colors = CardDefaults.cardColors(containerColor = colors.surfaceContainerHigh, contentColor = colors.onSurface),
     ) {
         val contentModifier = Modifier
@@ -436,7 +439,7 @@ internal fun ReaderEpubUnsupportedCard(
                     Button(
                         onClick = onSkipNextVolume,
                         enabled = !notice.downloading,
-                        shape = if (einkMode) RectangleShape else ButtonDefaults.shape,
+                        shape = if (einkMode) einkShape else ButtonDefaults.shape,
                         colors = if (einkMode) {
                             ButtonDefaults.buttonColors(
                                 containerColor = colors.primary,
@@ -463,7 +466,7 @@ internal fun ReaderEpubUnsupportedCard(
                         !hasSkip -> Button(
                             onClick = onDownloadOrOpenEpub,
                             enabled = !notice.downloading,
-                            shape = if (einkMode) RectangleShape else ButtonDefaults.shape,
+                            shape = if (einkMode) einkShape else ButtonDefaults.shape,
                             colors = if (einkMode) {
                                 ButtonDefaults.buttonColors(
                                     containerColor = colors.primary,
@@ -482,8 +485,8 @@ internal fun ReaderEpubUnsupportedCard(
                         einkMode -> OutlinedButton(
                             onClick = onDownloadOrOpenEpub,
                             enabled = !notice.downloading,
-                            shape = RectangleShape,
-                            border = BorderStroke(1.dp, colors.outline),
+                            shape = einkShape,
+                            border = BorderStroke(1.dp, tokens.borderSubtle),
                             colors = ButtonDefaults.outlinedButtonColors(
                                 containerColor = colors.surface,
                                 contentColor = colors.onSurface,
@@ -506,8 +509,8 @@ internal fun ReaderEpubUnsupportedCard(
                 if (einkMode) {
                     OutlinedButton(
                         onClick = onBack,
-                        shape = RectangleShape,
-                        border = BorderStroke(1.dp, colors.outline),
+                        shape = einkShape,
+                        border = BorderStroke(1.dp, tokens.borderSubtle),
                         colors = ButtonDefaults.outlinedButtonColors(
                             containerColor = colors.surface,
                             contentColor = colors.onSurface,

@@ -44,6 +44,7 @@ import androidx.compose.ui.test.isEditable
 import com.github.takahirom.roborazzi.ExperimentalRoborazziApi
 import com.github.takahirom.roborazzi.captureRoboImage
 import com.github.takahirom.roborazzi.captureScreenRoboImage
+import io.github.xjogger.fakekomga115.i18n.AppStrings
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadCapabilities
 import io.github.xjogger.fakekomga115.reader.model.EinkOffloadConfig
 import io.github.xjogger.fakekomga115.reader.ui.EinkButton
@@ -115,6 +116,7 @@ class EinkBookshelfScreenshotGateTest {
     @After
     fun tearDown() {
         TofuCertStore.clearAll()
+        AppStrings.resetForTest()
         tempCoverDir.deleteRecursively()
         Snapshot.sendApplyNotifications()
         Shadows.shadowOf(Looper.getMainLooper()).idle()
@@ -365,10 +367,12 @@ class EinkBookshelfScreenshotGateTest {
 
         val expectedInOrder = buildList {
             add("黑夜模式（纯黑底白字）")
+            add("高对比纯黑白（适合极速快刷）")
             add("书架网格密度")
             add("界面字号缩放")
             add("书架自动全刷间隔")
             add("清理本地封面缓存")
+            add("底栏显示模式")
             add("物理音量键翻书架页")
             add("反转音量键翻页方向")
             if (FlavorEinkHostBridge.SUPPORTS_STANDARD_MODE_SWITCH) {
@@ -434,10 +438,12 @@ class EinkBookshelfScreenshotGateTest {
 
         val expectedLabels = buildList {
             add("黑夜模式（纯黑底白字）")
+            add("高对比纯黑白（适合极速快刷）")
             add("书架网格密度")
             add("界面字号缩放")
             add("书架自动全刷间隔")
             add("清理本地封面缓存")
+            add("底栏显示模式")
             add("物理音量键翻书架页")
             add("反转音量键翻页方向")
             if (FlavorEinkHostBridge.SUPPORTS_STANDARD_MODE_SWITCH) {
@@ -472,7 +478,7 @@ class EinkBookshelfScreenshotGateTest {
     }
 
     // -------------------------------------------------------------------------
-    // 4b. Pure Black & White Dark Mode (Decision D1) Purity & Reader Modal Sheet
+    // 4b. Dual-Mode (16-Level Grayscale Default + High-Contrast Pure B&W) Dark/Day & 6-Tab Gates
     // -------------------------------------------------------------------------
 
     @Test
@@ -487,10 +493,11 @@ class EinkBookshelfScreenshotGateTest {
             gridDensity = EinkGridDensity.STANDARD,
             textScale = EinkTextScale.NORMAL,
             darkMode = true,
+            highContrastMono = false,
         )
         compose.setContent {
             key(remountPass.intValue) {
-                EinkMonoTheme(darkMode = true) {
+                EinkMonoTheme(darkMode = true, highContrastMono = false) {
                     EinkShelfGridScreen(
                         route = EinkRoute.Home(view = EinkHomeView.RECENT, page = 0),
                         origin = origin,
@@ -542,6 +549,7 @@ class EinkBookshelfScreenshotGateTest {
         assertNoScrollableNodes()
         compose.onNodeWithText("日间").assertFullyDisplayed()
         compose.onNodeWithText("搜索").assertFullyDisplayed()
+        compose.onAllNodesWithText("设置").assertCountEquals(1)
         compose.onNodeWithText("设置").assertFullyDisplayed()
 
         val darkShelfFile = screenshot("eink-shelf-home-dark-600x800")
@@ -552,23 +560,17 @@ class EinkBookshelfScreenshotGateTest {
             expectedW = 600,
             expectedH = 800,
             extraExcludedRects = coverExclusionRects,
+            strictBinary = false,
+            requireGrayscaleLevels = true,
         )
-        // In dark mode, active bottom tab is pure white (#FFFFFF) and inactive tab is pure black (#000000).
+        assertBottomNavActiveIndicatorBar(
+            file = darkShelfFile,
+            activeTabLabel = "首页",
+            inactiveTabLabel = "书库",
+            darkMode = true,
+        )
         val bmp = decodeRawPng(darkShelfFile)
         try {
-            val activeBounds = compose.onNodeWithText("首页").fetchSemanticsNode().boundsInRoot
-            val inactiveBounds = compose.onNodeWithText("书库").fetchSemanticsNode().boundsInRoot
-            assertEquals(
-                "Dark mode active tab must be pure white",
-                PURE_WHITE,
-                bmp.getPixel((activeBounds.left + 8f).toInt(), activeBounds.center.y.toInt()),
-            )
-            assertEquals(
-                "Dark mode inactive tab must be pure black",
-                PURE_BLACK,
-                bmp.getPixel((inactiveBounds.left + 8f).toInt(), inactiveBounds.center.y.toInt()),
-            )
-            // Outer top-left margin must be pure black
             assertEquals("Dark mode canvas must be pure black", PURE_BLACK, bmp.getPixel(2, 2))
         } finally {
             bmp.recycle()
@@ -577,9 +579,167 @@ class EinkBookshelfScreenshotGateTest {
 
     @Test
     @Config(qualifiers = QUALIFIER_6_INCH)
+    fun highContrastMonoDayAndNightShelf6Inch600x800AreStrictlyBinaryBlackAndWhite() {
+        val loadedCovers = AtomicInteger(0)
+        val coverLoader = createMonochromeCoverLoader(loadedCovers, missingItemId = "s-6")
+        var measuredPageSize = 0
+        val remountPass = mutableIntStateOf(0)
+        val darkState = androidx.compose.runtime.mutableStateOf(false)
+        val tiles = sampleHomeTiles()
+        compose.setContent {
+            key(remountPass.intValue, darkState.value) {
+                EinkMonoTheme(darkMode = darkState.value, highContrastMono = true) {
+                    EinkShelfGridScreen(
+                        route = EinkRoute.Home(view = EinkHomeView.RECENT, page = 0),
+                        origin = origin,
+                        coverLoader = coverLoader,
+                        userId = "u-1",
+                        coverVersion = "1",
+                        prefs = EinkShelfPrefs(darkMode = darkState.value, highContrastMono = true),
+                        libraries = sampleLibraries(),
+                        headerTitle = "首页",
+                        tiles = tiles,
+                        totalElements = 24L,
+                        totalPages = 3,
+                        loading = false,
+                        errorMessage = null,
+                        showSearchDialog = false,
+                        showJumpDialog = false,
+                        showLibraryPicker = false,
+                        onPageSizeMeasured = { measuredPageSize = it },
+                        onSelectHomeView = {},
+                        onSelectLibrary = {},
+                        onSelectSort = {},
+                        onToggleMerge = {},
+                        onOpenSearchDialog = {},
+                        onDismissSearchDialog = {},
+                        onApplySearch = {},
+                        onOpenJumpDialog = {},
+                        onDismissJumpDialog = {},
+                        onJumpPage = {},
+                        onOpenLibraryPicker = {},
+                        onDismissLibraryPicker = {},
+                        onPreviousPage = {},
+                        onNextPage = {},
+                        onRetry = {},
+                        onBackSubPage = {},
+                        onOpenSettings = {},
+                        onSelectTab = {},
+                        onToggleDarkMode = {},
+                    )
+                }
+            }
+        }
+        waitForCoversRendered(
+            coverLoader = coverLoader,
+            expectedCachedCovers = 5,
+            isReady = { measuredPageSize > 0 && loadedCovers.get() >= 5 },
+            absentFallbackTexts = listOf("钢之", "葬送", "迷宫", "光死", "虫师"),
+            triggerRemount = { remountPass.intValue++ },
+        )
+        val dayMonoFile = screenshot("eink-shelf-home-mono-day-600x800")
+        compose.onRoot().captureRoboImage(dayMonoFile)
+        val coverExclusionRects = computeTileCoverExclusionRects(tiles.map { it.title })
+        val iconBoxes = computeVectorIconExclusionRects(600, 800)
+        assertRootScreenshotPurity(
+            file = dayMonoFile,
+            expectedW = 600,
+            expectedH = 800,
+            extraExcludedRects = coverExclusionRects + iconBoxes,
+            strictBinary = true,
+        )
+        assertBottomNavActiveIndicatorBar(dayMonoFile, "首页", "书库", darkMode = false)
+
+        compose.runOnIdle { darkState.value = true }
+        compose.waitForIdle()
+        val nightMonoFile = screenshot("eink-shelf-home-mono-night-600x800")
+        compose.onRoot().captureRoboImage(nightMonoFile)
+        val nightCoverRects = computeTileCoverExclusionRects(tiles.map { it.title })
+        val nightIconBoxes = computeVectorIconExclusionRects(600, 800)
+        assertRootScreenshotPurity(
+            file = nightMonoFile,
+            expectedW = 600,
+            expectedH = 800,
+            extraExcludedRects = nightCoverRects + nightIconBoxes,
+            strictBinary = true,
+        )
+        assertBottomNavActiveIndicatorBar(nightMonoFile, "首页", "书库", darkMode = true)
+    }
+
+    @Test
+    @Config(qualifiers = QUALIFIER_6_INCH)
+    fun sixTabBottomNav6Inch600x800At130xChineseAndEnglishZeroTruncationAndNoFrontlight() {
+        val app = RuntimeEnvironment.getApplication()
+        val coverLoader = createMonochromeCoverLoader(AtomicInteger(0))
+        compose.setContent {
+            EinkMonoTheme(textScale = EinkTextScale.EXTRA_LARGE) {
+                EinkShelfGridScreen(
+                    route = EinkRoute.Home(view = EinkHomeView.RECENT, page = 0),
+                    origin = origin,
+                    coverLoader = coverLoader,
+                    userId = "u-1",
+                    coverVersion = "1",
+                    prefs = EinkShelfPrefs(textScale = EinkTextScale.EXTRA_LARGE),
+                    libraries = sampleLibraries(),
+                    headerTitle = "首页",
+                    tiles = emptyList(),
+                    totalElements = 24L,
+                    totalPages = 3,
+                    loading = false,
+                    errorMessage = null,
+                    showSearchDialog = false,
+                    showJumpDialog = false,
+                    showLibraryPicker = false,
+                    onPageSizeMeasured = {},
+                    onSelectHomeView = {},
+                    onSelectLibrary = {},
+                    onSelectSort = {},
+                    onToggleMerge = {},
+                    onOpenSearchDialog = {},
+                    onDismissSearchDialog = {},
+                    onApplySearch = {},
+                    onOpenJumpDialog = {},
+                    onDismissJumpDialog = {},
+                    onJumpPage = {},
+                    onOpenLibraryPicker = {},
+                    onDismissLibraryPicker = {},
+                    onPreviousPage = {},
+                    onNextPage = {},
+                    onRetry = {},
+                    onBackSubPage = {},
+                    onOpenSettings = {},
+                    onSelectTab = {},
+                    onToggleDarkMode = {},
+                    onOpenOfflineShelf = {},
+                )
+            }
+        }
+        compose.waitForIdle()
+        for (tab in EinkMainTab.entries) {
+            compose.onNodeWithText(tab.label).assertFullyDisplayed()
+        }
+        for (forbidden in listOf("前光", "亮度", "冷暖光")) {
+            compose.onAllNodesWithText(forbidden, substring = true).assertCountEquals(0)
+        }
+
+        compose.runOnIdle { AppStrings.setLanguage(app, "en") }
+        compose.waitForIdle()
+        for (enLabel in listOf("Home", "Library", "Saved", "Lists", "History", "Settings")) {
+            compose.onNodeWithText(enLabel).assertFullyDisplayed()
+        }
+        for (forbidden in listOf("Frontlight", "Brightness", "Warmth")) {
+            compose.onAllNodesWithText(forbidden, substring = true).assertCountEquals(0)
+        }
+        val enShot = screenshot("eink-shelf-6tab-130x-en-600x800")
+        compose.onRoot().captureRoboImage(enShot)
+        assertRootScreenshotPurity(enShot, expectedW = 600, expectedH = 800, strictBinary = false, requireGrayscaleLevels = true)
+    }
+
+    @Test
+    @Config(qualifiers = QUALIFIER_6_INCH)
     fun readerEinkDarkModalSheet6Inch600x800ZeroAlphaScrimAndPureBlackAndWhite() {
         compose.setContent {
-            ReaderTheme(einkMode = true, einkDarkMode = true) {
+            ReaderTheme(einkMode = true, einkDarkMode = true, einkHighContrastMono = true) {
                 // Pure white page backdrop proves that the translucent scrim passed below is
                 // stripped to Color.Transparent (0% alpha, zero grey darkening over the page).
                 Box(
@@ -606,7 +766,7 @@ class EinkBookshelfScreenshotGateTest {
 
         val sheetFile = screenshot("eink-reader-modal-dark-600x800")
         compose.onRoot().captureRoboImage(sheetFile)
-        assertRootScreenshotPurity(sheetFile, expectedW = 600, expectedH = 800)
+        assertRootScreenshotPurity(sheetFile, expectedW = 600, expectedH = 800, strictBinary = true)
         val bmp = decodeRawPng(sheetFile)
         try {
             assertEquals(
@@ -860,8 +1020,8 @@ class EinkBookshelfScreenshotGateTest {
         compose.onNodeWithText("最近添加").assertFullyDisplayed().assertIsSelected()
         compose.onNodeWithText("继续阅读").assertFullyDisplayed()
         compose.onNodeWithText("搜索").assertFullyDisplayed()
-        compose.onNodeWithText("设置").assertFullyDisplayed()
-        compose.onNodeWithText("第 1 / 3 页 [跳页]").assertFullyDisplayed()
+        compose.onAllNodesWithText("设置").assertCountEquals(1)
+        compose.onNodeWithText("1 / 3").assertFullyDisplayed()
         for (tab in EinkMainTab.entries) {
             compose.onNodeWithText(tab.label).assertFullyDisplayed()
         }
@@ -875,8 +1035,10 @@ class EinkBookshelfScreenshotGateTest {
             expectedW = expectedW,
             expectedH = expectedH,
             extraExcludedRects = coverExclusionRects,
+            strictBinary = false,
+            requireGrayscaleLevels = true,
         )
-        assertBottomNavHighlightPureBlackAndOthersWhite(file, activeTabLabel = "首页", inactiveTabLabel = "书库")
+        assertBottomNavActiveIndicatorBar(file, activeTabLabel = "首页", inactiveTabLabel = "书库", darkMode = false)
     }
 
     private fun verifyShelfLibrariesScreen(tag: String, expectedW: Int, expectedH: Int) {
@@ -951,7 +1113,7 @@ class EinkBookshelfScreenshotGateTest {
         }
         compose.onNodeWithText(EinkSeriesSort.BGM_RANK.label).assertIsSelected()
         compose.onNodeWithText("[✓] 合并同名").assertFullyDisplayed().assertIsSelected()
-        compose.onNodeWithText("第 2 / 5 页 [跳页]").assertFullyDisplayed()
+        compose.onNodeWithText("2 / 5").assertFullyDisplayed()
         for (tab in EinkMainTab.entries) {
             compose.onNodeWithText(tab.label).assertFullyDisplayed()
         }
@@ -965,8 +1127,10 @@ class EinkBookshelfScreenshotGateTest {
             expectedW = expectedW,
             expectedH = expectedH,
             extraExcludedRects = coverExclusionRects,
+            strictBinary = false,
+            requireGrayscaleLevels = true,
         )
-        assertBottomNavHighlightPureBlackAndOthersWhite(file, activeTabLabel = "书库", inactiveTabLabel = "首页")
+        assertBottomNavActiveIndicatorBar(file, activeTabLabel = "书库", inactiveTabLabel = "首页", darkMode = false)
     }
 
     private fun verifySeriesDetailScreen(tag: String, expectedW: Int, expectedH: Int) {
@@ -1042,7 +1206,7 @@ class EinkBookshelfScreenshotGateTest {
         compose.onNodeWithText("✓ 已读").assertFullyDisplayed()
         compose.onNodeWithText("第 42/192 页").assertFullyDisplayed()
         compose.onNodeWithText("EPUB").assertFullyDisplayed()
-        compose.onNodeWithText("第 1 / 2 页 [跳页]").assertFullyDisplayed()
+        compose.onNodeWithText("1 / 2").assertFullyDisplayed()
 
         val file = screenshot("eink-series-detail-$tag")
         compose.onRoot().captureRoboImage(file)
@@ -1052,6 +1216,8 @@ class EinkBookshelfScreenshotGateTest {
             expectedW = expectedW,
             expectedH = expectedH,
             extraExcludedRects = coverExclusionRects,
+            strictBinary = false,
+            requireGrayscaleLevels = true,
         )
     }
 
@@ -1107,32 +1273,50 @@ class EinkBookshelfScreenshotGateTest {
         compose.onRoot().captureRoboImage(accountFile)
         assertRootScreenshotPurity(accountFile, expectedW, expectedH)
 
-        // Page 2/5: Display & Controls (including pure B&W dark mode switch + D3 item order)
+        // Page 2/5: Display & Controls (16-level grayscale + high-contrast pure B&W + bottom bar style + D3 order)
         compose.onNodeWithText("下一页").performClick()
         compose.waitForIdle()
         assertNoScrollableNodes()
         compose.onNodeWithText("显示与操控").assertFullyDisplayed()
-        val darkTop = compose.onNodeWithText("黑夜模式（纯黑底白字）").assertFullyDisplayed().fetchSemanticsNode().boundsInRoot.top
-        val gridTop = compose.onNodeWithText("书架网格密度").assertFullyDisplayed().fetchSemanticsNode().boundsInRoot.top
-        val scaleTop = compose.onNodeWithText("界面字号缩放").assertFullyDisplayed().fetchSemanticsNode().boundsInRoot.top
-        val refreshTop = compose.onNodeWithText("书架自动全刷间隔").assertFullyDisplayed().fetchSemanticsNode().boundsInRoot.top
-        val cacheTop = compose.onNodeWithText("清理本地封面缓存").assertFullyDisplayed().fetchSemanticsNode().boundsInRoot.top
-        val volTop = compose.onNodeWithText("物理音量键翻书架页").assertFullyDisplayed().fetchSemanticsNode().boundsInRoot.top
-        val invVolTop = compose.onNodeWithText("反转音量键翻页方向").assertFullyDisplayed().fetchSemanticsNode().boundsInRoot.top
-        assertTrue("D-1 dark mode must precede D-6 grid density", darkTop < gridTop)
-        assertTrue("D-6 grid density must precede D-7 text scale", gridTop < scaleTop)
-        assertTrue("D-7 text scale must precede D-8 auto full refresh", scaleTop < refreshTop)
-        assertTrue("D-8 auto full refresh must precede D-9 cover cache clear", refreshTop < cacheTop)
-        assertTrue("D-9 cover cache clear must precede Android volume key toggle", cacheTop < volTop)
-        assertTrue("Volume key toggle must precede invert volume key toggle", volTop < invVolTop)
-        if (FlavorEinkHostBridge.SUPPORTS_STANDARD_MODE_SWITCH) {
-            val switchTop = compose.onNodeWithText("返回标准彩色模式").assertFullyDisplayed().fetchSemanticsNode().boundsInRoot.top
-            assertTrue("Android volume key toggles must precede standard-mode switch buttons", invVolTop < switchTop)
+        val expectedDisplayOrder = buildList {
+            add("黑夜模式（纯黑底白字）")
+            add("高对比纯黑白（适合极速快刷）")
+            add("书架网格密度")
+            add("界面字号缩放")
+            add("书架自动全刷间隔")
+            add("清理本地封面缓存")
+            add("底栏显示模式")
+            add("物理音量键翻书架页")
+            add("反转音量键翻页方向")
+            if (FlavorEinkHostBridge.SUPPORTS_STANDARD_MODE_SWITCH) {
+                add("返回标准彩色模式")
+                add("打开手机端设置")
+            }
         }
-        compose.onNodeWithText("第 2 / 5 页 · 显示").assertFullyDisplayed()
         val displayFile = screenshot("eink-settings-display-$tag")
         compose.onRoot().captureRoboImage(displayFile)
-        assertRootScreenshotPurity(displayFile, expectedW = expectedW, expectedH = expectedH)
+        assertRootScreenshotPurity(displayFile, expectedW = expectedW, expectedH = expectedH, strictBinary = false, requireGrayscaleLevels = true)
+        val seenDisplay = linkedSetOf<String>()
+        var subPageGuard = 0
+        while (subPageGuard < 6) {
+            subPageGuard++
+            assertNoScrollableNodes()
+            var lastTop = -1f
+            for (label in expectedDisplayOrder) {
+                if (compose.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty()) {
+                    val top = compose.onNodeWithText(label).assertFullyDisplayed().fetchSemanticsNode().boundsInRoot.top
+                    assertTrue("Display item '$label' out of order (top=$top <= $lastTop)", top > lastTop)
+                    lastTop = top
+                    seenDisplay.add(label)
+                }
+            }
+            val nextSub = compose.onAllNodesWithText("下子页").fetchSemanticsNodes()
+            if (nextSub.isEmpty() || nextSub.single().config.getOrNull(SemanticsProperties.Disabled) != null) break
+            compose.onNodeWithText("下子页").assertFullyDisplayed().performClick()
+            compose.waitForIdle()
+        }
+        assertEquals(expectedDisplayOrder, seenDisplay.toList())
+        compose.onNodeWithText("第 2 / 5 页 · 显示").assertFullyDisplayed()
 
         // Page 3/5: Server Real-Time Compute Offload (collapsed 4-axis + expanded advanced tuning, zero scroll)
         compose.onNodeWithText("下一页").performClick()
@@ -1188,7 +1372,7 @@ class EinkBookshelfScreenshotGateTest {
     }
 
     // -------------------------------------------------------------------------
-    // Pixel-Level Monochrome Purity Gates
+    // Pixel-Level Dual-Mode Purity Gates (16-Level Grayscale Default & High-Contrast Binary)
     // -------------------------------------------------------------------------
 
     private fun assertRootScreenshotPurity(
@@ -1196,22 +1380,28 @@ class EinkBookshelfScreenshotGateTest {
         expectedW: Int,
         expectedH: Int,
         extraExcludedRects: List<AndroidRect> = emptyList(),
+        strictBinary: Boolean = false,
+        requireGrayscaleLevels: Boolean = false,
     ) {
         val bitmap = decodeRawPng(file)
         try {
             assertEquals("${file.name} width", expectedW, bitmap.width)
             assertEquals("${file.name} height", expectedH, bitmap.height)
-            val textRects = collectSemanticsTextRects(
-                useWindowCoords = false,
-                screenW = bitmap.width,
-                screenH = bitmap.height,
-            )
             assertZeroChromaAndOpaque(bitmap, file.name)
-            assertStrictBinaryOutsideExclusions(
-                bitmap = bitmap,
-                label = file.name,
-                excludedRects = textRects + extraExcludedRects,
-            )
+            if (strictBinary) {
+                val textRects = collectSemanticsTextRects(
+                    useWindowCoords = false,
+                    screenW = bitmap.width,
+                    screenH = bitmap.height,
+                )
+                assertStrictBinaryOutsideExclusions(
+                    bitmap = bitmap,
+                    label = file.name,
+                    excludedRects = textRects + extraExcludedRects,
+                )
+            } else if (requireGrayscaleLevels) {
+                assertHasIntermediateGrayscaleLevels(bitmap, file.name)
+            }
         } finally {
             bitmap.recycle()
         }
@@ -1223,22 +1413,25 @@ class EinkBookshelfScreenshotGateTest {
         expectedH: Int,
         expectedPureWhiteSamplePoints: List<Pair<Int, Int>>,
         extraExcludedRects: List<AndroidRect> = emptyList(),
+        strictBinary: Boolean = false,
     ) {
         val bitmap = decodeRawPng(file)
         try {
             assertEquals("${file.name} width", expectedW, bitmap.width)
             assertEquals("${file.name} height", expectedH, bitmap.height)
-            val textRects = collectSemanticsTextRects(
-                useWindowCoords = true,
-                screenW = bitmap.width,
-                screenH = bitmap.height,
-            )
             assertZeroChromaAndOpaque(bitmap, file.name)
-            assertStrictBinaryOutsideExclusions(
-                bitmap = bitmap,
-                label = file.name,
-                excludedRects = textRects + extraExcludedRects,
-            )
+            if (strictBinary) {
+                val textRects = collectSemanticsTextRects(
+                    useWindowCoords = true,
+                    screenW = bitmap.width,
+                    screenH = bitmap.height,
+                )
+                assertStrictBinaryOutsideExclusions(
+                    bitmap = bitmap,
+                    label = file.name,
+                    excludedRects = textRects + extraExcludedRects,
+                )
+            }
             for ((x, y) in expectedPureWhiteSamplePoints) {
                 val px = bitmap.getPixel(x, y)
                 assertEquals(
@@ -1250,6 +1443,26 @@ class EinkBookshelfScreenshotGateTest {
         } finally {
             bitmap.recycle()
         }
+    }
+
+    private fun assertHasIntermediateGrayscaleLevels(bitmap: Bitmap, label: String) {
+        val w = bitmap.width
+        val h = bitmap.height
+        val row = IntArray(w)
+        var intermediateGrayPixels = 0
+        for (y in 0 until h) {
+            bitmap.getPixels(row, 0, w, 0, y, w, 1)
+            for (x in 0 until w) {
+                val px = row[x]
+                if (px != PURE_BLACK && px != PURE_WHITE) {
+                    intermediateGrayPixels++
+                }
+            }
+        }
+        assertTrue(
+            "$label expected 16-level grayscale hierarchy (subtle gray surfaces/dividers), found $intermediateGrayPixels gray px",
+            intermediateGrayPixels >= 200,
+        )
     }
 
     /**
@@ -1344,26 +1557,56 @@ class EinkBookshelfScreenshotGateTest {
         assertEquals("EinkDialog must disable window animations", 0, attrs.windowAnimations)
     }
 
-    private fun assertBottomNavHighlightPureBlackAndOthersWhite(
+    private fun assertBottomNavActiveIndicatorBar(
         file: File,
         activeTabLabel: String,
         inactiveTabLabel: String,
+        darkMode: Boolean,
     ) {
         val bitmap = decodeRawPng(file)
         try {
-            val activeNode = compose.onNodeWithText(activeTabLabel).fetchSemanticsNode()
-            val inactiveNode = compose.onNodeWithText(inactiveTabLabel).fetchSemanticsNode()
-            val activeBounds = activeNode.boundsInRoot
-            val inactiveBounds = inactiveNode.boundsInRoot
-            val activeBgX = (activeBounds.left + 8f).toInt().coerceIn(0, bitmap.width - 1)
-            val activeBgY = activeBounds.center.y.toInt().coerceIn(0, bitmap.height - 1)
-            val inactiveBgX = (inactiveBounds.left + 8f).toInt().coerceIn(0, bitmap.width - 1)
-            val inactiveBgY = inactiveBounds.center.y.toInt().coerceIn(0, bitmap.height - 1)
-            assertEquals("Active bottom tab '$activeTabLabel' background must be pure black", PURE_BLACK, bitmap.getPixel(activeBgX, activeBgY))
-            assertEquals("Inactive bottom tab '$inactiveTabLabel' background must be pure white", PURE_WHITE, bitmap.getPixel(inactiveBgX, inactiveBgY))
+            val expectedBg = if (darkMode) PURE_BLACK else PURE_WHITE
+            val expectedBar = if (darkMode) PURE_WHITE else PURE_BLACK
+            val activeBounds = compose.onNodeWithText(activeTabLabel).fetchSemanticsNode().boundsInRoot
+            val inactiveBounds = compose.onNodeWithText(inactiveTabLabel).fetchSemanticsNode().boundsInRoot
+            // Active tab uses clean surface background (no blinding solid black slab) + 3dp bottom indicator bar.
+            val bgSampleX = (activeBounds.left + 4f).toInt().coerceIn(0, bitmap.width - 1)
+            val bgSampleY = (activeBounds.top + 4f).toInt().coerceIn(0, bitmap.height - 1)
+            assertEquals("Active tab '$activeTabLabel' surface must stay clean", expectedBg, bitmap.getPixel(bgSampleX, bgSampleY))
+            val activeCx = activeBounds.center.x.toInt().coerceIn(0, bitmap.width - 1)
+            val inactiveCx = inactiveBounds.center.x.toInt().coerceIn(0, bitmap.width - 1)
+            val bottomBand = ((activeBounds.bottom.toInt() - 10).coerceAtLeast(0)) until activeBounds.bottom.toInt().coerceAtMost(bitmap.height)
+            assertTrue(
+                "Active tab '$activeTabLabel' must render a centered 3dp indicator bar",
+                bottomBand.any { y -> bitmap.getPixel(activeCx, y) == expectedBar },
+            )
+            assertTrue(
+                "Inactive tab '$inactiveTabLabel' must not render an active indicator bar",
+                bottomBand.none { y -> bitmap.getPixel(inactiveCx, y) == expectedBar },
+            )
         } finally {
             bitmap.recycle()
         }
+    }
+
+    private fun computeVectorIconExclusionRects(screenW: Int, screenH: Int): List<AndroidRect> {
+        val out = ArrayList<AndroidRect>()
+        val topBarTags = listOf("eink_topbar_offline", "eink_topbar_search", "eink_topbar_theme", "eink_topbar_back")
+        for (tag in topBarTags) {
+            val nodes = compose.onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.TestTag, tag), useUnmergedTree = true).fetchSemanticsNodes()
+            for (n in nodes) {
+                val b = n.boundsInRoot
+                out.add(AndroidRect(floor(b.left).toInt().coerceIn(0, screenW), floor(b.top).toInt().coerceIn(0, screenH), (floor(b.left).toInt() + 30).coerceIn(0, screenW), ceil(b.bottom).toInt().coerceIn(0, screenH)))
+            }
+        }
+        val tabNodes = compose.onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab), useUnmergedTree = false).fetchSemanticsNodes()
+        for (n in tabNodes) {
+            val b = n.boundsInRoot
+            val cx = ((b.left + b.right) * 0.5f).toInt()
+            val iconTop = floor(b.top).toInt()
+            out.add(AndroidRect((cx - 14).coerceIn(0, screenW), iconTop.coerceIn(0, screenH), (cx + 14).coerceIn(0, screenW), (iconTop + 30).coerceIn(0, screenH)))
+        }
+        return out
     }
 
     // -------------------------------------------------------------------------

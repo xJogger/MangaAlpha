@@ -304,6 +304,8 @@ internal fun EinkOfflineShelfScreen(
             onPrevious = { if (safePage > 0) page = safePage - 1 },
             onNext = { if (safePage + 1 < totalPages) page = safePage + 1 },
             onOpenJumpDialog = {},
+            onFirstPage = { page = 0 },
+            onLastPage = { page = (totalPages - 1).coerceAtLeast(0) },
         )
     }
 }

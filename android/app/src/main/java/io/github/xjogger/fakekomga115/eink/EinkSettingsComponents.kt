@@ -183,12 +183,19 @@ internal fun EinkCompactPagerButton(
     enabled: Boolean,
     onClick: () -> Unit,
 ) {
-    val colors = MaterialTheme.colorScheme
+    val tokens = LocalEinkPaletteTokens.current
+    val shape = tokens.subtleShape
+    val bg = if (enabled && !tokens.highContrastMono) tokens.surfaceSubtle else tokens.surface
+    val borderColor = when {
+        tokens.highContrastMono -> tokens.borderStrong
+        enabled -> tokens.borderSubtle
+        else -> tokens.divider
+    }
     Box(
         modifier = Modifier
             .heightIn(min = 36.dp)
-            .background(colors.background)
-            .border(if (enabled) 2.dp else 1.dp, colors.outline)
+            .background(bg, shape)
+            .border(if (enabled && tokens.highContrastMono) 2.dp else 1.dp, borderColor, shape)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center,
@@ -198,7 +205,7 @@ internal fun EinkCompactPagerButton(
             style = MaterialTheme.typography.labelMedium.copy(
                 fontWeight = if (enabled) FontWeight.Bold else FontWeight.Normal,
             ),
-            color = colors.onBackground,
+            color = if (enabled) tokens.ink else tokens.inkMuted,
             textAlign = TextAlign.Center,
         )
     }
@@ -208,12 +215,13 @@ internal fun EinkCompactPagerButton(
 internal fun EinkInfoBox(
     content: @Composable () -> Unit,
 ) {
-    val colors = MaterialTheme.colorScheme
+    val tokens = LocalEinkPaletteTokens.current
+    val shape = tokens.subtleShape
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(colors.surface)
-            .border(1.dp, colors.outline)
+            .background(tokens.surface, shape)
+            .border(1.dp, tokens.borderSubtle, shape)
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -265,11 +273,13 @@ internal fun EinkToggleRow(
     subtitle: String? = null,
     onToggle: () -> Unit,
 ) {
-    val colors = MaterialTheme.colorScheme
+    val tokens = LocalEinkPaletteTokens.current
+    val shape = tokens.subtleShape
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, colors.outline)
+            .background(tokens.surface, shape)
+            .border(1.dp, tokens.borderSubtle, shape)
             .padding(horizontal = 10.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -283,13 +293,13 @@ internal fun EinkToggleRow(
                 style = MaterialTheme.typography.bodyMedium.copy(
                     fontWeight = if (enabled) FontWeight.Bold else FontWeight.Normal,
                 ),
-                color = colors.onSurface,
+                color = if (enabled) tokens.ink else tokens.inkMuted,
             )
             if (!subtitle.isNullOrBlank()) {
                 Text(
                     text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
-                    color = colors.onSurface,
+                    color = tokens.inkMuted,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )

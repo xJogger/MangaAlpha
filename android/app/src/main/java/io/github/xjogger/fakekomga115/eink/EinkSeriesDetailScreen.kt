@@ -428,6 +428,8 @@ internal fun EinkSeriesDetailScreen(
             onPrevious = onPreviousPage,
             onNext = onNextPage,
             onOpenJumpDialog = onOpenJumpDialog,
+            onFirstPage = { onJumpPage(0) },
+            onLastPage = { onJumpPage((totalPages - 1).coerceAtLeast(0)) },
         )
     }
 
